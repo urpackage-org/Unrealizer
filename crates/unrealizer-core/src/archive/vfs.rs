@@ -11,10 +11,11 @@ use super::aes_key::AesKey;
 use super::iostore::{ChunkId, IoStore};
 use super::pak::PakFile;
 use crate::error::{ParseError, Result};
+use crate::ir::IrTexture;
 use crate::package::zen::{
     is_zen_package, parse_zen, parse_zen_with_resolver, ScriptObjects, ZenImportResolver,
 };
-use crate::package::Package;
+use crate::package::{ExportEntry, Package};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -39,6 +40,8 @@ pub struct LoadedPackage {
     pub data: Vec<u8>,
     /// `.ubulk` bytes when the package has a companion bulk file.
     pub bulk: Option<Vec<u8>>,
+    /// `.uptnl` bytes: optional payloads, such as a texture's top mips.
+    pub optional: Option<Vec<u8>>,
     /// Zen packages only: see [`crate::package::zen::ZenPackage`].
     pub legacy_offset_delta: i64,
     pub zen: bool,
@@ -52,9 +55,8 @@ impl LoadedPackage {
     /// beside it), or a zen package extracted from an IoStore container
     /// (class names then need the game's `global.utoc`: use [`GameFiles`]).
     pub fn open(path: &Path) -> Result<Self> {
-        let bulk = std::fs::read(path.with_extension("ubulk"))
-            .or_else(|_| std::fs::read(path.with_extension("uptnl")))
-            .ok();
+        let bulk = std::fs::read(path.with_extension("ubulk")).ok();
+        let optional = std::fs::read(path.with_extension("uptnl")).ok();
         let head = std::fs::read(path)?;
         if is_zen_package(&head) {
             let z = parse_zen(&head, None)?;
@@ -63,6 +65,7 @@ impl LoadedPackage {
                 package: z.package,
                 data: head,
                 bulk,
+                optional,
                 legacy_offset_delta: z.legacy_offset_delta,
                 zen: true,
                 slot_materials: Vec::new(),
@@ -74,10 +77,22 @@ impl LoadedPackage {
             package,
             data,
             bulk,
+            optional,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),
         })
+    }
+
+    /// Reads a texture export with every payload file the package has.
+    pub fn read_texture(&self, export: &ExportEntry) -> Result<IrTexture> {
+        crate::assets::ue45::texture::read_texture_with_optional(
+            &self.package,
+            export,
+            &self.data,
+            self.bulk.as_deref(),
+            self.optional.as_deref(),
+        )
     }
 }
 
@@ -180,6 +195,11 @@ impl GameFiles {
 
     fn mount(&mut self, path: PathBuf, a: Archive) {
         let idx = self.archives.len();
+        if let Archive::Pak(pak) = &a {
+            for path in &pak.deleted {
+                self.entries.remove(&path.to_ascii_lowercase());
+            }
+        }
         let mut add = |p: &str, size: u64| {
             self.entries.insert(
                 p.to_ascii_lowercase(),
@@ -240,38 +260,45 @@ impl GameFiles {
     /// Finds a file by exact path, case-insensitively, or by `/Game/...`,
     /// `/Engine/...`, or plugin mount paths, or by unique path suffix.
     pub fn find(&self, path: &str) -> Option<&VfsEntry> {
+        self.lookup(path).ok().flatten()
+    }
+
+    fn lookup(&self, path: &str) -> Result<Option<&VfsEntry>> {
         let p = path
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_ascii_lowercase();
         if p.is_empty() {
-            return None;
+            return Ok(None);
         }
         if let Some(e) = self.entries.get(&p) {
-            return Some(e);
+            return Ok(Some(e));
         }
         let is_game = p.starts_with("game/");
         let candidates = virtual_mount_candidates(&p);
         for cand in &candidates {
             if let Some(e) = self.entries.get(cand) {
-                return Some(e);
+                return Ok(Some(e));
             }
         }
-        for cand in &candidates {
+        // A `/Game/...` path as typed only fits archives that keep a `Game/Content` folder.
+        let as_typed = (!is_game || p.starts_with("game/content/")).then_some(&p);
+        for cand in candidates.iter().chain(as_typed) {
             let tail = format!("/{cand}");
-            if let Some((_, e)) = self
-                .entries
-                .iter()
-                .find(|(k, _)| k.ends_with(&tail) && !(is_game && k.starts_with("engine/")))
-            {
-                return Some(e);
+            let mut matches = self.entries.iter().filter(|(key, _)| {
+                key.strip_suffix(&tail)
+                    .is_some_and(|root| !is_game || project_root(root))
+            });
+            if let Some((_, entry)) = matches.next() {
+                if matches.next().is_some() {
+                    return Err(ParseError::Unsupported(format!(
+                        "ambiguous archive path {path}, give the full path"
+                    )));
+                }
+                return Ok(Some(entry));
             }
         }
-        let tail = format!("/{p}");
-        self.entries
-            .iter()
-            .find(|(k, _)| k.ends_with(&tail))
-            .map(|(_, e)| e)
+        Ok(None)
     }
 
     /// True if the mounted archives appear to be Unreal Tournament 4 (`UnrealTournament/Content/...`).
@@ -283,7 +310,7 @@ impl GameFiles {
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
         let e = self
-            .find(path)
+            .lookup(path)?
             .ok_or_else(|| ParseError::Unsupported(format!("no file {path} in the archives")))?;
         match &self.archives[e.archive].1 {
             Archive::Pak(p) => p.read(&e.path),
@@ -303,6 +330,48 @@ impl GameFiles {
             .collect()
     }
 
+    /// Resolve the package or folder requested by an archive batch.
+    pub fn select_packages(&self, selection: &str) -> Result<Vec<&str>> {
+        let normalized = selection.replace('\\', "/").to_ascii_lowercase();
+        let path = normalized.trim_matches('/');
+        if path.is_empty() || path == "." {
+            return Ok(self.packages());
+        }
+        if path.ends_with(".uasset") || path.ends_with(".umap") {
+            if let Some(e) = self.lookup(path)? {
+                return Ok(vec![&e.path]);
+            }
+        } else {
+            for ext in ["uasset", "umap"] {
+                if let Some(e) = self.lookup(&format!("{path}.{ext}"))? {
+                    return Ok(vec![&e.path]);
+                }
+            }
+            let prefix = format!("{path}/");
+            let mount = prefix
+                .strip_prefix("content/")
+                .map_or_else(|| prefix.clone(), |rest| format!("game/{rest}"));
+            let virtual_game = normalized.starts_with("/game/") || normalized == "/game";
+            let packages: Vec<_> = self
+                .packages()
+                .into_iter()
+                .filter(|p| {
+                    (!virtual_game && p.to_ascii_lowercase().starts_with(&prefix))
+                        || vfs_path_to_game_package(p)
+                            .trim_start_matches('/')
+                            .to_ascii_lowercase()
+                            .starts_with(&mount)
+                })
+                .collect();
+            if !packages.is_empty() {
+                return Ok(packages);
+            }
+        }
+        Err(ParseError::Unsupported(format!(
+            "no package or folder {selection} in the archives"
+        )))
+    }
+
     /// A package whose file was renamed with a suffix after it was saved
     /// (`T_Head_D_2.uasset` still holding the object `T_Head_D` that other
     /// packages import as `.../T_Head_D`): the file beside the missing path
@@ -312,16 +381,24 @@ impl GameFiles {
         let lower = lower.trim_start_matches('/');
         let (stem, _) = lower.rsplit_once('.')?;
         let (dir, name) = stem.rsplit_once('/')?;
-        let dir = dir.split_once('/').map_or(dir, |(_, rest)| rest);
+        let game = lower.starts_with("game/");
+        let dir = match dir.split_once('/') {
+            Some((_, rest)) if game => format!("content/{rest}"),
+            Some((_, rest)) => rest.to_owned(),
+            None if game => "content".to_owned(),
+            None => dir.to_owned(),
+        };
+        let tail = format!("/{dir}");
         let prefix = format!("{name}_");
         let candidates: Vec<String> = self
             .entries
             .iter()
             .filter(|(k, _)| {
                 k.rsplit_once('/').is_some_and(|(d, file)| {
-                    (d == dir || d.ends_with(&format!("/{dir}")))
-                        && file.starts_with(&prefix)
-                        && file.ends_with(".uasset")
+                    let same_dir = d == dir
+                        || d.strip_suffix(&tail)
+                            .is_some_and(|root| !game || project_root(root));
+                    same_dir && file.starts_with(&prefix) && file.ends_with(".uasset")
                 })
             })
             .map(|(_, e)| e.path.clone())
@@ -343,22 +420,30 @@ impl GameFiles {
         if !p.to_ascii_lowercase().ends_with(".uasset")
             && !p.to_ascii_lowercase().ends_with(".umap")
         {
-            if self.find(&format!("{p}.uasset")).is_some() {
+            if self.lookup(&format!("{p}.uasset"))?.is_some() {
                 p.push_str(".uasset");
             } else {
                 p.push_str(".umap");
             }
         }
-        let Some(entry) = self.find(&p).cloned() else {
+        let Some(entry) = self.lookup(&p)?.cloned() else {
             return self.load_renamed_package(&p).ok_or_else(|| {
                 ParseError::Unsupported(format!("no package {path} in the archives"))
             });
         };
         let stem = &entry.path[..entry.path.rfind('.').unwrap_or(entry.path.len())];
-        let bulk = self
-            .read(&format!("{stem}.ubulk"))
-            .or_else(|_| self.read(&format!("{stem}.uptnl")))
-            .ok();
+        // A broken .ubulk is not fatal: smaller mips may sit in the package itself.
+        let companion = |ext: &str| {
+            let path = format!("{stem}.{ext}");
+            self.entries.get(&path.to_ascii_lowercase()).map(|e| {
+                self.read(&e.path).map_err(|err| ParseError::InvalidData {
+                    offset: 0,
+                    message: format!("could not read {}: {err}", e.path),
+                })
+            })
+        };
+        let bulk = companion("ubulk").and_then(Result::ok);
+        let optional = companion("uptnl").and_then(Result::ok);
         let mut data = self.read(&entry.path)?;
         if is_zen_package(&data) {
             let pkg_id = match &self.archives[entry.archive].1 {
@@ -382,12 +467,13 @@ impl GameFiles {
                 package: z.package,
                 data,
                 bulk,
+                optional,
                 legacy_offset_delta: z.legacy_offset_delta,
                 zen: true,
                 slot_materials: Vec::new(),
             });
         }
-        if let Ok(uexp) = self.read(&format!("{stem}.uexp")) {
+        if let Some(uexp) = companion("uexp").transpose()? {
             data.extend_from_slice(&uexp);
         }
         let package = Package::parse(&data)?;
@@ -396,6 +482,7 @@ impl GameFiles {
             package,
             data,
             bulk,
+            optional,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),
@@ -473,28 +560,33 @@ impl GameFiles {
     }
 }
 
+fn project_root(root: &str) -> bool {
+    !root
+        .split('/')
+        .any(|part| matches!(part, "plugins" | "content" | "engine"))
+}
+
 fn vfs_path_to_game_package(path: &str) -> String {
     let clean = path.replace('\\', "/");
     let stem = clean.rsplit_once('.').map_or(clean.as_str(), |(s, _)| s);
     let low = stem.to_ascii_lowercase();
-    if let Some(pos) = low.find("/plugins/") {
-        if let Some(c_pos) = low[pos..].find("/content/") {
-            let plugin_part = &stem[pos + 9..pos + c_pos];
-            let plugin_name = plugin_part.rsplit('/').next().unwrap_or(plugin_part);
-            let rel = &stem[pos + c_pos + 9..];
-            return format!("/{plugin_name}/{rel}");
-        }
+    if low.starts_with("content/") {
+        return format!("/Game/{}", &stem[8..]);
     }
     if let Some(pos) = low.find("/content/") {
         let prefix = &low[..pos];
         let rel = &stem[pos + 9..];
+        if prefix.starts_with("plugins/") || prefix.contains("/plugins/") {
+            if let Some((_, plugin)) = stem[..pos].rsplit_once('/') {
+                if !plugin.is_empty() {
+                    return format!("/{plugin}/{rel}");
+                }
+            }
+        }
         if prefix == "engine" || prefix.ends_with("/engine") {
             return format!("/Engine/{rel}");
         }
         return format!("/Game/{rel}");
-    }
-    if low.starts_with("content/") {
-        return format!("/Game/{}", &stem[8..]);
     }
     if stem.starts_with('/') {
         stem.to_string()
@@ -536,13 +628,22 @@ fn natural_key(s: &str) -> Vec<NatSeg> {
     out
 }
 
-fn archive_sort_key(p: &Path) -> (bool, Vec<NatSeg>, PathBuf) {
+fn archive_sort_key(p: &Path) -> (bool, bool, Vec<NatSeg>, PathBuf) {
     let stem = p
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    (stem.ends_with("_p"), natural_key(&stem), p.to_path_buf())
+    // Dedicated server packages can contain stripped versions of client assets.
+    let server = stem
+        .split(['-', '_'])
+        .any(|s| matches!(s, "windowsserver" | "linuxserver"));
+    (
+        !server,
+        stem.ends_with("_p"),
+        natural_key(&stem),
+        p.to_path_buf(),
+    )
 }
 
 fn virtual_mount_candidates(p: &str) -> Vec<String> {
@@ -587,6 +688,209 @@ mod tests {
             zen_export_names_cache: Mutex::new(HashMap::new()),
             skipped: Vec::new(),
         }
+    }
+
+    // A v6 pak with uncompressed entries. None is a patch deletion.
+    fn test_pak(files: &[(&str, Option<&[u8]>)]) -> PakFile {
+        let mut bytes = Vec::new();
+        let mut index = vec![0; 4]; // empty mount
+        index.extend((files.len() as u32).to_le_bytes());
+        for &(name, data) in files {
+            let payload = data.unwrap_or_default();
+            let mut header = (bytes.len() as u64).to_le_bytes().to_vec();
+            header.extend((payload.len() as u64).to_le_bytes().repeat(2));
+            header.extend([0; 24]); // method and hash
+            header.push(if data.is_none() { 2 } else { 0 });
+            header.extend([0; 4]);
+            index.extend((name.len() as u32 + 1).to_le_bytes());
+            index.extend(name.as_bytes());
+            index.push(0);
+            index.extend(&header);
+            bytes.extend(header);
+            bytes.extend(payload);
+        }
+        let offset = bytes.len() as u64;
+        bytes.extend(&index);
+        bytes.push(0);
+        bytes.extend(super::super::pak::PAK_MAGIC.to_le_bytes());
+        bytes.extend(6u32.to_le_bytes());
+        bytes.extend(offset.to_le_bytes());
+        bytes.extend((index.len() as u64).to_le_bytes());
+        bytes.extend([0; 20]);
+        PakFile::from_bytes(bytes, None).unwrap()
+    }
+
+    #[test]
+    fn patch_deletions_remove_base_entries() {
+        let mut vfs = test_vfs(&["Project/Content/Old.uasset", "Other.uasset"]);
+        let patch = test_pak(&[("project/content/OLD.uasset", None)]);
+        vfs.mount("Update_P.pak".into(), Archive::Pak(patch));
+        assert!(vfs.find("Old.uasset").is_none());
+        assert!(vfs.find("Other.uasset").is_some());
+    }
+
+    #[test]
+    fn directory_index_deletions_remove_base_entries() {
+        let mut data = Vec::new();
+        data.extend(1u32.to_le_bytes()); // one directory
+        data.extend(0u32.to_le_bytes()); // root
+        data.extend(1u32.to_le_bytes()); // one file
+        data.extend(11u32.to_le_bytes());
+        data.extend(b"Old.uasset\0");
+        data.extend(i32::MIN.to_le_bytes());
+
+        let offset = data.len() as u64;
+        data.extend(0u32.to_le_bytes()); // empty mount
+        data.extend(1u32.to_le_bytes());
+        data.extend([0; 12]); // seed, no path hash index
+        data.extend(1u32.to_le_bytes()); // full directory index
+        data.extend(0u64.to_le_bytes());
+        data.extend(offset.to_le_bytes());
+        data.extend([0; 28]); // hash, no encoded or plain entries
+        let size = data.len() as u64 - offset;
+        data.extend([0; 17]); // guid and encryption flag
+        data.extend(super::super::pak::PAK_MAGIC.to_le_bytes());
+        data.extend(10u32.to_le_bytes());
+        data.extend(offset.to_le_bytes());
+        data.extend(size.to_le_bytes());
+        data.extend([0; 180]); // hash and compression methods
+        let patch = PakFile::from_bytes(data, None).unwrap();
+        let mut vfs = test_vfs(&["Old.uasset"]);
+        vfs.mount("Update_P.pak".into(), Archive::Pak(patch));
+        assert!(vfs.find("Old.uasset").is_none());
+    }
+
+    #[test]
+    fn client_archives_override_server_copies() {
+        let mut files = [
+            "Game-WindowsNoEditor.pak",
+            "Game-WindowsServer.pak",
+            "Game-WindowsServer_1_P.pak",
+        ];
+        files.sort_by_key(|p| archive_sort_key(Path::new(p)));
+        assert_eq!(files.last(), Some(&"Game-WindowsNoEditor.pak"));
+    }
+
+    #[test]
+    fn plugin_markers_inside_content_are_folders() {
+        assert_eq!(
+            vfs_path_to_game_package("Project/Content/Plugins/Content/T.uasset"),
+            "/Game/Plugins/Content/T"
+        );
+        assert_eq!(
+            vfs_path_to_game_package("Project/Plugins/Tools/Foo/Content/T.uasset"),
+            "/Foo/T"
+        );
+    }
+
+    #[test]
+    fn game_does_not_fall_back_to_plugins() {
+        let vfs = test_vfs(&[
+            "Project/Plugins/Furniture/Content/Props/Chair.uasset",
+            "Root/Engine/Content/Props/Table.uasset",
+        ]);
+        assert!(vfs.find("/Game/Props/Chair.uasset").is_none());
+        assert!(vfs.find("/Game/Props/Table.uasset").is_none());
+        assert!(vfs.find("/Furniture/Props/Chair.uasset").is_some());
+        let typed = test_vfs(&["Root/Game/Content/A.uasset"]);
+        assert!(typed.find("Game/Content/A.uasset").is_some());
+
+        let pkg = crate::convert::write::ue45::write_texture(
+            "src.utx",
+            &crate::ir::IrTexture::new("Chair"),
+        )
+        .unwrap();
+        let patch = test_pak(&[(
+            "Project/Plugins/Furniture/Content/Props/Chair_1.uasset",
+            Some(&pkg.body_bytes),
+        )]);
+        let mut renamed = test_vfs(&[]);
+        renamed.mount("renamed.pak".into(), Archive::Pak(patch));
+        assert!(renamed.load_package("/Game/Props/Chair.uasset").is_err());
+    }
+
+    #[test]
+    fn selects_archive_package_or_folder() {
+        let a = "Project/Content/Props/Chair.uasset";
+        let b = "Project/Content/Props/Table.uasset";
+        let vfs = test_vfs(&[a, b, "Project/Content/Props2/Other.uasset"]);
+        assert_eq!(
+            vfs.select_packages("/Game/Props/Chair.uasset").unwrap(),
+            [a]
+        );
+        assert_eq!(vfs.select_packages("/game/props/").unwrap(), [a, b]);
+        assert_eq!(vfs.select_packages(".").unwrap().len(), 3);
+        assert!(vfs.select_packages("missing").is_err());
+        let game = test_vfs(&[
+            "Game/Content/Props/A.uasset",
+            "Game/Plugins/Tools/Content/Props/B.uasset",
+        ]);
+        for folder in ["/Game/", "Content/Props"] {
+            assert_eq!(
+                game.select_packages(folder).unwrap(),
+                ["Game/Content/Props/A.uasset"]
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_suffix_requires_a_longer_path() {
+        let pak = test_pak(&[
+            ("Game/Content/A/Chair.uasset", Some(b"a")),
+            ("Game/Content/B/Chair.uasset", Some(b"b")),
+        ]);
+        assert!(pak.find("Chair.uasset").is_none());
+        let mut vfs = test_vfs(&[]);
+        vfs.mount("base.pak".into(), Archive::Pak(pak));
+        assert!(vfs.find("Chair.uasset").is_none());
+        assert!(vfs
+            .load_package("Chair")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("ambiguous"));
+        assert_eq!(vfs.read("A/Chair.uasset").unwrap(), b"a");
+        assert_eq!(vfs.read("B/Chair.uasset").unwrap(), b"b");
+    }
+
+    #[test]
+    fn package_ignores_nested_sidecars() {
+        let head = crate::package::build_minimal_ue1_package();
+        let pak = test_pak(&[
+            ("Foo.uasset", Some(&head)),
+            ("Nested/Foo.uexp", Some(b"wrong")),
+            ("Nested/Foo.ubulk", Some(b"wrong")),
+        ]);
+        let mut vfs = test_vfs(&[]);
+        vfs.mount("base.pak".into(), Archive::Pak(pak));
+        let loaded = vfs.load_package("Foo").unwrap();
+        assert_eq!(loaded.data, head);
+        assert!(loaded.bulk.is_none());
+    }
+
+    #[test]
+    fn unreadable_export_companion_is_an_error() {
+        let head = crate::package::build_minimal_ue1_package();
+        let mut pak = test_pak(&[("Foo.uasset", Some(&head)), ("foo.UEXP", Some(b"data"))]);
+        pak.entries
+            .iter_mut()
+            .find(|e| e.name == "foo.UEXP")
+            .unwrap()
+            .offset = 99999;
+        let mut vfs = test_vfs(&[]);
+        vfs.mount("base.pak".into(), Archive::Pak(pak));
+        let err = vfs.load_package("Foo").err().unwrap();
+        assert!(err.to_string().contains("foo.UEXP"));
+    }
+
+    #[test]
+    fn stored_size_must_match_logical_size() {
+        let mut pak = test_pak(&[("File", Some(b"ab"))]);
+        pak.entries[0].size = 4;
+        assert!(matches!(
+            pak.read("File"),
+            Err(ParseError::InvalidData { .. })
+        ));
     }
 
     #[test]

@@ -173,6 +173,7 @@ pub fn read_static_mesh(
     let files = BulkFiles {
         data,
         ubulk,
+        uptnl: None,
         start: pkg.header.bulk_data_start_offset,
         ue4: ctx.ue4,
     };
@@ -258,29 +259,22 @@ pub fn read_static_mesh(
                     return Err(e);
                 }
             };
+            let Some(b) = buffers else {
+                continue; // Stripped LODs have no buffer tail.
+            };
             let sec_len = sections.len();
-            let has_geo = buffers.as_ref().is_some_and(|b| !b.positions.is_empty());
-            let has_buffers = buffers.is_some();
-            if found.is_none() {
-                if let Some(b) = buffers.filter(|b| !b.positions.is_empty()) {
-                    found = Some((sections, b));
-                    if !need_tail_mats {
-                        break;
-                    }
+            let empty = b.positions.is_empty();
+            if found.is_none() && !empty && !b.indices.is_empty() {
+                found = Some((sections, b));
+                if !need_tail_mats {
+                    break;
                 }
             }
-            if tail_ok {
-                if !has_buffers || !has_geo {
-                    // Stripped or empty pre-4.23 LODs omit index buffers; stop tail scanning safely.
-                    tail_ok = false;
-                    if found.is_some() {
-                        break;
-                    }
-                } else if skip_legacy_lod_tail(&mut r, &ctx, lod_strip, sec_len).is_err() {
-                    tail_ok = false;
-                    if found.is_some() {
-                        break;
-                    }
+            if tail_ok && (empty || skip_legacy_lod_tail(&mut r, &ctx, lod_strip, sec_len).is_err())
+            {
+                tail_ok = false;
+                if found.is_some() {
+                    break;
                 }
             }
         }
@@ -307,6 +301,7 @@ pub fn read_static_mesh(
         )
     })?;
 
+    validate_vertex_indices(&b.indices, b.positions.len())?;
     let name = export.object_name.clone();
     let mut mesh = IrSkeletalMesh::new(name);
     mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE45;
@@ -316,8 +311,7 @@ pub fn read_static_mesh(
         mesh.add_vertex(v);
     }
     mesh.indices = b.indices;
-    let n = mesh.indices.len() as u32;
-    for s in sections {
+    for mut s in sections {
         if s.material_index < 0 || s.material_index as usize >= MAX_MATERIAL_SLOTS {
             return Err(ParseError::InvalidData {
                 offset: 0,
@@ -328,12 +322,9 @@ pub fn read_static_mesh(
                 ),
             });
         }
-        let first = s.first_index.min(n);
-        mesh.sections.push(IrMeshSection {
-            material_index: s.material_index,
-            first_index: first,
-            index_count: s.index_count.min(n - first),
-        });
+        s.first_index =
+            section_range(s.first_index, s.index_count, mesh.indices.len())?.start as u32;
+        mesh.sections.push(s);
     }
     mesh.ensure_smooth_normals();
     mesh.materials = material_slots(&props, &mesh.sections);
@@ -352,6 +343,33 @@ pub fn read_static_mesh(
         }
     }
     Ok(mesh)
+}
+
+pub(super) fn validate_vertex_indices(indices: &[u32], vertices: usize) -> Result<()> {
+    if let Some(index) = indices.iter().find(|&&v| v as usize >= vertices) {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("index {index} out of bounds for {vertices} vertices"),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn section_range(first: u32, count: u32, len: usize) -> Result<std::ops::Range<usize>> {
+    // An empty section draws nothing, wherever it says it starts.
+    let first = if count == 0 {
+        first.min(len as u32)
+    } else {
+        first
+    };
+    first
+        .checked_add(count)
+        .filter(|&end| end as usize <= len)
+        .map(|end| first as usize..end as usize)
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: 0,
+            message: format!("section range {first} + {count} exceeds {len} indices"),
+        })
 }
 
 fn material_ref(raw: i32, imports: usize, exports: usize) -> i32 {
@@ -560,8 +578,8 @@ fn read_lod_with_strip<'a>(
                 message: format!("StaticMesh section MaterialIndex {material_index} out of range"),
             });
         }
-        let first_index = r.read_i32()?.max(0) as u32;
-        let tris = r.read_i32()?.max(0) as u32;
+        let first_index = r.read_u32()?;
+        let tris = r.read_u32()?;
         r.skip(8)?; // Min/MaxVertexIndex
         r.skip(8)?; // bEnableCollision, bCastShadow
         if ctx.at_least(4, 25) {
@@ -606,7 +624,7 @@ fn read_lod_with_strip<'a>(
     }
     if inlined {
         let (buf_strip, b) = read_buffers_inlined_with_strip(r, ctx)?;
-        if !b.positions.is_empty() {
+        if !b.positions.is_empty() && !b.indices.is_empty() {
             // The rest of an inlined LOD is not needed once it has geometry.
             return Ok((sections, Some(b), strip));
         }
@@ -1257,11 +1275,16 @@ fn finalize_source_model(
                     .as_deref()
                     .filter(|n| !n.is_empty() && *n != "None")
                     .and_then(|name| {
+                        let matches = |slot: &str| slot.eq_ignore_ascii_case(name);
                         slot_infos
                             .iter()
                             .position(|info| {
-                                info.imported_slot_name.as_deref() == Some(name)
-                                    || info.slot_name.as_deref() == Some(name)
+                                info.imported_slot_name.as_deref().is_some_and(matches)
+                            })
+                            .or_else(|| {
+                                slot_infos
+                                    .iter()
+                                    .position(|info| info.slot_name.as_deref().is_some_and(matches))
                             })
                             .map(|idx| idx as i32)
                     })
@@ -1321,7 +1344,7 @@ fn try_read_cached_editor_render_data<'a>(
     let lods = count(r, lods, 8).ok()?;
     for _ in 0..lods {
         let (sections, buffers, _) = read_lod_with_strip(r, ctx, files).ok()?;
-        if let Some(b) = buffers.filter(|b| !b.positions.is_empty()) {
+        if let Some(b) = buffers.filter(|b| !b.positions.is_empty() && !b.indices.is_empty()) {
             return Some((sections, b));
         }
     }
@@ -2064,7 +2087,7 @@ fn parse_mesh_description_legacy(
 
     // 4. PolygonArray
     let poly_alloc = BitArrayAlloc::read(r)?;
-    let mut poly_vis_map: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
+    let mut poly_vis_map = BTreeMap::new();
     let mut poly_pg_map: HashMap<usize, i32> = HashMap::new();
     for poly_id in poly_alloc.iter_set() {
         let poly_vis = read_tarray_i32(r)?;
@@ -2074,12 +2097,19 @@ fn parse_mesh_description_legacy(
                 let _ = read_tarray_i32(r)?;
             }
         }
+        let mut stored = Vec::new();
         if rel_ver < 17 {
-            let tri_discard_count = read_count(r, 12)?;
-            r.skip(tri_discard_count * 12)?;
+            let count = read_count(r, 12)?;
+            if poly_vis.len() > 3 && ed_ver < 35 {
+                for _ in 0..count {
+                    stored.push([r.read_i32()?, r.read_i32()?, r.read_i32()?]);
+                }
+            } else {
+                r.skip(count * 12)?;
+            }
         }
         let pg_id = r.read_i32()?;
-        poly_vis_map.insert(poly_id, poly_vis);
+        poly_vis_map.insert(poly_id, (poly_vis, stored));
         poly_pg_map.insert(poly_id, pg_id);
     }
 
@@ -2112,11 +2142,15 @@ fn parse_mesh_description_legacy(
         }
         let _tri_attrs = read_md_attribute_set(r, ctx, false)?;
     } else {
-        for (poly_id, poly_vis) in &poly_vis_map {
+        for (poly_id, (poly_vis, stored)) in &poly_vis_map {
             if poly_vis.len() < 3 {
                 continue;
             }
             let pg_id = poly_pg_map.get(poly_id).copied().unwrap_or(0);
+            if !stored.is_empty() {
+                raw_tris.extend(stored.iter().map(|&tri| (tri, pg_id)));
+                continue;
+            }
             for k in 1..(poly_vis.len() - 1) {
                 raw_tris.push(([poly_vis[0], poly_vis[k], poly_vis[k + 1]], pg_id));
             }
@@ -2221,6 +2255,205 @@ fn parse_mesh_description_legacy(
 mod tests {
     use super::*;
     use crate::binary::BinaryWriter;
+
+    fn static_package(version: i32) -> Package {
+        let mut pkg = Package::parse(&crate::package::fixtures::minimal_ue4_5_package(
+            -7,
+            version,
+            0,
+            "StaticMesh",
+            "SM_Test",
+        ))
+        .unwrap();
+        pkg.names[0].name = "None".into();
+        pkg
+    }
+
+    fn cooked_header(lods: i32) -> BinaryWriter {
+        let mut w = BinaryWriter::new();
+        w.write_bytes(&[0; 12]); // None, no GUID
+        w.write_bytes(&[1, 0]);
+        w.write_bool32(true);
+        w.write_bytes(&[0; 28]); // BodySetup, NavCollision, LightingGuid, no sockets
+        w.write_i32(lods);
+        w
+    }
+
+    // Minimal UE4.18 or UE4.27 render buffers, without tangents or colors.
+    fn write_lod(w: &mut BinaryWriter, legacy: bool, wide: bool, indices: &[u32]) {
+        w.write_bytes(&[1, 12]);
+        w.write_i32(i32::from(!indices.is_empty()));
+        if !indices.is_empty() {
+            w.write_bytes(&[0; 8]);
+            w.write_i32(1); // one triangle
+            w.write_bytes(&[0; 16]);
+            if !legacy {
+                w.write_bytes(&[0; 8]);
+            }
+        }
+        w.write_f32(0.);
+        if !legacy {
+            w.write_bool32(false);
+            w.write_bool32(true);
+            w.write_bytes(&[1, 12]);
+        }
+        for v in [12, 3, 12, 3] {
+            w.write_i32(v);
+        }
+        w.write_bytes(&[0; 36]);
+        w.write_bytes(&[2, 0]);
+        if legacy {
+            w.write_i32(0);
+        }
+        w.write_bytes(&[0; 16 + 10]); // static vertex header and colors
+        w.write_bool32(wide);
+        w.write_i32(if wide { 4 } else { 2 });
+        w.write_i32(indices.len() as i32);
+        for &i in indices {
+            if wide {
+                w.write_u32(i);
+            } else {
+                w.write_u16(i as u16);
+            }
+        }
+        if !legacy {
+            w.write_i32(0);
+        }
+    }
+
+    #[test]
+    fn stripped_legacy_lod_keeps_tail_materials() {
+        let pkg = static_package(514);
+        let mut w = cooked_header(2);
+        w.write_bytes(&[1, 2]);
+        w.write_bytes(&[0; 8]); // no sections, MaxDeviation
+        write_lod(&mut w, true, false, &[0, 1, 2]);
+        w.write_bytes(&[0; 12 + 24]); // depth indices and two samplers
+        w.write_bytes(&[2, 0]); // stripped distance field
+        w.write_bytes(&[0; 68]); // bounds, lighting, screen sizes, no SpeedTree
+        w.write_i32(1);
+        w.write_i32(-1);
+        w.write_bytes(&[0; 32]);
+        let mesh = read_static_mesh(&pkg, &pkg.exports[0], &w.into_bytes(), None).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.materials[0].texture_ref, -1);
+    }
+
+    #[test]
+    fn position_only_lod_yields_to_drawable_lod() {
+        let pkg = static_package(522);
+        for lods in [1, 2] {
+            let mut w = cooked_header(lods);
+            write_lod(&mut w, false, false, &[]);
+            w.write_bytes(&[0; 16 + 12 + 12]); // depth buffer, sampler, buffer sizes
+            if lods == 2 {
+                write_lod(&mut w, false, false, &[0, 1, 2]);
+            }
+            let result = read_static_mesh(&pkg, &pkg.exports[0], &w.into_bytes(), None);
+            if lods == 1 {
+                assert!(matches!(result, Err(ParseError::Unsupported(_))));
+            } else {
+                assert_eq!(result.unwrap().indices, [0, 1, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn static_rejects_bad_vertex_indices() {
+        let pkg = static_package(522);
+        for wide in [false, true] {
+            let mut w = cooked_header(1);
+            write_lod(&mut w, false, wide, &[0, 1, 3]);
+            assert!(
+                matches!(read_static_mesh(&pkg, &pkg.exports[0], &w.into_bytes(), None),
+                Err(ParseError::InvalidData {message,..}) if message.contains("3 vertices"))
+            );
+        }
+    }
+
+    #[test]
+    fn static_rejects_short_section() {
+        let pkg = static_package(522);
+        let mut w = cooked_header(1);
+        write_lod(&mut w, false, false, &[0, 1]);
+        assert!(
+            matches!(read_static_mesh(&pkg, &pkg.exports[0], &w.into_bytes(), None),
+            Err(ParseError::InvalidData {message,..}) if message.contains("section range"))
+        );
+    }
+
+    #[test]
+    fn imported_name_wins_over_display_name() {
+        let slot = |name: &str, imported: &str| StaticMaterialInfo {
+            mat_ref: 0,
+            slot_name: Some(name.into()),
+            imported_slot_name: Some(imported.into()),
+        };
+        let slots = [slot("SlotHero", "SlotTrim"), slot("Other", "slothero")];
+        let src = SourceModelResult::MeshDesc {
+            positions: vec![[0.; 3]; 3],
+            normals: vec![],
+            uvs: vec![],
+            groups: vec![(0, Some("SlotHero".into()), vec![[0, 1, 2]])],
+        };
+        let (sections, _) = finalize_source_model(src, &Props::default(), &HashMap::new(), &slots);
+        assert_eq!(sections[0].material_index, 1);
+    }
+
+    #[test]
+    fn legacy_polygon_uses_stored_diagonal() {
+        let mut pkg = static_package(517);
+        pkg.header
+            .custom_versions
+            .push(crate::package::CustomVersion {
+                key: crate::package::primitives::FGuid {
+                    a: 0x9C54D522,
+                    b: 0xA8264FBE,
+                    c: 0x94210746,
+                    d: 0x61B482D0,
+                },
+                version: 16,
+            });
+        let mut w = BinaryWriter::new();
+        w.write_i32(4);
+        w.write_u32(15);
+        w.write_bytes(&[0; 32]); // four vertices, empty adjacency arrays
+        w.write_i32(4);
+        w.write_u32(15);
+        for i in 0..4 {
+            w.write_i32(i);
+            w.write_i32(0);
+        }
+        w.write_i32(0); // no edges
+        for v in [1, 1, 4, 0, 1, 2, 3, 0, 2, 0, 1, 3, 1, 2, 3, 0] {
+            w.write_i32(v);
+        } // quad split along 1-3
+        for v in [1, 1, 0] {
+            w.write_i32(v);
+        } // polygon group
+        w.write_i32(4);
+        w.write_i32(1);
+        crate::package::primitives::write_fstring_fixed(&mut w, "Position");
+        for v in [1, 4, 1, 4] {
+            w.write_i32(v);
+        }
+        for i in 0..4 {
+            w.write_f32(i as f32);
+            w.write_bytes(&[0; 8]);
+        }
+        w.write_bytes(&[0; 16 + 4 * 8]); // default, flags and remaining empty attribute sets
+        let ctx = Ctx::new(&pkg).unwrap();
+        let src = parse_mesh_description(&w.into_bytes(), &ctx)
+            .unwrap()
+            .unwrap();
+        let (_, b) = finalize_source_model(src, &Props::default(), &HashMap::new(), &[]);
+        let order: Vec<_> = b
+            .indices
+            .iter()
+            .map(|&i| b.positions[i as usize][0] as i32)
+            .collect();
+        assert_eq!(order, [0, 1, 3, 1, 2, 3]);
+    }
 
     #[test]
     fn tail_material_slots_keep_exports_and_holes() {

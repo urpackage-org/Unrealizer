@@ -17,7 +17,7 @@
 set -euo pipefail
 SB=$1 MAP=$2 CMDS=$3 OUT=$4
 mkdir -p "$OUT"
-export WINEPREFIX=${WINEPREFIX:-$HOME/.cache/unrealizer-u2-wine}
+PRIVATE_PREFIX=
 export WINEDEBUG=-all
 # UNREAL2_STEAM=1 (owner's OK needed: it opens a window on their screen):
 # Steam launches the game itself, so its launch check passes; shots are
@@ -32,15 +32,20 @@ if [ "$STEAM_RUN" != 1 ]; then
 fi
 GPID=
 WIN=
+declare -A existing=()
+steam_started=0
 cleanup() {
     [ -n "$GPID" ] && kill "$GPID" 2>/dev/null || true
-    if [ "$STEAM_RUN" = 1 ]; then
-        for pid in $(pgrep -f 'Unreal2\.exe' || true); do kill "$pid" 2>/dev/null || true; done
-        sleep 3
-        for pid in $(pgrep -f 'Unreal2\.exe' || true); do kill -9 "$pid" 2>/dev/null || true; done
+    if [ "$steam_started" = 1 ]; then
+        for sig in TERM KILL; do
+            for pid in $(pgrep -f 'Unreal2\.exe' || true); do
+                [ -n "${existing[$pid]:-}" ] || kill "-$sig" "$pid" 2>/dev/null || true
+            done
+            if [ "$sig" = TERM ]; then sleep 3; fi
+        done
+    elif [ -n "$PRIVATE_PREFIX" ]; then
+        WINEPREFIX=$PRIVATE_PREFIX wineserver -k 2>/dev/null || true
     fi
-    WINEPREFIX=$HOME/.cache/unrealizer-u2-proton/pfx wineserver -k 2>/dev/null || true
-    wineserver -k 2>/dev/null || true
     [ -n "$XPID" ] && kill "$XPID" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -48,7 +53,9 @@ sleep 2
 cd "$SB/System"
 if [ "$STEAM_RUN" = 1 ]; then
     # Always windowed (owner 2026-12-12: never full screen on their desktop).
+    for pid in $(pgrep -f 'Unreal2\.exe' || true); do existing[$pid]=1; done
     steam -applaunch 13200 "$MAP" -windowed >"$OUT/wine.log" 2>&1 &
+    steam_started=1
     for _ in $(seq 1 90); do
         WIN=$(xdotool search --name '^Unreal2$' 2>/dev/null | head -1 || true)
         [ -n "$WIN" ] && break
@@ -63,9 +70,14 @@ if [ "$STEAM_RUN" = 1 ]; then
         exit 4
     fi
 elif [ "${UNREAL2_WINE:-0}" = 1 ]; then
+    if [ -z "${WINEPREFIX:-}" ]; then
+        export WINEPREFIX=$HOME/.cache/unrealizer-u2-wine
+        PRIVATE_PREFIX=$WINEPREFIX
+    fi
     wine Unreal2.exe "$MAP" -windowed -nosound >"$OUT/wine.log" 2>&1 &
 else
     export STEAM_COMPAT_DATA_PATH=$HOME/.cache/unrealizer-u2-proton
+    PRIVATE_PREFIX=$STEAM_COMPAT_DATA_PATH/pfx
     export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam
     export SteamAppId=13200 SteamGameId=13200
     mkdir -p "$STEAM_COMPAT_DATA_PATH"

@@ -80,13 +80,66 @@ pub struct TeamSkin {
     pub report: TeamSkinReport,
 }
 
+/// Where to look for a character's team skins: the source, the given skin
+/// packages (or the UC2 `T_CharacterSkins.utx` beside it) and same-named
+/// sibling packages.
+pub fn team_search_paths(source: &Path, skins: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = vec![source.to_path_buf()];
+    out.extend(skins.iter().cloned());
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if skins.is_empty() {
+        if let Some(path) = [
+            parent.join("T_CharacterSkins.utx"),
+            parent.join("../Textures/T_CharacterSkins.utx"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        {
+            out.push(path);
+        }
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 2 {
+        let prefix = format!("{}_{}", parts[0], parts[1]);
+        let mut siblings: Vec<PathBuf> = std::fs::read_dir(parent)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("upk"))
+                    && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                        let s = s.to_ascii_lowercase();
+                        s.starts_with(&prefix) && !s.contains("_anim") && !s.ends_with("_sf")
+                    })
+                    && p.file_name() != source.file_name()
+                    && !out.contains(p)
+            })
+            .collect();
+        siblings.sort();
+        out.extend(siblings);
+    }
+    out
+}
+
 /// Looks textures up by name across packages, opening each package once.
 /// An opened package and its file bytes.
 type OpenPackage = (Package, Vec<u8>);
 
 pub struct TextureSearch {
     paths: Vec<PathBuf>,
-    open: RefCell<Vec<Option<OpenPackage>>>,
+    open: RefCell<Vec<Option<Vec<OpenPackage>>>>,
 }
 
 impl TextureSearch {
@@ -98,10 +151,31 @@ impl TextureSearch {
         }
     }
 
-    fn load(path: &Path) -> Option<(Package, Vec<u8>)> {
-        let data = Package::decompress_if_compressed(std::fs::read(path).ok()?).ok()?;
-        let pkg = Package::parse(&data).ok()?;
-        Some((pkg, data))
+    fn load(path: &Path) -> Option<Vec<OpenPackage>> {
+        let raw = std::fs::read(path).ok()?;
+        let decode = |bytes| {
+            let data = Package::decompress_if_compressed(bytes).ok()?;
+            Some((Package::parse(&data).ok()?, data))
+        };
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("umd") || e.eq_ignore_ascii_case("umod"))
+        {
+            let archive = crate::archive::umod::read_umod(&raw).ok()?;
+            return Some(
+                archive
+                    .entries
+                    .iter()
+                    .filter(|e| e.name.to_ascii_lowercase().ends_with(".utx"))
+                    .filter_map(|e| {
+                        let start = e.offset as usize;
+                        let end = start.checked_add(e.size as usize)?;
+                        decode(raw.get(start..end)?.to_vec())
+                    })
+                    .collect(),
+            );
+        }
+        Some(decode(raw).into_iter().collect())
     }
 
     /// `<dir>/<name>.png` or `.tga` (case-insensitive), as a texture.
@@ -136,22 +210,19 @@ impl TextureSearch {
                 }
                 continue;
             }
-            if open[i].is_none() {
-                open[i] = Self::load(path);
-            }
-            let Some((pkg, data)) = open[i].as_ref() else {
-                continue;
-            };
-            if !pkg
-                .exports
-                .iter()
-                .any(|e| e.object_name.eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
-            if let Ok(t) = pkg.texture_by_name(name, data) {
-                if t.base().is_some() {
-                    return Some(t);
+            let packages = open[i].get_or_insert_with(|| Self::load(path).unwrap_or_default());
+            for (pkg, data) in packages {
+                if !pkg
+                    .exports
+                    .iter()
+                    .any(|e| e.object_name.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                if let Ok(t) = pkg.texture_by_name(name, data) {
+                    if t.base().is_some() {
+                        return Some(t);
+                    }
                 }
             }
         }
@@ -552,6 +623,51 @@ mod tests {
     fn tex(px: Vec<[u8; 4]>) -> IrTexture {
         let n = px.len() as u32;
         texture_from("t", n, 1, px.concat())
+    }
+
+    #[test]
+    fn team_search_opens_embedded_skin_packages() {
+        let dir = super::super::test_dir("team-umd");
+        let skin = |name, bgra: [u8; 4]| {
+            use crate::package::compact_index::write_compact_index;
+            let mut bytes =
+                crate::package::fixtures::minimal_compact_package(119, false, "Texture", name);
+            // Replace the fixture's empty export with one 1x1 mip.
+            bytes.pop();
+            let offset = bytes.len() as i32 + 3;
+            let mut w = crate::binary::BinaryWriter::new();
+            write_compact_index(&mut w, 21);
+            write_compact_index(&mut w, offset);
+            w.write_bytes(&[0, 1]); // None, one mip
+            w.write_i32(offset + 11);
+            w.write_u8(4);
+            w.write_bytes(&bgra);
+            w.write_i32(1);
+            w.write_i32(1);
+            w.write_bytes(&[0, 0]);
+            bytes.extend(w.into_bytes());
+            bytes
+        };
+        let archive = crate::archive::umod::tests::build_umod(&[
+            ("Body.ukx", &skin("Suit_0", [0, 0, 0, 255])),
+            (
+                "Textures\\PlayerSkins.utx",
+                &skin("Suit_0", [0, 0, 255, 255]),
+            ),
+            ("More.UTX", &skin("Suit_1", [255, 0, 0, 255])),
+        ]);
+        let stock = dir.join("PlayerSkins.utx");
+        std::fs::write(&stock, skin("Suit_0", [0, 255, 0, 255])).unwrap();
+        for ext in ["umd", "umod"] {
+            let path = dir.join(format!("Game.{ext}"));
+            std::fs::write(&path, &archive).unwrap();
+            let search = TextureSearch::new(vec![path, stock.clone()]);
+            let found = resolve_team_skin("Suit", None, &search).unwrap();
+            assert_eq!(found.report.method, TeamMethod::RedBlueHueRotate);
+            assert_eq!(found.teams[0].base().unwrap().pixels, [255, 0, 0, 255]);
+            assert_eq!(found.teams[1].base().unwrap().pixels, [0, 0, 255, 255]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

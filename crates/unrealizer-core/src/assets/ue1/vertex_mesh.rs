@@ -20,7 +20,7 @@
 //!   44 bytes of legacy/unused fields
 //! poly_count * 16-byte polygons:
 //!   u16 vertex_index[3]       (offsets  0..6)
-//!   u8  poly_flags           (offset   6)
+//!   u8  type                 (offset   6, see `poly_flags_for_type`)
 //!   u8  _unused              (offset   7)
 //!   u8  uv[3][2]             (offsets  8..14, byte U/V per corner)
 //!   u8  texture_index        (offset  14)
@@ -40,6 +40,7 @@
 
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
+use crate::ir::material::{PF_MASKED, PF_MODULATED, PF_TRANSLUCENT, PF_TWO_SIDED, PF_UNLIT};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton,
     IrVertex,
@@ -51,9 +52,26 @@ const ANIM_HEADER_SIZE: usize = 4;
 /// One `.3d` polygon: three base-vertex indices plus per-corner byte UVs.
 struct RawPolygon {
     vertex_index: [u16; 3],
-    poly_flags: u8,
+    poly_flags: u32,
     uv: [[u8; 2]; 3],
     texture_index: u8,
+}
+
+/// The `PolyFlags` a triangle's type byte stands for, as the engine's mesh
+/// import maps it: the low four bits are the kind (1 two-sided, 2 translucent,
+/// 3 masked, 4 modulated), `0x10` is unlit. `None` for type 8, the invisible
+/// triangle that only marks where a weapon attaches.
+fn poly_flags_for_type(tri_type: u8) -> Option<u32> {
+    let kind = match tri_type & 0x0F {
+        1 => PF_TWO_SIDED,
+        2 => PF_TRANSLUCENT | PF_TWO_SIDED,
+        3 => PF_MASKED | PF_TWO_SIDED,
+        4 => PF_MODULATED | PF_TWO_SIDED,
+        8 => return None,
+        _ => 0,
+    };
+    let unlit = if tri_type & 0x10 != 0 { PF_UNLIT } else { 0 };
+    Some(kind | unlit)
 }
 
 /// Sign-extend the low `bits` bits of `v` to a signed integer.
@@ -95,7 +113,7 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
         for v in &mut vertex_index {
             *v = r.read_u16()?;
         }
-        let poly_flags = r.read_u8()?;
+        let tri_type = r.read_u8()?;
         let _unused_color = r.read_u8()?;
         let mut uv = [[0u8; 2]; 3];
         for corner in &mut uv {
@@ -104,6 +122,9 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
         }
         let texture_index = r.read_u8()?;
         let _unused = r.read_u8()?;
+        let Some(poly_flags) = poly_flags_for_type(tri_type) else {
+            continue;
+        };
         polys.push(RawPolygon {
             vertex_index,
             poly_flags,
@@ -112,6 +133,12 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
         });
     }
 
+    if polys.is_empty() {
+        return Err(ParseError::InvalidData {
+            offset: DATA_HEADER_SIZE as u64,
+            message: "UE1 vertex mesh has no drawable polygons".into(),
+        });
+    }
     let frames = read_frames(anim, vertex_count)?;
 
     Ok(build_mesh(polys, frames))
@@ -187,28 +214,28 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
 fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalMesh {
     let base_positions = frames.first().cloned().unwrap_or_default();
 
-    // Material slots: one per unique texture index, ordered by first use.
-    let mut material_of_tex: Vec<Option<usize>> = Vec::new();
+    // Material slots: one per texture index and set of flags, ordered by first
+    // use, so a see-through part does not change the solid ones on its skin.
     let mut materials: Vec<IrMeshMaterial> = Vec::new();
-    let mut section_by_tex: Vec<Vec<u32>> = Vec::new();
+    let mut slot_corners: Vec<Vec<u32>> = Vec::new();
 
     let mut vertices: Vec<IrVertex> = Vec::new();
     let mut vertex_base: Vec<usize> = Vec::new(); // base vertex index per render vertex
 
     for poly in &polys {
-        let tex = poly.texture_index as usize;
-        if tex >= material_of_tex.len() {
-            material_of_tex.resize(tex + 1, None);
-            section_by_tex.resize(tex + 1, Vec::new());
-        }
-        if material_of_tex[tex].is_none() {
-            material_of_tex[tex] = Some(materials.len());
-            materials.push(IrMeshMaterial {
-                poly_flags: poly.poly_flags as u32,
-                texture_ref: poly.texture_index as i32,
-                skin_index: poly.texture_index as i32,
+        let tex = poly.texture_index as i32;
+        let slot = materials
+            .iter()
+            .position(|m| m.skin_index == tex && m.poly_flags == poly.poly_flags)
+            .unwrap_or_else(|| {
+                materials.push(IrMeshMaterial {
+                    poly_flags: poly.poly_flags,
+                    texture_ref: tex,
+                    skin_index: tex,
+                });
+                slot_corners.push(Vec::new());
+                materials.len() - 1
             });
-        }
 
         for corner in 0..3 {
             let base = poly.vertex_index[corner] as usize;
@@ -226,7 +253,7 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
             let idx = vertices.len() as u32;
             vertices.push(vertex);
             vertex_base.push(base);
-            section_by_tex[tex].push(idx);
+            slot_corners[slot].push(idx);
         }
     }
 
@@ -234,12 +261,9 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
     // addresses sections as `[first_index, first_index + index_count)`).
     let mut indices = Vec::with_capacity(vertices.len());
     let mut sections = Vec::new();
-    for (tex, run) in section_by_tex.into_iter().enumerate() {
-        if run.is_empty() {
-            continue;
-        }
+    for (slot, run) in slot_corners.into_iter().enumerate() {
         sections.push(IrMeshSection {
-            material_index: material_of_tex[tex].map(|m| m as i32).unwrap_or(tex as i32),
+            material_index: slot as i32,
             first_index: indices.len() as u32,
             index_count: run.len() as u32,
         });
@@ -275,6 +299,41 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_only_hidden_weapon_triangles() {
+        let mut data = vec![0; DATA_HEADER_SIZE];
+        data[0] = 1;
+        data[2] = 3;
+        data.extend([0, 0, 1, 0, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let err = read_vertex_mesh(&data, &[]).unwrap_err();
+        assert!(err.to_string().contains("no drawable polygons"));
+    }
+
+    #[test]
+    fn triangle_types_become_poly_flags() {
+        // Five triangles on texture 2: plain, translucent and unlit, masked,
+        // the weapon placeholder, plain again.
+        let mut data = vec![0u8; DATA_HEADER_SIZE];
+        data[0] = 5;
+        data[2] = 3;
+        for tri_type in [0u8, 0x12, 3, 8, 0] {
+            data.extend_from_slice(&[0, 0, 1, 0, 2, 0, tri_type, 0, 0, 0, 0, 0, 0, 0, 2, 0]);
+        }
+        let mesh = read_vertex_mesh(&data, &[]).unwrap();
+        let flags: Vec<u32> = mesh.materials.iter().map(|m| m.poly_flags).collect();
+        assert_eq!(
+            flags,
+            [
+                0,
+                PF_TRANSLUCENT | PF_TWO_SIDED | PF_UNLIT,
+                PF_MASKED | PF_TWO_SIDED
+            ]
+        );
+        assert!(mesh.materials.iter().all(|m| m.skin_index == 2));
+        let counts: Vec<u32> = mesh.sections.iter().map(|s| s.index_count).collect();
+        assert_eq!(counts, [6, 3, 3]);
+    }
 
     #[test]
     fn reads_alpha_file_whose_frame_size_says_three_bytes_per_vertex() {

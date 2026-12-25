@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game, GameInstall};
 use unrealizer_core::script::compile::{self, CompilePlan, CompileResult, Diagnostic, Severity};
 use unrealizer_core::script::help::{explain_error, explain_symbol, SymbolHelp};
@@ -21,7 +22,7 @@ use unrealizer_core::script::index::ClassIndex;
 use unrealizer_core::script::lexer::{line_of, tokenize, word_at, TokenKind};
 use unrealizer_core::script::outline::{outline, MemberKind};
 use unrealizer_core::script::source::{
-    find_uc_files, read_package_scripts, read_uc_file, ClassSource,
+    find_uc_files, read_package_scripts, read_uc_file, ClassSource, TextEncoding,
 };
 use unrealizer_core::script::templates::{self, Place, TemplateKind};
 use unrealizer_core::script::Dialect;
@@ -77,11 +78,11 @@ struct Buffer {
     text: String,
     saved: String,
     crlf: bool,
-    /// True when original disk bytes were valid UTF-8 (preserve UTF-8 on save).
-    utf8: bool,
+    /// How the file on disk stores its text, so that saving keeps it.
+    encoding: TextEncoding,
     dialect: Dialect,
     /// Where the text came from, for the tab tooltip.
-    origin: String,
+    origin: PathBuf,
     goto_line: Option<usize>,
     /// Byte offset of the text cursor.
     cursor: usize,
@@ -94,6 +95,24 @@ impl Buffer {
 
     fn dirty(&self) -> bool {
         self.text != self.saved
+    }
+
+    fn name(&self) -> String {
+        self.path
+            .as_ref()
+            .map(|p| file_name(p))
+            .unwrap_or_else(|| self.class.clone())
+    }
+
+    /// Whether saving to `path` would drop text this buffer never showed.
+    /// Only a missing file is safe to assume new; other read errors are errors.
+    fn changed_on_disk(&self, path: &Path) -> std::io::Result<bool> {
+        let same = |a: &str, b: &str| a.replace("\r\n", "\n") == b.replace("\r\n", "\n");
+        match read_uc_file(path, self.dialect) {
+            Ok(disk) => Ok(!same(&disk.text, &self.saved) && !same(&disk.text, &self.text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -151,6 +170,8 @@ pub struct ScriptEditor {
     bottom: BottomTab,
     pending_register: Option<CompilePlan>,
     pending_close: Option<u64>,
+    /// A buffer that was not saved because its file changed on disk.
+    pending_overwrite: Option<u64>,
     new_mod: Option<NewMod>,
     highlight: HighlightCache,
     help: Option<(String, Option<SymbolHelp>)>,
@@ -189,6 +210,7 @@ impl Default for ScriptEditor {
             bottom: BottomTab::Problems,
             pending_register: None,
             pending_close: None,
+            pending_overwrite: None,
             new_mod: None,
             highlight: HighlightCache::default(),
             help: None,
@@ -198,6 +220,18 @@ impl Default for ScriptEditor {
         }
         editor
     }
+}
+
+fn has_uc_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("uc"))
+        })
+    })
 }
 
 impl ScriptEditor {
@@ -211,12 +245,7 @@ impl ScriptEditor {
         self.buffers
             .iter()
             .filter(|b| b.dirty())
-            .map(|b| {
-                b.path
-                    .as_ref()
-                    .map(|p| file_name(p))
-                    .unwrap_or_else(|| b.class.clone())
-            })
+            .map(Buffer::name)
             .collect()
     }
 
@@ -269,22 +298,33 @@ impl ScriptEditor {
                 .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("uc")))
             {
                 let dialect = b.dialect;
-                if let Ok(src) = read_uc_file(&path, dialect) {
-                    self.index.insert(src);
-                } else {
-                    let target = normalize_script_path(&path);
-                    let kept: Vec<ClassSource> = self
-                        .index
-                        .classes()
-                        .iter()
-                        .filter(|e| {
-                            e.source.from_package
-                                || normalize_script_path(&e.source.origin) != target
-                        })
-                        .map(|e| (*e.source).clone())
-                        .collect();
+                // Live indexing may have added a different declaration for this file.
+                let target = normalize_script_path(&path);
+                let saved = read_uc_file(&path, dialect)
+                    .ok()
+                    .map(|src| self.index.insert(src));
+                let stale: HashSet<_> = self
+                    .index
+                    .classes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, e)| {
+                        Some(*i) != saved
+                            && !e.source.from_package
+                            && normalize_script_path(&e.source.origin) == target
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if !stale.is_empty() {
                     let mut rebuilt = ClassIndex::default();
-                    rebuilt.extend(kept);
+                    rebuilt.extend(
+                        self.index
+                            .classes()
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !stale.contains(i))
+                            .map(|(_, e)| (*e.source).clone()),
+                    );
                     self.index = rebuilt;
                 }
             }
@@ -519,8 +559,8 @@ impl ScriptEditor {
                         }
                         self.index.insert(src.clone());
                     }
-                    let (crlf, utf8) = file_encoding_flags(path);
-                    self.open_buffer(src, Some(path.to_path_buf()), crlf, utf8);
+                    let (crlf, encoding) = file_format(path);
+                    self.open_buffer(src, Some(path.to_path_buf()), crlf, encoding);
                 }
                 Err(e) => self.note(theme::error(), format!("{}: {e}", path.display())),
             },
@@ -626,7 +666,7 @@ impl ScriptEditor {
         src: ClassSource,
         path: Option<PathBuf>,
         crlf: bool,
-        utf8: bool,
+        encoding: TextEncoding,
     ) -> usize {
         let norm_path = path.as_deref().map(normalize_script_path);
         if let Some(i) = self
@@ -637,6 +677,7 @@ impl ScriptEditor {
                 (None, None) => {
                     b.class.eq_ignore_ascii_case(&src.class)
                         && b.package.eq_ignore_ascii_case(&src.package)
+                        && b.origin == src.origin
                 }
                 _ => false,
             })
@@ -649,12 +690,12 @@ impl ScriptEditor {
             uid: self.next_uid,
             class: src.class.clone(),
             package: src.package.clone(),
-            origin: src.origin.display().to_string(),
-            path: norm_path,
+            origin: src.origin,
+            path: path.map(|p| std::path::absolute(&p).unwrap_or(p)),
             saved: src.text.clone(),
             text: src.text,
             crlf,
-            utf8,
+            encoding,
             dialect: src.dialect,
             goto_line: None,
             cursor: 0,
@@ -680,14 +721,22 @@ impl ScriptEditor {
                 (None, None) => {
                     b.class.eq_ignore_ascii_case(&src.class)
                         && b.package.eq_ignore_ascii_case(&src.package)
+                        && b.origin == src.origin
                 }
                 _ => false,
             });
         let i = match existing {
             Some(i) => i,
             None => {
-                let (crlf, utf8) = path.as_deref().map_or((false, true), file_encoding_flags);
-                self.open_buffer(src, path, crlf, utf8)
+                let (crlf, encoding) = path
+                    .as_deref()
+                    .map_or((false, TextEncoding::Utf8), file_format);
+                // A folder scan can finish after a newer save.
+                let src = path
+                    .as_deref()
+                    .and_then(|p| read_uc_file(p, src.dialect).ok())
+                    .unwrap_or(src);
+                self.open_buffer(src, path, crlf, encoding)
             }
         };
         self.active = Some(i);
@@ -706,7 +755,30 @@ impl ScriptEditor {
         }
     }
 
+    /// Save a buffer, unless another program changed its file since it was
+    /// opened. Then ask first.
     fn save(&mut self, i: usize) -> bool {
+        let b = &self.buffers[i];
+        match b.path.as_deref().map(|p| b.changed_on_disk(p)) {
+            Some(Ok(true)) => {
+                let msg = format!("{} was changed by another program; not saved.", b.name());
+                self.pending_overwrite = Some(b.uid);
+                self.note(theme::warn(), msg);
+                false
+            }
+            Some(Err(e)) => {
+                let msg = format!(
+                    "Couldn't save {}: it can't be read to check for other changes: {e}",
+                    b.name()
+                );
+                self.note(theme::error(), msg);
+                false
+            }
+            _ => self.write(i),
+        }
+    }
+
+    fn write(&mut self, i: usize) -> bool {
         let b = &mut self.buffers[i];
         let Some(path) = b.path.clone() else {
             return false;
@@ -716,10 +788,10 @@ impl ScriptEditor {
         } else {
             b.text.clone()
         };
-        let bytes = encode_script_bytes(text, b.utf8);
+        let bytes = b.encoding.encode(&text);
         let result = crate::prefs::non_empty_parent(&path)
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| write_atomic_file(&path, &bytes));
+            .and_then(|_| write_atomic(&path, &bytes));
         match result {
             Ok(()) => {
                 b.saved = b.text.clone();
@@ -790,8 +862,25 @@ impl ScriptEditor {
 
     fn create_mod(&mut self, m: &NewMod) {
         let (classes, system, config) = self.mod_layout(&m.package);
+        // A compiled package without sources is someone else's mod, and
+        // compiling a new one of that name would replace it. UT3 builds into
+        // its user folder, so the compiler plan says where to look.
+        let built = self
+            .current_install()
+            .and_then(|i| compile::plan(i, &m.package).ok())
+            .map_or_else(|| system.join(format!("{}.u", m.package)), |p| p.output);
+        if built.is_file() && !has_uc_files(&classes) {
+            self.note(
+                theme::error(),
+                format!(
+                    "{} already exists. Pick another package name.",
+                    built.display()
+                ),
+            );
+            return;
+        }
         let files = templates::render(m.kind, m.dialect, &m.package, &m.name);
-        let mut opened = 0;
+        let mut primary = None;
         for f in files {
             let dir = match f.place {
                 Place::Classes => &classes,
@@ -817,39 +906,29 @@ impl ScriptEditor {
                 }
                 self.note(theme::ok(), format!("Created {}", path.display()));
             }
-            let class = f
-                .name
-                .rsplit_once('.')
-                .map_or(f.name.clone(), |(s, _)| s.to_string());
-            let src = ClassSource {
-                class,
-                package: m.package.clone(),
-                dialect: m.dialect,
-                text: std::fs::read_to_string(&path)
-                    .unwrap_or(f.contents)
-                    .replace("\r\n", "\n"),
-                origin: path.clone(),
-                from_package: false,
+            let mut src = match read_uc_file(&path, m.dialect) {
+                Ok(src) => src,
+                Err(e) => {
+                    self.note(
+                        theme::error(),
+                        format!("Couldn't read {}: {e}", path.display()),
+                    );
+                    continue;
+                }
             };
+            src.package = m.package.clone();
+            let main = f.place == Place::Classes && src.class == m.name;
             if f.place == Place::Classes {
                 self.index.insert(src.clone());
             }
-            let (crlf, utf8) = if path.exists() {
-                file_encoding_flags(&path)
-            } else {
-                (true, true)
-            };
-            self.open_buffer(src, Some(path), crlf, utf8);
-            opened += 1;
+            let (crlf, encoding) = file_format(&path);
+            let i = self.open_buffer(src, Some(path), crlf, encoding);
+            if main {
+                primary = Some(i);
+            }
         }
         self.mod_dir = Some(classes);
-        if opened > 0 {
-            self.active = self
-                .buffers
-                .iter()
-                .position(|b| b.class == m.name)
-                .or(self.active);
-        }
+        self.active = primary.or(self.active);
     }
 
     fn new_subclass(&mut self, parent: &str) {
@@ -883,25 +962,27 @@ impl ScriptEditor {
             self.open_path(&egui::Context::default(), &path);
             return;
         }
-        let i = self.open_buffer(src, Some(path), true, true);
+        let i = self.open_buffer(src, Some(path), true, TextEncoding::Utf8);
         self.buffers[i].saved.clear(); // unsaved until the user saves
         self.reindex(i);
     }
 
     // ---- compiling ------------------------------------------------------
 
-    fn compile_package(&self) -> Option<String> {
-        let dir = self
-            .active
+    fn compile_classes(&self) -> Option<&Path> {
+        self.active
             .and_then(|i| self.buffers[i].path.as_ref())
             .and_then(|p| p.parent())
             .filter(|d| {
                 d.file_name()
                     .is_some_and(|n| n.eq_ignore_ascii_case("Classes"))
             })
-            .map(Path::to_path_buf)
-            .or_else(|| self.mod_dir.clone())?;
-        dir.parent()
+            .or(self.mod_dir.as_deref())
+    }
+
+    fn compile_package(&self) -> Option<String> {
+        self.compile_classes()?
+            .parent()
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
     }
@@ -929,8 +1010,7 @@ impl ScriptEditor {
             return;
         }
         let in_place = self
-            .mod_dir
-            .as_ref()
+            .compile_classes()
             .is_some_and(|d| same_dir(d, &plan.classes_dir));
         if !in_place {
             self.note(
@@ -947,18 +1027,30 @@ impl ScriptEditor {
             self.pending_register = Some(plan);
             return;
         }
-        for i in 0..self.buffers.len() {
-            if self.buffers[i].dirty() && !self.buffers[i].read_only() {
-                self.save(i);
-            }
+        self.start_compile(ctx, plan);
+    }
+
+    /// Run the plan the user approved, not one rebuilt from whichever tab is
+    /// open by now.
+    fn approve_registration(&mut self, ctx: &egui::Context) {
+        if let Some(plan) = self.pending_register.take() {
+            self.start_compile(ctx, plan);
+        }
+    }
+
+    /// Save, then run a plan that passed [`Self::compile`]'s checks.
+    fn start_compile(&mut self, ctx: &egui::Context, plan: CompilePlan) {
+        if !self.save_all_dirty() {
+            return;
         }
         self.note(theme::text(), format!("Running {}", plan.command_line()));
-        self.busy = Some(format!("Compiling {package}…"));
+        self.busy = Some(format!("Compiling {}…", plan.package));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile::run(&plan).map_err(|e| format!("Couldn't run the compiler: {e}"))
+                compile::run_registered(&plan)
+                    .map_err(|e| format!("Couldn't run the compiler: {e}"))
             })) {
                 Ok(r) => r,
                 Err(_) => Err("Internal panic while running the compiler".into()),
@@ -968,21 +1060,36 @@ impl ScriptEditor {
         });
     }
 
+    fn diagnostic_buffer(&self, diag: &Diagnostic) -> Option<usize> {
+        let package = diagnostic_package(diag);
+        self.buffers.iter().position(|b| {
+            !b.read_only()
+                && b.class.eq_ignore_ascii_case(&diag.class)
+                && package.is_none_or(|pkg| b.package.eq_ignore_ascii_case(pkg))
+        })
+    }
+
     fn open_diagnostic(&mut self, d: usize) {
         self.selected_diag = Some(d);
         let diag = self.diagnostics[d].clone();
-        if let Some(i) = self
-            .buffers
-            .iter()
-            .position(|b| !b.read_only() && b.class.eq_ignore_ascii_case(&diag.class))
-        {
+        if let Some(i) = self.diagnostic_buffer(&diag) {
             self.active = Some(i);
             self.buffers[i].goto_line = Some(diag.line);
             return;
         }
-        if let Some(path) = self
-            .mod_dir
-            .as_ref()
+        // The last opened mod can be another one than the one compiled.
+        let package = diagnostic_package(&diag);
+        let dir = [self.compile_classes(), self.mod_dir.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|d| {
+                package.is_none_or(|pkg| {
+                    d.parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(pkg))
+                })
+            });
+        if let Some(path) = dir
             .map(|d| d.join(format!("{}.uc", diag.class)))
             .filter(|p| p.is_file())
         {
@@ -1028,6 +1135,9 @@ impl ScriptEditor {
         self.new_mod_window(&ctx);
         self.register_window(&ctx);
         self.close_confirm_window(&ctx);
+        if self.has_pending_file_conflict() {
+            self.draw_pending_file_conflict(&ctx);
+        }
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1042,8 +1152,9 @@ impl ScriptEditor {
         });
         if save {
             if let Some(i) = self.active {
-                self.save(i);
-                self.reindex(i);
+                if self.save(i) {
+                    self.reindex(i);
+                }
             }
         }
         if f12 {
@@ -1117,8 +1228,9 @@ impl ScriptEditor {
                     });
                     if ui.add_enabled(editable, egui::Button::new("💾 Save")).on_hover_text("Ctrl+S").clicked() {
                         if let Some(i) = self.active {
-                            self.save(i);
-                            self.reindex(i);
+                            if self.save(i) {
+                                self.reindex(i);
+                            }
                         }
                     }
                     let can_compile = self.install.is_some() && self.busy.is_none();
@@ -1559,10 +1671,12 @@ impl ScriptEditor {
                             let tip = if b.read_only() {
                                 format!(
                                     "{}.{} from {} (read-only: subclass it to change it)",
-                                    b.package, b.class, b.origin
+                                    b.package,
+                                    b.class,
+                                    b.origin.display()
                                 )
                             } else {
-                                b.origin.clone()
+                                b.origin.display().to_string()
                             };
                             let r = r.on_hover_text(format!(
                                 "{tip}\nMiddle-click to close. Right-click for more."
@@ -1647,9 +1761,7 @@ impl ScriptEditor {
         let error_lines: HashSet<usize> = self
             .diagnostics
             .iter()
-            .filter(|d| {
-                d.class.eq_ignore_ascii_case(&self.buffers[i].class) && !self.buffers[i].read_only()
-            })
+            .filter(|d| self.diagnostic_buffer(d) == Some(i))
             .map(|d| d.line)
             .collect();
         let b = &mut self.buffers[i];
@@ -1844,7 +1956,7 @@ impl ScriptEditor {
                     plan.ini_section
                 ));
                 ui.label(RichText::new(&plan.ini_line).monospace().color(theme::text_bright()));
-                ui.label(RichText::new(format!("A backup is saved as {}.bak first.", file_name(&plan.ini))).size(11.0).color(theme::text_dim()));
+                ui.label(RichText::new(format!("A backup is saved as {}.bak first. If the compile fails, the line is taken out again.", file_name(&plan.ini))).size(11.0).color(theme::text_dim()));
                 ui.horizontal(|ui| {
                     if ui.button("Add it and compile").clicked() {
                         decided = Some(true);
@@ -1855,24 +1967,94 @@ impl ScriptEditor {
                 });
             });
         match decided {
-            Some(true) => {
-                self.pending_register = None;
-                match compile::register(&plan) {
-                    Ok(_) => {
-                        self.note(
-                            theme::ok(),
-                            format!("Added {} to {}", plan.ini_line, plan.ini.display()),
-                        );
-                        self.compile(ctx);
-                    }
-                    Err(e) => self.note(
-                        theme::error(),
-                        format!("Couldn't update {}: {e}", plan.ini.display()),
-                    ),
-                }
-            }
+            Some(true) => self.approve_registration(ctx),
             Some(false) => self.pending_register = None,
             None => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_text_for_test(&mut self, text: &str) {
+        if let Some(b) = self.active.and_then(|i| self.buffers.get_mut(i)) {
+            b.text = text.into();
+        }
+    }
+
+    /// True while an unsaved buffer waits for the user because its file
+    /// changed on disk.
+    pub(crate) fn has_pending_file_conflict(&self) -> bool {
+        self.pending_overwrite
+            .is_some_and(|uid| self.buffers.iter().any(|b| b.uid == uid))
+    }
+
+    /// Draw the "File changed on disk" window, if one is waiting. [`Self::ui`]
+    /// already does; call this only on frames where `ui` isn't drawn.
+    pub(crate) fn draw_pending_file_conflict(&mut self, ctx: &egui::Context) {
+        let Some(uid) = self.pending_overwrite else {
+            return;
+        };
+        let Some(i) = self.buffers.iter().position(|b| b.uid == uid) else {
+            self.pending_overwrite = None;
+            return;
+        };
+        let name = self.buffers[i].name();
+        let mut keep_mine = None;
+        let mut cancel = false;
+        egui::Window::new("File changed on disk")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Another program changed {name} after you opened it here."
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Overwrite")
+                        .on_hover_text("Save your text and drop the other program's changes.")
+                        .clicked()
+                    {
+                        keep_mine = Some(true);
+                    }
+                    if ui
+                        .button("Reload")
+                        .on_hover_text("Load the file again and drop your unsaved edits.")
+                        .clicked()
+                    {
+                        keep_mine = Some(false);
+                    }
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if let Some(keep_mine) = keep_mine {
+            self.settle_overwrite(i, keep_mine);
+        } else if cancel {
+            self.pending_overwrite = None;
+        }
+    }
+
+    /// Write the buffer over the changed file, or load that file again.
+    fn settle_overwrite(&mut self, i: usize, keep_mine: bool) {
+        self.pending_overwrite = None;
+        if keep_mine {
+            if self.write(i) {
+                self.reindex(i);
+            }
+            return;
+        }
+        let b = &mut self.buffers[i];
+        let Some(path) = b.path.clone() else { return };
+        match read_uc_file(&path, b.dialect) {
+            Ok(src) => {
+                (b.crlf, b.encoding) = file_format(&path);
+                b.saved = src.text.clone();
+                b.text = src.text;
+                b.cursor = 0;
+                self.reindex(i);
+            }
+            Err(e) => self.note(theme::error(), format!("{}: {e}", path.display())),
         }
     }
 
@@ -1888,11 +2070,7 @@ impl ScriptEditor {
             self.close_buffer(i);
             return;
         }
-        let name = self.buffers[i]
-            .path
-            .as_ref()
-            .map(|p| file_name(p))
-            .unwrap_or_else(|| self.buffers[i].class.clone());
+        let name = self.buffers[i].name();
         let can_save = self.buffers[i].path.is_some();
         enum CloseAction {
             SaveAndClose,
@@ -1934,6 +2112,13 @@ impl ScriptEditor {
             None => {}
         }
     }
+}
+
+/// The package in a compiler diagnostic's `<Package>/Classes/<File>` path.
+fn diagnostic_package(diag: &Diagnostic) -> Option<&str> {
+    let mut parts = diag.file.rsplit(['/', '\\']);
+    parts.nth(1).filter(|s| s.eq_ignore_ascii_case("Classes"))?;
+    parts.next()
 }
 
 /// Resolve a script path to a canonical key for deduplicating open tabs and
@@ -2090,40 +2275,15 @@ fn same_dir(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-fn file_encoding_flags(path: &Path) -> (bool, bool) {
+/// Whether the file has Windows line ends, and how it stores its text.
+fn file_format(path: &Path) -> (bool, TextEncoding) {
     match std::fs::read(path) {
-        Ok(b) => (
-            b.windows(2).any(|w| w == b"\r\n"),
-            std::str::from_utf8(&b).is_ok(),
-        ),
-        Err(_) => (false, true),
+        Ok(b) => {
+            let encoding = TextEncoding::of(&b);
+            (encoding.decode(&b).contains("\r\n"), encoding)
+        }
+        Err(_) => (false, TextEncoding::Utf8),
     }
-}
-
-fn encode_script_bytes(text: String, utf8: bool) -> Vec<u8> {
-    if utf8 {
-        return text.into_bytes();
-    }
-    if text.chars().all(|c| (c as u32) < 256) {
-        text.chars().map(|c| c as u8).collect()
-    } else {
-        text.into_bytes()
-    }
-}
-
-fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unrealizer");
-    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
 fn file_name(path: &Path) -> String {
@@ -2178,6 +2338,254 @@ fn class_menu(
 mod tests {
     use super::*;
 
+    fn test_mod() -> NewMod {
+        NewMod {
+            kind: TemplateKind::Mutator,
+            package: "Alpha".into(),
+            name: "MyMutator".into(),
+            dialect: Dialect::Ue2,
+        }
+    }
+
+    fn with_editor(test: impl FnOnce(&mut ScriptEditor, &Path)) {
+        let root = std::env::temp_dir().join(format!("script-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let mut ed = ScriptEditor {
+            installs: vec![GameInstall {
+                game: Game::Ut2004,
+                root: root.clone(),
+            }],
+            install: Some(0),
+            ..Default::default()
+        };
+        test(&mut ed, &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_mod_keeps_package_name() {
+        with_editor(|ed, root| {
+            let dir = root.join("Checkout/Classes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(root.join("Checkout"), root.join("Alpha")).unwrap();
+            ed.create_mod(&test_mod());
+            let active = ed.active;
+            ed.open_path(&egui::Context::default(), &dir.join("MyMutator.uc"));
+            assert_eq!(ed.active, active);
+            assert_eq!(ed.compile_package().as_deref(), Some("Alpha"));
+        });
+    }
+
+    #[test]
+    fn discard_removes_renamed_declaration() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            let i = ed.active.unwrap();
+            ed.buffers[i].text = "class Renamed extends Actor;".into();
+            ed.reindex(i);
+            ed.discard_buffer(i);
+            assert!(ed.index.find("Renamed").is_none());
+            assert!(ed.index.find("MyMutator").is_some());
+        });
+    }
+
+    #[test]
+    fn late_scan_cannot_reopen_old_source() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            let i = ed.active.unwrap();
+            let old = read_uc_file(ed.buffers[i].path.as_ref().unwrap(), Dialect::Ue2).unwrap();
+            ed.buffers[i].text.push_str("\n// saved");
+            assert!(ed.save_all_dirty());
+            ed.tx
+                .send(Job::Classes {
+                    sources: vec![old],
+                    label: "scan".into(),
+                    notes: vec![],
+                    auto_open: None,
+                })
+                .unwrap();
+            ed.poll_jobs();
+            ed.close_buffer(i);
+            ed.open_class(ed.index.find("MyMutator").unwrap(), 1);
+            assert!(ed.buffers[ed.active.unwrap()].text.ends_with("// saved"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_uses_active_classes_folder() {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let installed = ed.active.unwrap();
+            let other = root.join("dev/Alpha/Classes");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("Foo.uc"), "class Foo extends Actor;").unwrap();
+            ed.open_path(&egui::Context::default(), &other.join("Foo.uc"));
+            let external = ed.active;
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            std::fs::write(sys.join("UCC"), "").unwrap();
+            let ctx = egui::Context::default();
+            ed.active = Some(installed);
+            ed.compile(&ctx);
+            assert!(ed.pending_register.take().is_some());
+            ed.mod_dir = Some(root.join("Alpha/Classes"));
+            ed.active = external;
+            ed.compile(&ctx);
+            assert!(ed.pending_register.is_none());
+            assert!(ed
+                .messages
+                .last()
+                .unwrap()
+                .1
+                .contains("compiles sources from"));
+        });
+    }
+
+    #[test]
+    fn packaged_tabs_distinguish_game_origins() {
+        let mut ed = ScriptEditor::default();
+        for game in ["one", "two", "one"] {
+            let src = ClassSource {
+                class: "Actor".into(),
+                package: "Engine".into(),
+                dialect: Dialect::Ue2,
+                origin: PathBuf::from(game).join("Engine.u"),
+                text: game.into(),
+                from_package: true,
+            };
+            let c = ed.index.insert(src);
+            ed.open_class(c, 1);
+            assert_eq!(ed.buffers[ed.active.unwrap()].text, game);
+        }
+        assert_eq!(ed.buffers.len(), 2);
+    }
+
+    #[test]
+    fn diagnostic_targets_named_package() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            ed.create_mod(&NewMod {
+                package: "Beta".into(),
+                ..test_mod()
+            });
+            ed.diagnostics.push(Diagnostic {
+                file: r"..\Beta\Classes\MyMutator.uc".into(),
+                class: "MyMutator".into(),
+                severity: Severity::Error,
+                line: 4,
+                message: "error".into(),
+            });
+            ed.open_diagnostic(0);
+            let b = &ed.buffers[ed.active.unwrap()];
+            assert_eq!(b.package, "Beta");
+            assert_eq!(b.goto_line, Some(4));
+            assert_eq!(ed.diagnostic_buffer(&ed.diagnostics[0]), ed.active);
+            // Without a tab for that package, the other mod's file is not it.
+            ed.close_buffer(ed.active.unwrap());
+            assert_eq!(ed.diagnostic_buffer(&ed.diagnostics[0]), None);
+            ed.mod_dir = Some(ed.mod_layout("Alpha").0);
+            ed.active = None;
+            ed.open_diagnostic(0);
+            assert_ne!(
+                ed.active.map(|i| ed.buffers[i].package.as_str()),
+                Some("Alpha")
+            );
+        });
+    }
+
+    #[test]
+    fn new_mod_selects_its_own_class() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            ed.create_mod(&NewMod {
+                package: "Beta".into(),
+                ..test_mod()
+            });
+            assert_eq!(ed.compile_package().as_deref(), Some("Beta"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_compile_takes_the_package_line_back() {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            // Not a program, so running it fails.
+            std::fs::write(sys.join("UCC"), "").unwrap();
+            let ini = sys.join("UT2004.ini");
+            let before = "[Editor.EditorEngine]\r\nEditPackages=Core\r\n";
+            std::fs::write(&ini, before).unwrap();
+            let ctx = egui::Context::default();
+            ed.compile(&ctx);
+            assert!(ed.pending_register.is_some());
+            ed.approve_registration(&ctx);
+            assert!(ed.busy.is_some(), "{:?}", ed.messages);
+            while ed.busy.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ed.poll_jobs();
+            }
+            assert_eq!(std::fs::read_to_string(&ini).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn new_mod_reads_existing_latin1() {
+        with_editor(|ed, root| {
+            let dir = root.join("Alpha/Classes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("MyMutator.uc"), b"// caf\xe9\r\n").unwrap();
+            ed.create_mod(&test_mod());
+            assert_eq!(ed.buffers[ed.active.unwrap()].text, "// café\n");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_failed_compile(check: impl FnOnce(&ScriptEditor)) {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            std::fs::write(sys.join("UCC"), "").unwrap();
+            std::fs::write(
+                sys.join("UT2004.ini"),
+                "[Editor.EditorEngine]\nEditPackages=Alpha\n",
+            )
+            .unwrap();
+            ed.buffers[ed.active.unwrap()].text.push_str("\n// updated");
+            ed.new_subclass("Actor");
+            std::fs::create_dir(root.join("Alpha/Classes/MyActor.uc")).unwrap();
+            ed.compile(&egui::Context::default());
+            check(ed);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_reindexes_saved_files() {
+        with_failed_compile(|ed| {
+            let c = ed.index.find("MyMutator").unwrap();
+            assert!(ed.index.get(c).unwrap().source.text.ends_with("// updated"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_stops_on_save_error() {
+        with_failed_compile(|ed| {
+            assert!(ed
+                .messages
+                .iter()
+                .any(|(_, msg)| msg.contains("Couldn't save")));
+            assert!(ed.has_dirty_buffers());
+            assert!(ed.busy.is_none());
+        });
+    }
+
     #[test]
     fn highlight_keeps_text_and_marks_errors() {
         let src = "class A extends B;\nvar int X;\n// c\n";
@@ -2228,9 +2636,184 @@ mod tests {
     }
 
     #[test]
-    fn encode_script_bytes_preserves_original_encoding() {
-        assert_eq!(encode_script_bytes("café".into(), true), "café".as_bytes());
-        assert_eq!(encode_script_bytes("café".into(), false), b"caf\xe9");
+    fn saving_preserves_the_original_encoding() {
+        with_editor(|ed, root| {
+            let path = root.join("Mod.uc");
+            for encoding in [
+                TextEncoding::Utf8,
+                TextEncoding::Utf8Bom,
+                TextEncoding::Latin1,
+                TextEncoding::Utf16Le,
+                TextEncoding::Utf16Be,
+                TextEncoding::Utf16LeNoBom,
+                TextEncoding::Utf16BeNoBom,
+            ] {
+                std::fs::write(&path, encoding.encode("// café\r\n")).unwrap();
+                ed.open_path(&egui::Context::default(), &path);
+                let i = ed.active.unwrap();
+                assert_eq!(ed.buffers[i].text, "// café\n");
+                ed.buffers[i].text.push_str("// é\n");
+                assert!(ed.save(i));
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    encoding.encode("// café\r\n// é\r\n"),
+                    "{encoding:?}"
+                );
+                ed.close_buffer(i);
+            }
+        });
+    }
+
+    #[test]
+    fn saving_asks_before_dropping_another_programs_changes() {
+        with_editor(|ed, root| {
+            let path = root.join("Mod.uc");
+            std::fs::write(&path, "one\r\n").unwrap();
+            ed.open_path(&egui::Context::default(), &path);
+            let i = ed.active.unwrap();
+            let read = || std::fs::read_to_string(&path).unwrap();
+            // Saving twice is fine, also with pasted Windows line ends.
+            ed.buffers[i].text = "mine\r\n".into();
+            assert!(ed.save(i) && ed.save(i));
+            assert_eq!(read(), "mine\r\n");
+
+            std::fs::write(&path, "theirs\r\n").unwrap();
+            ed.buffers[i].text = "mine two\n".into();
+            assert!(!ed.save(i));
+            assert!(!ed.save_all_dirty());
+            assert_eq!(read(), "theirs\r\n");
+            assert_eq!(ed.pending_overwrite, Some(ed.buffers[i].uid));
+            assert!(ed.has_pending_file_conflict());
+            ed.settle_overwrite(i, true);
+            assert_eq!(read(), "mine two\r\n");
+            assert!(ed.pending_overwrite.is_none() && !ed.buffers[i].dirty());
+            assert!(!ed.has_pending_file_conflict());
+
+            std::fs::write(&path, "theirs\n").unwrap();
+            ed.buffers[i].text = "mine three\n".into();
+            assert!(!ed.save(i));
+            ed.settle_overwrite(i, false);
+            assert_eq!(ed.buffers[i].text, "theirs\n");
+            assert_eq!(read(), "theirs\n");
+            assert!(!ed.has_dirty_buffers());
+        });
+    }
+
+    #[test]
+    fn new_mod_leaves_a_compiled_package_alone() {
+        with_editor(|ed, root| {
+            let built = root.join("System/Alpha.u");
+            std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+            std::fs::write(&built, "someone else's mod").unwrap();
+            ed.create_mod(&test_mod());
+            assert!(ed.buffers.is_empty());
+            assert!(!root.join("Alpha").exists());
+            assert!(ed
+                .messages
+                .iter()
+                .any(|(_, m)| m.contains("already exists")));
+
+            // With its sources it is the user's own mod.
+            std::fs::create_dir_all(root.join("Alpha/Classes")).unwrap();
+            std::fs::write(
+                root.join("Alpha/Classes/Existing.uc"),
+                "class Existing extends Actor;\r\n",
+            )
+            .unwrap();
+            ed.create_mod(&test_mod());
+            assert!(!ed.buffers.is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_mod_leaves_a_compiled_ut3_package_alone() {
+        with_editor(|ed, root| {
+            let steamapps = root.join("steamapps");
+            let user = steamapps.join(
+                "compatdata/13210/pfx/drive_c/users/steamuser/Documents/My Games/Unreal Tournament 3/UTGame",
+            );
+            let built = user.join("Unpublished/CookedPC/Script/Alpha.u");
+            std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+            std::fs::write(&built, "someone else's mod").unwrap();
+            // The plan only finds the prefix when a Proton build is there.
+            let wine = steamapps.join("common/Proton/files/bin/wine");
+            std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+            std::fs::write(&wine, "").unwrap();
+            ed.installs = vec![GameInstall {
+                game: Game::Ut3,
+                root: steamapps.join("common/Unreal Tournament 3"),
+            }];
+            ed.create_mod(&NewMod {
+                dialect: Dialect::Ue3,
+                ..test_mod()
+            });
+            assert!(ed.buffers.is_empty());
+            assert!(!user.join("Src").exists());
+            assert!(ed
+                .messages
+                .iter()
+                .any(|(_, m)| m.contains("already exists")));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_refuses_a_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        with_editor(|ed, root| {
+            let path = root.join("Mod.uc");
+            std::fs::write(&path, "one\n").unwrap();
+            ed.open_path(&egui::Context::default(), &path);
+            let i = ed.active.unwrap();
+            ed.buffers[i].text = "mine\n".into();
+            std::fs::write(&path, "theirs\n").unwrap();
+            let mode = |m| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+            };
+            mode(0o200);
+            // Root reads it anyway, so there is nothing to check then.
+            if std::fs::read(&path).is_err() {
+                assert!(!ed.save(i));
+                assert!(ed.buffers[i].dirty());
+            }
+            mode(0o600);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn approval_compiles_the_package_it_asked_about() {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let alpha = ed.active;
+            ed.create_mod(&NewMod {
+                package: "Beta".into(),
+                ..test_mod()
+            });
+            let beta = ed.active;
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            // A compiler that builds Alpha: `sh make` runs the script `make`.
+            std::os::unix::fs::symlink("/bin/sh", sys.join("UCC")).unwrap();
+            std::fs::write(sys.join("make"), "echo built > Alpha.u\n").unwrap();
+            let ini = sys.join("UT2004.ini");
+            std::fs::write(&ini, "[Editor.EditorEngine]\n").unwrap();
+            let ctx = egui::Context::default();
+            ed.active = alpha;
+            ed.compile(&ctx);
+            ed.active = beta;
+            ed.approve_registration(&ctx);
+            while ed.busy.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ed.poll_jobs();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&ini).unwrap(),
+                "[Editor.EditorEngine]\nEditPackages=Alpha\n"
+            );
+        });
     }
 
     #[test]
@@ -2244,7 +2827,7 @@ mod tests {
             text: "class MyMod extends Mutator;\n// edited".into(),
             saved: "class MyMod extends Mutator;".into(),
             crlf: false,
-            utf8: true,
+            encoding: TextEncoding::Utf8,
             dialect: Dialect::Ue2,
             origin: "/tmp/MyMod.uc".into(),
             goto_line: None,
@@ -2258,7 +2841,7 @@ mod tests {
             text: "class CleanMod extends Mutator;".into(),
             saved: "class CleanMod extends Mutator;".into(),
             crlf: false,
-            utf8: true,
+            encoding: TextEncoding::Utf8,
             dialect: Dialect::Ue2,
             origin: "/tmp/CleanMod.uc".into(),
             goto_line: None,
@@ -2304,8 +2887,8 @@ mod tests {
             origin: file.clone(),
             from_package: false,
         };
-        let i1 = ed.open_buffer(src.clone(), Some(file.clone()), false, true);
-        let i2 = ed.open_buffer(src, Some(dot_path.clone()), false, true);
+        let i1 = ed.open_buffer(src.clone(), Some(file.clone()), false, TextEncoding::Utf8);
+        let i2 = ed.open_buffer(src, Some(dot_path.clone()), false, TextEncoding::Utf8);
         assert_eq!(i1, i2);
         assert_eq!(ed.buffers.len(), 1);
 
@@ -2319,9 +2902,9 @@ mod tests {
             text: "class SameClass extends Actor;\n// edit 2".into(),
             saved: "class SameClass extends Actor;".into(),
             crlf: false,
-            utf8: true,
+            encoding: TextEncoding::Utf8,
             dialect: Dialect::Ue2,
-            origin: file.display().to_string(),
+            origin: file.clone(),
             goto_line: None,
             cursor: 0,
         });
@@ -2353,7 +2936,7 @@ mod tests {
             origin: path.clone(),
             from_package: false,
         };
-        let i = ed.open_buffer(src, Some(path), true, true);
+        let i = ed.open_buffer(src, Some(path), true, TextEncoding::Utf8);
         ed.buffers[i].saved.clear();
         ed.reindex(i);
         assert!(ed.index.find("MyMutator").is_some());
@@ -2361,6 +2944,63 @@ mod tests {
         ed.discard_buffer(i);
         assert!(ed.buffers.is_empty());
         assert!(ed.index.find("MyMutator").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ut3_create_mod_refuses_existing_package_with_empty_classes_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-ut3-empty-classes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let steamapps = dir.join("steamapps");
+        let root = steamapps.join("common/Unreal Tournament 3");
+        let user = steamapps.join(
+            "compatdata/13210/pfx/drive_c/users/steamuser/Documents/My Games/Unreal Tournament 3/UTGame",
+        );
+        let wine = steamapps.join("common/Proton/files/bin/wine");
+        let classes = user.join("Src/Alpha/Classes");
+        let script_dir = user.join("Unpublished/CookedPC/Script");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&classes).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+        std::fs::write(&wine, "").unwrap();
+        let built = script_dir.join("Alpha.u");
+        std::fs::write(&built, b"existing").unwrap();
+
+        let mut ed = ScriptEditor {
+            installs: vec![GameInstall {
+                game: Game::Ut3,
+                root,
+            }],
+            install: Some(0),
+            ..Default::default()
+        };
+        ed.create_mod(&NewMod {
+            kind: templates::TemplateKind::Mutator,
+            dialect: Dialect::Ue3,
+            package: "Alpha".into(),
+            name: "AlphaActor".into(),
+        });
+        assert!(!classes.join("AlphaActor.uc").exists());
+        assert_eq!(std::fs::read(&built).unwrap(), b"existing");
+        assert!(ed
+            .messages
+            .iter()
+            .any(|(_, msg)| msg.contains("already exists. Pick another package name.")));
+
+        // Once the folder actually contains a .uc source file, it is treated as owned.
+        std::fs::write(classes.join("Owned.uc"), "class Owned extends Actor;\r\n").unwrap();
+        ed.create_mod(&NewMod {
+            kind: templates::TemplateKind::Mutator,
+            dialect: Dialect::Ue3,
+            package: "Alpha".into(),
+            name: "AlphaActor".into(),
+        });
+        assert!(classes.join("AlphaActor.uc").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

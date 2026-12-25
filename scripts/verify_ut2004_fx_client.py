@@ -1361,7 +1361,7 @@ def main() -> int:
     try:
         bot_opts = ("?Game=XGame.xTeamGame?SpectatorOnly=1?NumBots=0?MinPlayers=0"
                     "?bAutoNumBots=false?GoalScore=0?TimeLimit=0")
-        if a.walk and a.windows:
+        if (a.walk or a.lineup) and a.windows:
             a.out.mkdir(parents=True, exist_ok=True)
             log = run_win_client(disp, 900, "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=0?bAutoNumBots=false?SpectatorOnly=1",
                                  a.out / "lineup.mp4", "CTF-FaceClassic")
@@ -1390,6 +1390,8 @@ def main() -> int:
     lines = [l.split("[UFX] ", 1)[1].strip() for l in log.splitlines() if "[UFX] " in l]
     bad = [l for l in log.splitlines() if re.search(r"Accessed None|Critical:|Failed to load", l)
            and any(n in l for n in names + ["UC2", "UT3", "U2", "UC1", "UT99"])]
+    if a.walk and "NOSPACE" in lines:
+        bad.append("[UFX] NOSPACE")
     rep = {"names": names, "done": "DONE" in lines, "lines": lines, "bad_log_lines": bad[:40],
            "screenshots": [s.name for s in shots]}
     (a.out / "fx_report.json").write_text(json.dumps(rep, indent=1))

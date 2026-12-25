@@ -260,7 +260,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let duv2 = dpdy(in.uv);
     let tangent_normal = textureSample(normal_tex, base_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
     let metal_rough = textureSample(metal_rough_tex, base_sampler, in.uv);
-    let glow = material.emissive.rgb * textureSample(emissive_tex, base_sampler, in.uv).rgb;
+    var glow = material.emissive.rgb * textureSample(emissive_tex, base_sampler, in.uv).rgb;
     let reflect_strength = textureSample(reflection_mask_tex, base_sampler, in.uv).r * material.pbr.z;
     var albedo = material.base_color;
     if (material.flags.x > 0.5) {
@@ -311,6 +311,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     if (mode > 2.5) {
         // Clay mode: uniform neutral sculptor surface so geometry & details stand out clearly.
         albedo = vec4<f32>(0.68, 0.69, 0.71, albedo.a);
+        glow = vec3<f32>(0.0);
     } else if (mode > 1.5) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
     } else if (mode > 0.5 || material.params.y > 0.5 || is_modulate) {

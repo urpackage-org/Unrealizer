@@ -312,6 +312,43 @@ fn safe_name(s: &str) -> String {
         .collect()
 }
 
+fn has_duration(scene: &matinee::MatineeScene) -> bool {
+    scene.total_time() > 0.0
+        || scene
+            .actions
+            .iter()
+            .any(|a| a.constant_velocity && a.path_velocity > 0.0)
+}
+
+fn import_name(used: &mut std::collections::HashSet<String>, map: &str, scene: &str) -> String {
+    let base = format!("{}-{}", safe_name(map), safe_name(scene));
+    let mut stem = base.clone();
+    let mut suffix = 2;
+    while !used.insert(stem.to_ascii_lowercase()) {
+        stem = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    format!("{stem}.movie.json")
+}
+
+/// Whether `output` is one shot file rather than a folder for all `scenes`.
+fn import_to_file(output: &Path, scenes: &[&str]) -> anyhow::Result<bool> {
+    let is_json = output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json || output.is_dir() {
+        return Ok(false);
+    }
+    if scenes.len() > 1 {
+        bail!(
+            "{} scenes match, so -o must be a folder; or pick one with --scene: {}",
+            scenes.len(),
+            scenes.join(", ")
+        );
+    }
+    Ok(true)
+}
+
 fn import(args: &ImportArgs) -> anyhow::Result<()> {
     let scenes = read_scenes(&args.map)?;
     let picked: Vec<_> = scenes
@@ -325,7 +362,7 @@ fn import(args: &ImportArgs) -> anyhow::Result<()> {
             }
             None => {
                 (args.include_actor_scenes || !s.affects_actor)
-                    && s.total_time() > 0.0
+                    && has_duration(s)
                     && !s.actions.is_empty()
             }
         })
@@ -352,22 +389,33 @@ fn import(args: &ImportArgs) -> anyhow::Result<()> {
         other => bail!("unknown --orientation {other:?}; use interpolate, face-path or none"),
     };
     let map = std::fs::canonicalize(&args.map).unwrap_or_else(|_| args.map.clone());
-    let single = picked.len() == 1 && args.output.extension().is_some_and(|e| e == "json");
+    let names: Vec<&str> = picked.iter().map(|s| s.name.as_str()).collect();
+    let to_file = import_to_file(&args.output, &names)?;
+    let mut used = std::collections::HashSet::new();
+    let mut guard = unrealizer_core::files::OutputGuard::new([&map]);
+    let mut planned = Vec::new();
     for s in picked {
-        let m = movie::matinee::bake_with(s, &map, args.rate, mode);
-        let path = if single {
+        let path = if to_file {
             args.output.clone()
         } else {
             let stem = map
                 .file_stem()
                 .map(|x| x.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            args.output.join(format!(
-                "{}-{}.movie.json",
-                safe_name(&stem),
-                safe_name(s.tag.as_deref().unwrap_or(&s.name))
+            args.output.join(import_name(
+                &mut used,
+                &stem,
+                s.tag.as_deref().unwrap_or(&s.name),
             ))
         };
+        guard.export(&path)?;
+        if path.try_exists()? {
+            movie::matinee::bake_with(s, &map, args.rate, mode).check_shot_path(&path)?;
+        }
+        planned.push((s, path));
+    }
+    for (s, path) in planned {
+        let m = movie::matinee::bake_with(s, &map, args.rate, mode);
         m.save(&path)?;
         println!(
             "{}: {:.1}s, {} camera keys, {} cuts -> {}",
@@ -383,11 +431,53 @@ fn import(args: &ImportArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn subject_path(path: &Path) -> anyhow::Result<PathBuf> {
+    resolve_subject(path, super::ue45::using_game(), |p| {
+        Ok(super::ue45::load(p)?.path)
+    })
+}
+
+fn resolve_subject(
+    path: &Path,
+    game: bool,
+    resolve: impl FnOnce(&Path) -> anyhow::Result<String>,
+) -> anyhow::Result<PathBuf> {
+    let disk = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gem") || e.eq_ignore_ascii_case("mac"));
+    if game && !disk {
+        let loaded = resolve(path)?;
+        return Ok(PathBuf::from(format!(
+            "/{}",
+            loaded.trim_start_matches('/')
+        )));
+    }
+    Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn save_generated(m: &Movie, path: &Path, render: Option<&Path>) -> anyhow::Result<()> {
+    let mut guard = m.output_guard();
+    guard.export(path)?;
+    if let Some(out) = render {
+        guard.export(out)?;
+        Output::from_path(out).check(m, &RenderOptions::default(), Some(path))?;
+    }
+    m.check_shot_path(path)?;
+    m.save(path)
+}
+
 fn loader(path: &Path, asset: Option<&str>) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
     super::render::load_subject(path, asset)
 }
 
 fn render_with(movie: &Movie, output: &Output, opts: &RenderOptions) -> anyhow::Result<()> {
+    // A dying ffmpeg must be an error here, not a signal that ends the program
+    // and leaves the unfinished video behind.
+    #[cfg(unix)]
+    // SAFETY: only changes how this process treats a broken pipe.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let t0 = Instant::now();
     let mut stage = MovieStage::load(movie, &loader)?;
     eprintln!(
@@ -495,6 +585,16 @@ fn apply_size_and_logo(
     Ok(())
 }
 
+/// `--style` beats the shot file's own `photo` settings, while a `style`
+/// written in the file does not.
+fn override_style(m: &mut Movie, style: &str) -> anyhow::Result<()> {
+    let mut settings = m.photo.take().unwrap_or_default();
+    settings.apply_style(style)?;
+    m.photo = Some(settings);
+    m.style = None;
+    Ok(())
+}
+
 fn render(args: &RenderArgs) -> anyhow::Result<()> {
     let mut m = Movie::load(&args.movie)?;
     apply_size_and_logo(
@@ -511,14 +611,16 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
         m.supersample = v.clamp(1, 4);
     }
     if let Some(s) = &args.style {
-        m.style = Some(s.clone());
+        override_style(&mut m, s)?;
     }
     let opts = RenderOptions {
         start: args.start,
         end: args.end,
         draft: args.draft,
     };
-    render_with(&m, &Output::from_path(&args.output), &opts)
+    let output = Output::from_path(&args.output);
+    output.check(&m, &opts, Some(&args.movie))?;
+    render_with(&m, &output, &opts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -534,9 +636,13 @@ fn frame(
 ) -> anyhow::Result<()> {
     let mut m = Movie::load(path)?;
     if let Some(s) = style {
-        m.style = Some(s.to_string());
+        override_style(&mut m, s)?;
     }
     apply_size_and_logo(&mut m, size, width, height, logo)?;
+    let mut guard = m.output_guard();
+    guard.protect(path);
+    guard.export(output)?;
+    photo::picture_format(output)?;
     let mut stage = MovieStage::load(&m, &loader)?;
     if let Some(c) = m.camera_at(t) {
         eprintln!(
@@ -561,8 +667,7 @@ fn frame(
     if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    img.save(output)
-        .with_context(|| format!("writing {}", output.display()))?;
+    photo::save_picture(&img, output)?;
     eprintln!("Wrote {} (t={t:.2}s)", output.display());
     Ok(())
 }
@@ -574,7 +679,12 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
             args.template
         )
     })?;
-    let input = std::fs::canonicalize(&args.input).unwrap_or_else(|_| args.input.clone());
+    if template != presets::Template::Flythrough
+        && (!args.duration.is_finite() || args.duration <= 0.0)
+    {
+        bail!("--duration must be finite and greater than 0");
+    }
+    let input = subject_path(&args.input)?;
     let mut m = match template {
         presets::Template::Flythrough => {
             let map = loader(&input, None)?;
@@ -612,8 +722,7 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
     };
     if let Some(map) = &args.map {
         if template != presets::Template::Flythrough {
-            let map = std::fs::canonicalize(map).unwrap_or_else(|_| map.clone());
-            m.map = Some(map);
+            m.map = Some(subject_path(map)?);
             m.actors[0].spawn = Some(args.spawn);
         }
     }
@@ -632,7 +741,7 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
     if m.map.is_some() && template != presets::Template::Flythrough {
         shift_cameras_to_spawn(&mut m)?;
     }
-    m.save(&args.output)?;
+    save_generated(&m, &args.output, args.render.as_deref())?;
     eprintln!("Wrote {} ({:.1}s)", args.output.display(), m.duration());
     if let Some(out) = &args.render {
         render_with(
@@ -648,12 +757,19 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
 }
 
 fn duel(args: &DuelArgs) -> anyhow::Result<()> {
+    duel_with(args, &loader)
+}
+
+fn duel_with(args: &DuelArgs, loader: &movie_render::Loader) -> anyhow::Result<()> {
     use unrealizer_viewer::movie::scenario;
-    let map = std::fs::canonicalize(&args.map).unwrap_or_else(|_| args.map.clone());
+    let map = subject_path(&args.map)?;
     let mesh = loader(&map, None)?;
     let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let a_src = abs(&args.a);
-    let b_src = abs(args.b.as_deref().unwrap_or(&args.a));
+    let a_src = subject_path(&args.a)?;
+    let b_src = match &args.b {
+        Some(path) => subject_path(path)?,
+        None => a_src.clone(),
+    };
     let spec = scenario::DuelSpec {
         map: map.clone(),
         a: scenario::ut2004_fighter(&a_src, args.a_asset.as_deref(), &args.a_weapon),
@@ -674,10 +790,15 @@ fn duel(args: &DuelArgs) -> anyhow::Result<()> {
     };
     let mut spec = spec;
     for f in [&mut spec.a, &mut spec.b] {
-        if let Ok(mesh) = loader(&f.source, f.asset.as_deref()) {
-            let scale = mesh.skin.as_ref().map_or(1.0, |s| s.game_scale);
-            f.height = mesh.bounds().map_or(0.0, |(lo, hi)| hi.z - lo.z) * scale;
-        }
+        let mesh = loader(&f.source, f.asset.as_deref()).with_context(|| {
+            format!(
+                "loading fighter {} from {}",
+                f.asset.as_deref().unwrap_or("(default)"),
+                f.source.display()
+            )
+        })?;
+        let scale = mesh.skin.as_ref().map_or(1.0, |s| s.game_scale);
+        f.height = mesh.bounds().map_or(0.0, |(lo, hi)| hi.z - lo.z) * scale;
     }
     if spec.a.weapon.is_none() {
         eprintln!(
@@ -696,7 +817,7 @@ fn duel(args: &DuelArgs) -> anyhow::Result<()> {
         args.height,
         &args.logo,
     )?;
-    m.save(&args.output)?;
+    save_generated(&m, &args.output, args.render.as_deref())?;
     eprintln!(
         "Wrote {} ({:.1}s){}",
         args.output.display(),
@@ -726,4 +847,239 @@ fn shift_cameras_to_spawn(m: &mut Movie) -> anyhow::Result<()> {
         presets::relocate(m, spot, turn);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCommand {
+        #[command(subcommand)]
+        command: MovieCommand,
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("movie-cli-{label}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn several_scenes_need_a_folder() {
+        let file = Path::new("shots/intro.movie.json");
+        assert!(import_to_file(file, &["Intro"]).unwrap());
+        assert!(!import_to_file(Path::new("shots"), &["Intro", "Outro"]).unwrap());
+        let err = import_to_file(file, &["Intro", "Outro"]).unwrap_err();
+        assert!(err.to_string().contains("Intro, Outro"), "{err}");
+    }
+
+    #[test]
+    fn repeated_scene_names_get_unique_suffixes() {
+        let mut used = std::collections::HashSet::new();
+        let names = ["Intro", "Intro", "intro", "A.B", "A B", "Intro-2"]
+            .map(|s| import_name(&mut used, "DM-Test", s));
+        assert_eq!(
+            names,
+            [
+                "DM-Test-Intro.movie.json",
+                "DM-Test-Intro-2.movie.json",
+                "DM-Test-intro-3.movie.json",
+                "DM-Test-A_B.movie.json",
+                "DM-Test-A_B-2.movie.json",
+                "DM-Test-Intro-2-2.movie.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn constant_velocity_counts_as_motion() {
+        let point = |x| matinee::MatAction {
+            name: "Move".into(),
+            class: "ActionMoveCamera".into(),
+            kind: matinee::ActionKind::MoveCamera,
+            path_style: matinee::PathStyle::Linear,
+            point: Some(matinee::InterpPoint {
+                name: "point".into(),
+                location: [x, 0.0, 0.0],
+                rotation: [0; 3],
+            }),
+            duration: 0.0,
+            comment: None,
+            start_control: [0.0; 3],
+            end_control: [0.0; 3],
+            constant_velocity: true,
+            path_velocity: 100.0,
+            sub_actions: vec![],
+        };
+        let scene = matinee::MatineeScene {
+            name: "Scene".into(),
+            tag: None,
+            affects_actor: false,
+            affected_actor: None,
+            looping: false,
+            cinematic_view: true,
+            next_scene_tag: None,
+            actions: vec![point(0.0), point(300.0)],
+        };
+        assert!(has_duration(&scene));
+        let movie = movie::matinee::bake(&scene, Path::new("map.ut2"), 30.0);
+        assert!((movie.duration() - 3.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn generated_shot_protects_inputs_and_other_outputs() {
+        let dir = temp_dir("outputs");
+        let actor = dir.join("actor.gltf");
+        let path = dir.join("shot.json");
+        let map = dir.join("map.gltf");
+        let weapon = dir.join("weapon.gltf");
+        let mut m = Movie {
+            map: Some(map.clone()),
+            ..Default::default()
+        };
+        m.actors.push(movie::Actor {
+            source: actor.clone(),
+            weapon: Some(movie::WeaponSpec {
+                source: weapon.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        for input in [&actor, &map, &weapon] {
+            std::fs::write(input, "mesh").unwrap();
+            assert!(save_generated(&m, input, None).is_err());
+            assert!(save_generated(&m, &path, Some(input)).is_err());
+            assert_eq!(std::fs::read(input).unwrap(), b"mesh");
+        }
+        assert!(save_generated(&m, &path, Some(&path)).is_err());
+        let frames = dir.join("frames");
+        for name in ["frame_00001.png", "audio.wav"] {
+            assert!(save_generated(&m, &frames.join(name), Some(&frames)).is_err());
+            assert!(!frames.exists());
+        }
+        assert!(!path.exists());
+        save_generated(&m, &path, None).unwrap();
+        save_generated(&m, &path, None).unwrap();
+        m.title = "changed".into();
+        assert!(save_generated(&m, &path, None).is_err());
+        assert!(Movie::load(&path).unwrap().title.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_paths_stay_rooted_and_disk_scripts_stay_local() {
+        let dir = temp_dir("vfs");
+        let path = dir.join("shot.json");
+        let src = resolve_subject(Path::new("hero"), true, |_| {
+            Ok("Game/Characters/hero.uasset".into())
+        })
+        .unwrap();
+        let mut movie = Movie::default();
+        movie.actors.push(movie::Actor {
+            source: src,
+            ..Default::default()
+        });
+        movie.save(&path).unwrap();
+        assert_eq!(
+            Movie::load(&path).unwrap().actors[0].source,
+            Path::new("/Game/Characters/hero.uasset")
+        );
+        for name in ["hero.gem", "hero.MAC"] {
+            let disk = dir.join(name);
+            assert_eq!(resolve_subject(&disk, true, |_| panic!()).unwrap(), disk);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn character_presets_reject_bad_durations_before_loading() {
+        for template in ["orbit", "dolly"] {
+            for d in ["NaN", "inf", "0", "-1"] {
+                let args = TestCommand::parse_from([
+                    "test",
+                    "preset",
+                    template,
+                    "missing.gltf",
+                    "-o",
+                    "bad.json",
+                    &format!("--duration={d}"),
+                ]);
+                assert!(run(&args.command)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--duration"));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_fighter_load_writes_no_duel() {
+        let dir = temp_dir("duel");
+        let out = dir.join("duel.json");
+        let cmd = TestCommand::parse_from([
+            "test",
+            "duel",
+            "map.ut2",
+            "--a",
+            "a.ukx",
+            "--b",
+            "b.ukx",
+            "--b-asset",
+            "Hero",
+            "--no-music",
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+        let MovieCommand::Duel(args) = cmd.command else {
+            unreachable!()
+        };
+        let result = duel_with(&args, &|p, _| {
+            if p.ends_with("b.ukx") {
+                bail!("missing");
+            }
+            Ok(unrealizer_viewer::ViewMesh::from_ir(
+                &unrealizer_core::ir::IrSkeletalMesh::new("empty"),
+                unrealizer_viewer::scene::AssetKind::Map,
+                "test",
+                &[],
+            ))
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Hero") && error.contains("b.ukx"), "{error}");
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_line_style_beats_the_file_photo_settings() {
+        let mut m: Movie = serde_json::from_str(
+            r#"{"style":"neon","photo":{"background":{"type":"transparent"},"light_angle":20}}"#,
+        )
+        .unwrap();
+        override_style(&mut m, "retro").unwrap();
+        let s = m.photo_settings().unwrap();
+        assert!(matches!(s.background, photo::Background::Solid { .. }));
+        assert_eq!(s.light_angle, 0.0);
+        assert!(override_style(&mut m, "nope").is_err());
+    }
+
+    #[test]
+    fn frame_refuses_to_write_over_the_movie_or_logo() {
+        let dir = temp_dir("frame");
+        let shot = dir.join("movie.json");
+        Movie::default().save(&shot).unwrap();
+        let logo = dir.join("logo.png");
+        std::fs::write(&logo, "logo").unwrap();
+        let args = LogoArgs {
+            logo: Some(logo.clone()),
+            ..Default::default()
+        };
+        for out in [&shot, &logo] {
+            let err = frame(&shot, 0.0, out, None, None, None, None, &args).unwrap_err();
+            assert!(err.to_string().contains("overwrite"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

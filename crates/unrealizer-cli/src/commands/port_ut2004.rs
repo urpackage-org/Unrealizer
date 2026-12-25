@@ -14,12 +14,17 @@ use serde::Serialize;
 
 use unrealizer_core::archive::umod::read_umod;
 use unrealizer_core::convert::character::load_ue45_closure_from_loaded;
+use unrealizer_core::files::{write_atomic, OutputGuard};
 use unrealizer_core::games::ut2004::compile_package;
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game, GameInstall};
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::ue_version::{default_version, set_thread_override, ue, UeVersion};
 use unrealizer_core::package::{EngineGeneration, Package};
+use unrealizer_core::ut2004_port::port::{
+    check_staged_classes, merge_staged_pack, remove_old_voice, staged_order,
+};
+use unrealizer_core::ut2004_port::team::team_search_paths;
 use unrealizer_core::ut2004_port::{
     compare_compiled_to_ir, load_port_source, load_precision_closure,
     load_precision_stock_baseline, load_uc1_source, load_uc2_source, load_unreal2_source,
@@ -86,6 +91,15 @@ pub fn run(
     extra_paths.extend_from_slice(skins);
     extra_paths.extend_from_slice(anim_pkgs);
 
+    if let Some(glb) = export_glb {
+        let mut guard = OutputGuard::new(&extra_paths);
+        guard.protect(source);
+        for path in team_skins.into_iter().chain(voice) {
+            guard.protect(path);
+        }
+        guard.export(glb)?;
+    }
+
     let from_lower_owned = from.map(|s| s.trim().to_ascii_lowercase());
     let from_lower = from_lower_owned.as_deref();
     let use_precision = should_use_precision(
@@ -124,6 +138,7 @@ pub fn run(
             export_glb,
             compile,
             strict,
+            keep_source_clips,
             voice,
             json,
         );
@@ -160,6 +175,9 @@ pub fn run(
             Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
             Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
             Some("ut3") => load_ut3_source_with_head(source, asset, head, &extra_paths)?,
+            None | Some("auto") if auto_ps2_source(source, ps2_clips) => {
+                load_ut99_source_with(source, asset, &extra_paths, ut2004_root.as_deref(), true)?
+            }
             None | Some("auto") => load_port_source(
                 source,
                 package_in_umod,
@@ -197,13 +215,25 @@ pub fn run(
             .as_ref()
             .is_some_and(|v| !v.has_failures());
     if compile && strict && !pre_compile_ok {
-        emit_legacy_output(json, &result.summary, result.files.len(), stage_root, None)?;
+        if json {
+            emit_legacy_output(true, &result.summary, result.files.len(), stage_root, None)?;
+        } else {
+            report_preflight_failure(std::io::stderr(), result.summary.verification.as_ref())?;
+        }
         enforce_strict(strict, None, result.summary.verification.as_ref(), true)?;
+    }
+
+    if compile {
+        check_compiler(
+            ut2004_install.as_ref().unwrap(),
+            &result.summary.package_name,
+        )?;
     }
 
     // --compile redirects package sources to the install. Keep per-character
     // bake reports in the requested output directory in both modes.
     if golem_bake {
+        check_staged_classes(stage_root, &result.files)?;
         if golem_rules_uc {
             check_rules_collision(stage_root, &result.files)?;
         }
@@ -279,6 +309,7 @@ fn run_precision(
     export_glb: Option<&Path>,
     compile: bool,
     strict: bool,
+    keep_source_clips: bool,
     voice: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -367,13 +398,11 @@ fn run_precision(
     let char_name = name
         .map(String::from)
         .unwrap_or_else(|| source_closure.character.name.clone());
-    // Precision mode can write a preview GLB before staging the package.
-    let stage_root = resolve_stage_root(
-        compile,
-        ut2004_install,
-        output,
-        &unrealizer_core::games::sanitize_name(&char_name),
-    )?;
+    let package = unrealizer_core::games::sanitize_name(&char_name);
+    let stage_root = resolve_stage_root(compile, ut2004_install, output, &package)?;
+    if compile {
+        check_compiler(ut2004_install.unwrap(), &package)?;
+    }
     let (stock_label, stock_char) =
         load_precision_stock_baseline(root, &source_closure.character, Some(&char_name))?;
 
@@ -393,10 +422,11 @@ fn run_precision(
         Some(&stock_char),
         &team_paths,
     )?;
-    if voice.is_some() {
-        staged.summary.notes.push(
-            "precision mode ignores --voice (custom voice packs are only wired on the legacy path)"
-                .into(),
+    if voice.is_some() || keep_source_clips {
+        precision_option_notes(
+            &mut staged.summary.notes,
+            voice.is_some(),
+            keep_source_clips,
         );
         if let Ok(bytes) = serde_json::to_vec_pretty(&staged.summary) {
             staged
@@ -413,17 +443,18 @@ fn run_precision(
                 .as_ref()
                 .is_some_and(|v| !v.has_failures()));
     if compile && strict && !pre_compile_ok {
-        emit_precision_output(
-            json,
-            &staged.summary,
-            staged.files.len(),
-            stage_root,
-            export_glb,
-            None,
-        )?;
-        eprintln!(
-            "  --strict: pre-compile math/stock verification failed; aborting before writing/compiling into UT2004"
-        );
+        if json {
+            emit_precision_output(
+                true,
+                &staged.summary,
+                staged.files.len(),
+                stage_root,
+                export_glb,
+                None,
+            )?;
+        } else {
+            report_preflight_failure(std::io::stderr(), staged.summary.verification.as_ref())?;
+        }
         enforce_strict(
             strict,
             None,
@@ -696,12 +727,55 @@ fn detect_precision_engine_inner(
     }
 }
 
+fn auto_ps2_source(source: &Path, ps2_clips: bool) -> bool {
+    ps2_clips
+        && !matches!(source_ext_lower(source).as_str(), "umd" | "umod")
+        && matches!(
+            detect_precision_engine_inner(source, false),
+            Ok((PrecisionSourceEngine::Ue1, _))
+        )
+}
+
+fn precision_option_notes(notes: &mut Vec<String>, voice: bool, keep_source_clips: bool) {
+    if keep_source_clips {
+        notes.push("precision mode ignores --keep-source-clips".into());
+    }
+    if voice {
+        notes.push(
+            "precision mode ignores --voice (custom voice packs are only wired on the legacy path)"
+                .into(),
+        );
+    }
+}
+
+fn report_preflight_failure(
+    mut out: impl Write,
+    verification: Option<&PortVerifyReport>,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "--strict: preflight failed. No package files were written."
+    )?;
+    if let Some(ver) = verification {
+        print_verify_block("verify", ver);
+    }
+    Ok(())
+}
+
+fn check_compiler(install: &GameInstall, package: &str) -> anyhow::Result<()> {
+    let plan =
+        unrealizer_core::script::compile::plan(install, package).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(plan.can_run(), "{}", plan.problems.join("; "));
+    Ok(())
+}
+
 fn resolve_stage_root<'a>(
     compile: bool,
     ut2004_install: Option<&'a GameInstall>,
     output: &'a Path,
     package: &str,
 ) -> anyhow::Result<&'a Path> {
+    unrealizer_core::ut2004_port::port::check_port_name(package)?;
     let root = if compile {
         let Some(inst) = ut2004_install else {
             anyhow::bail!("--compile requires a UT2004 install (pass --ut2004 <dir>)");
@@ -777,6 +851,7 @@ fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> a
     std::fs::create_dir_all(stage_root)
         .with_context(|| format!("creating output dir {}", stage_root.display()))?;
     let stage_real = stage_root.canonicalize()?;
+    let mut packs = HashMap::new();
     for (rel, bytes) in files {
         if rel.is_absolute()
             || rel
@@ -787,10 +862,12 @@ fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> a
         }
         let dest = stage_root.join(rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-            // A folder linked elsewhere (a sandbox's `KarmaData` -> the real
-            // install) would put the file outside the stage root.
-            if !parent.canonicalize()?.starts_with(&stage_real) {
+            // Check existing ancestors before creating any missing directories.
+            let mut ancestor = parent;
+            while !ancestor.try_exists()? {
+                ancestor = ancestor.parent().context("missing stage root")?;
+            }
+            if !ancestor.canonicalize()?.starts_with(&stage_real) {
                 anyhow::bail!(
                     "refusing to write {}: its folder links outside {}",
                     dest.display(),
@@ -803,8 +880,20 @@ fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> a
                 anyhow::bail!("refusing to write through symlink {}", dest.display());
             }
         }
-        std::fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
+        if let Some(pack) = merge_staged_pack(stage_root, rel, bytes)? {
+            packs.insert(rel, pack);
+        }
     }
+    check_staged_classes(stage_root, files)?;
+    for (rel, bytes) in staged_order(files) {
+        let dest = stage_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_atomic(&dest, packs.get(rel).unwrap_or(bytes))
+            .with_context(|| format!("writing {}", dest.display()))?;
+    }
+    remove_old_voice(&stage_real, files)?;
     Ok(())
 }
 
@@ -1042,44 +1131,6 @@ fn enforce_strict(
     }
 }
 
-/// Packages that may hold team skins: the source, the `--skins` packages, and
-/// same-prefix sibling packages of the source (UT3 `CH_Krall_Cine.upk` keeps
-/// its red/blue art in `CH_Krall_Male.upk`).
-fn team_search_paths(source: &Path, skins: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = vec![source.to_path_buf()];
-    out.extend(skins.iter().cloned());
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let parts: Vec<&str> = stem.split('_').collect();
-    if parts.len() >= 2 {
-        let prefix = format!("{}_{}", parts[0], parts[1]);
-        let mut siblings: Vec<PathBuf> = source
-            .parent()
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("upk"))
-                    && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                        let s = s.to_ascii_lowercase();
-                        s.starts_with(&prefix) && !s.contains("_anim") && !s.ends_with("_sf")
-                    })
-                    && !out.contains(p)
-            })
-            .collect();
-        siblings.sort();
-        out.extend(siblings);
-    }
-    out
-}
-
 fn print_verify_block(label: &str, ver: &PortVerifyReport) {
     println!("  {label} ({}) -> {:?}", ver.stock_reference, ver.overall);
     for item in &ver.checks {
@@ -1118,6 +1169,271 @@ fn resolve_ut2004_install_optional(explicit: Option<&Path>) -> anyhow::Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unrealizer_core::ut2004_port::ka;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("port-{label}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn staging_refuses_handwritten_species_before_writes() {
+        let root = temp_root("species");
+        let species = PathBuf::from("Hero/Classes/HeroSpecies.uc");
+        let entry = PathBuf::from("Hero/Classes/Hero.uc");
+        std::fs::create_dir_all(root.join("Hero/Classes")).unwrap();
+        std::fs::write(root.join(&species), "handwritten").unwrap();
+        let files = HashMap::from([
+            (PathBuf::from("System/Hero.upl"), b"Player=()".to_vec()),
+            (species.clone(), b"// Generated by Unrealizer.\n".to_vec()),
+            (entry.clone(), b"// Generated by Unrealizer.\n".to_vec()),
+        ]);
+        assert!(write_staged_files(&root, &files).is_err());
+        assert!(!root.join(&entry).exists());
+        assert!(!root.join("System").exists());
+        assert_eq!(std::fs::read(root.join(&species)).unwrap(), b"handwritten");
+        // An older runtime source from an earlier port is simply replaced.
+        let runtime = PathBuf::from("U2AnimRuntime/Classes/U2AnimDriver.uc");
+        std::fs::create_dir_all(root.join(&runtime).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&runtime), "old").unwrap();
+        check_staged_classes(&root, &HashMap::from([(runtime, b"new".to_vec())])).unwrap();
+        std::fs::write(root.join(&entry), &files[&entry]).unwrap();
+        write_staged_files(&root, &files).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_leaves_someone_elses_models_alone() {
+        let root = temp_root("models");
+        let model = PathBuf::from("Hero/Models/HeroMesh.psk");
+        let entry = PathBuf::from("Hero/Classes/Hero.uc");
+        let files = HashMap::from([
+            (PathBuf::from("System/Hero.upl"), b"Player=()".to_vec()),
+            (PathBuf::from("Hero/Animations/Hero.psa"), b"new".to_vec()),
+            (model.clone(), b"new".to_vec()),
+            (entry.clone(), b"// Generated by Unrealizer.\n".to_vec()),
+        ]);
+        assert_eq!(staged_order(&files)[0].0, &entry);
+        std::fs::create_dir_all(root.join("Hero/Models")).unwrap();
+        std::fs::write(root.join(&model), "handmade").unwrap();
+        let err = write_staged_files(&root, &files).unwrap_err().to_string();
+        assert!(err.contains("did not make the package Hero"), "{err}");
+        assert_eq!(std::fs::read(root.join(&model)).unwrap(), b"handmade");
+        assert!(!root.join(&entry).exists());
+        // Several files in the way: the message names the same one every time.
+        std::fs::create_dir_all(root.join("Hero/Textures")).unwrap();
+        let mut many = files.clone();
+        for i in 0..9 {
+            let skin = PathBuf::from(format!("Hero/Textures/Skin{i}.tga"));
+            std::fs::write(root.join(&skin), "handmade").unwrap();
+            many.insert(skin, b"new".to_vec());
+        }
+        let err = write_staged_files(&root, &many).unwrap_err().to_string();
+        assert!(err.contains("HeroMesh.psk"), "{err}");
+        // The same content is fine, and so is a package we made.
+        std::fs::write(root.join(&model), "new").unwrap();
+        write_staged_files(&root, &files).unwrap();
+        std::fs::write(root.join(&model), "older port").unwrap();
+        write_staged_files(&root, &files).unwrap();
+        assert_eq!(std::fs::read(root.join(&model)).unwrap(), b"new");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_preserves_shared_karma_pack() {
+        let root = temp_root("pack");
+        let path = PathBuf::from("KarmaData/Hero.ka");
+        std::fs::create_dir(root.join("KarmaData")).unwrap();
+        std::fs::write(
+            root.join(&path),
+            r#"<KARMA><ASSET id="Guest"/><ASSET id="Hero"/></KARMA>"#,
+        )
+        .unwrap();
+        let files = HashMap::from([(
+            path.clone(),
+            br#"<KARMA><ASSET id="Hero"><PART id="head"/></ASSET></KARMA>"#.to_vec(),
+        )]);
+        write_staged_files(&root, &files).unwrap();
+        let doc = ka::parse(&std::fs::read_to_string(root.join(path)).unwrap());
+        assert!(ka::find_asset(&doc, "Guest").is_some());
+        assert_eq!(ka::find_asset(&doc, "Hero").unwrap().children.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_replaces_hard_links_without_touching_original() {
+        let root = temp_root("hardlink");
+        let old = root.join("original");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::hard_link(&old, root.join("port_report.json")).unwrap();
+        let files = HashMap::from([(PathBuf::from("port_report.json"), b"new".to_vec())]);
+        write_staged_files(&root, &files).unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(root.join("port_report.json")).unwrap(),
+            b"new"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn voiceless_rebuild_only_removes_generated_voice() {
+        let root = temp_root("rebuild");
+        let spec = serde_json::from_str(r#"{"voice_name":"Demo","sounds":{}}"#).unwrap();
+        let voice =
+            unrealizer_core::ut2004_port::voice::build_voice(&spec, "Hero", "Species", false, None)
+                .unwrap();
+        write_staged_files(&root, &voice.files).unwrap();
+        let files = HashMap::from([(PathBuf::from("System/Hero.upl"), b"Player=()".to_vec())]);
+        let paths = [
+            "Hero/Classes/HeroVoice.uc",
+            "Hero/Classes/HeroSoundGroup.uc",
+            "System/Hero.int",
+        ];
+        write_staged_files(&root, &files).unwrap();
+        for path in paths {
+            assert!(!root.join(path).exists(), "{path}");
+            std::fs::write(root.join(path), "handwritten").unwrap();
+        }
+        assert!(root.join("Hero/Classes/HeroSpecies.uc").exists());
+        write_staged_files(&root, &files).unwrap();
+        for path in paths {
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), b"handwritten");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_compile_target_rejects_staging() {
+        let root = temp_root("ucc");
+        let install = GameInstall {
+            game: Game::Ut2004,
+            root: root.clone(),
+        };
+        let report = root.join("port_report.json");
+        std::fs::write(&report, "original").unwrap();
+        assert!(check_compiler(&install, "Hero")
+            .unwrap_err()
+            .to_string()
+            .contains("UCC"));
+        assert_eq!(std::fs::read(report).unwrap(), b"original");
+        assert!(!root.join("System").exists());
+        assert!(!root.join("Hero").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn glb_export_protects_the_source() {
+        let root = temp_root("glb");
+        let source = root.join("Hero.ukx");
+        std::fs::write(&source, b"original").unwrap();
+        let err = run(
+            &source,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            &[],
+            None,
+            &[],
+            Some(&root),
+            &root,
+            false,
+            None,
+            false,
+            true,
+            None,
+            Some(&source),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_uc2_skins_join_team_search() {
+        let root = temp_root("team");
+        let anim = root.join("Animations");
+        std::fs::create_dir(&anim).unwrap();
+        std::fs::create_dir(root.join("Textures")).unwrap();
+        let src = anim.join("Player.ukx");
+        let skin = anim.join("../Textures/T_CharacterSkins.utx");
+        std::fs::write(&skin, []).unwrap();
+        assert_eq!(team_search_paths(&src, &[]), [src.clone(), skin]);
+        let sibling = anim.join("T_CharacterSkins.utx");
+        std::fs::write(&sibling, []).unwrap();
+        assert_eq!(team_search_paths(&src, &[]), [src.clone(), sibling]);
+        let explicit = root.join("chosen.utx");
+        assert_eq!(
+            team_search_paths(&src, std::slice::from_ref(&explicit)),
+            [src, explicit]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bare_ut3_source_finds_siblings() {
+        // Keep the other parallel tests in their original working directory.
+        if std::env::var_os("UNREALIZER_BARE_UPK_TEST").is_some() {
+            let paths = team_search_paths(Path::new("CH_Test_Cine.upk"), &[]);
+            assert_eq!(paths.len(), 2);
+            assert!(paths[1].ends_with("CH_Test_Male.upk"));
+            return;
+        }
+        let root = temp_root("siblings");
+        for name in ["CH_Test_Cine.upk", "CH_Test_Male.upk"] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("bare_ut3_source_finds_siblings")
+            .env("UNREALIZER_BARE_UPK_TEST", "1")
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn precision_reports_ignored_source_clips() {
+        let mut notes = Vec::new();
+        precision_option_notes(&mut notes, false, true);
+        assert_eq!(notes, ["precision mode ignores --keep-source-clips"]);
+    }
+
+    #[test]
+    fn failed_preflight_does_not_claim_writes() {
+        let mut buf = Vec::new();
+        report_preflight_failure(&mut buf, None).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("No package files were written"));
+        assert!(!text.contains("files written to"));
+    }
+
+    #[test]
+    fn auto_ps2_clips_only_for_ue1() {
+        let root = temp_root("ps2");
+        let path = root.join("Hero.u");
+        let pkg =
+            unrealizer_core::package::fixtures::minimal_compact_package(69, false, "Mesh", "Hero");
+        std::fs::write(&path, pkg).unwrap();
+        assert!(auto_ps2_source(&path, true));
+        assert!(!auto_ps2_source(&path, false));
+        assert!(!auto_ps2_source(Path::new("Hero.upk"), true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn staging_protects_stock_files_but_allows_rebuilding_custom_packages() {
@@ -1209,11 +1525,11 @@ mod tests {
         for (ext, expected) in [
             (
                 "psa",
-                "7f5886d59184c8f469fa1a1155c2bf62ff8329e19f714d1195886de97e86a544",
+                "74b4bcad69a75a227366e7d713f6182022f1d9edb210d879ad0363ab167e685a",
             ),
             (
                 "psk",
-                "070d4bf4f079e4e5f97948923abec8e2dd6df90bc06e8136cab12958bab62f73",
+                "4e4ae6b38d996e1263fdff0363bd0925e3d88402b2a503096686f345daa198c3",
             ),
         ] {
             let path = PathBuf::from(format!("MarineMedium/Models/MarineMedium.{ext}"));

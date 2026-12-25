@@ -37,12 +37,26 @@ unrealizer mcp setup --client cursor --write     # or claude-desktop, antigravit
 
 Or open `Help › AI Assistant Setup…` in `unrealizer-viewer` to copy the config block with one click.
 
-To add it manually in **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`.cursor/mcp.json`), **VS Code** (`.vscode/mcp.json`), or **Gemini CLI / Antigravity** (`mcp_config.json`):
+To add it manually in **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`.cursor/mcp.json`), or **Gemini CLI / Antigravity** (`mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
     "unrealizer": {
+      "command": "unrealizer",
+      "args": ["mcp", "--output-dir", "/path/to/unrealizer-mcp-output"]
+    }
+  }
+}
+```
+
+**VS Code** (`.vscode/mcp.json`) uses different keys:
+
+```json
+{
+  "servers": {
+    "unrealizer": {
+      "type": "stdio",
       "command": "unrealizer",
       "args": ["mcp", "--output-dir", "/path/to/unrealizer-mcp-output"]
     }
@@ -125,6 +139,10 @@ By default, the MCP server is sandboxed against accidental writes into your game
 | `--allow-install` | `false` | Allows `unrealizer_mix` and `unrealizer_port_ut2004` to write or run `ucc make` inside detected game / UE5 project folders (`install`, `overwrite`, `compile`). |
 | `--timeout <SECS>` | `120` | Kills any single tool subprocess that runs past this limit. |
 
+When a tool call has no `output`, the server picks a name that is not in use, and the reply shows where the files went.
+
+`--game`, `--ue`, `--usmap` and `--aes-key` given when starting the server are the defaults for tools that take `ue`, `game`, `usmap` and `aes_key`; values in a tool call win.
+
 ---
 
 ## Tools (35)
@@ -145,12 +163,12 @@ By default, the MCP server is sandboxed against accidental writes into your game
 | `unrealizer_script_explain` | Translate `ucc make` compiler errors into plain guidance |
 | `unrealizer_recipe_check` | Validate shareable `.recipe.json` files or inline `recipe_json` |
 | `unrealizer_verify_ut2004` | Mathematically verify a built UT2004 character `.ukx`/`.u` against stock UT2004 |
-| `unrealizer_render` | Render a showcase PNG and return an inline `image/png` block for vision models |
 
-### Conversion, Mixing, Mapping & 3D Printing
+### Rendering, Conversion, Mixing, Mapping & 3D Printing
 
 | Tool | Purpose |
 |---|---|
+| `unrealizer_render` | Render a showcase PNG and return an inline `image/png` block for vision models |
 | `unrealizer_convert` | Convert assets or maps to `gltf`, `fbx`, `ue45`, or `ut2004` |
 | `unrealizer_export_mesh` | Export a UE2 static mesh or cooked UE4/UE5 mesh to glTF or FBX. Pass `package` and `output`, with optional `asset`, `ue`, `game`, `usmap`, and `aes_key`. |
 | `unrealizer_port_ut2004` | Port UT99, UC1, UC2, Unreal II, UT3, UE4, or UE5 characters mathematically into UT2004 (`compile` gated by `--allow-install`) |

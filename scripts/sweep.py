@@ -32,7 +32,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import struct
@@ -444,7 +444,7 @@ def installed_games(cli: list[str]) -> dict[str, Path]:
     rc, out, _ = run_cmd(cli + ["games"], 120)
     found: dict[str, Path] = {}
     for line in out.splitlines():
-        m = re.match(r"^(\S.*?) at (/.*?):", line)
+        m = re.match(r"^(\S.*?) at ((?:[A-Za-z]:)?[\\/].*?):", line)
         if not m:
             continue
         name, path = m.group(1), Path(m.group(2))
@@ -625,6 +625,8 @@ def wav_info(path: Path) -> tuple[str | None, bytes, int, int]:
                 if cid == b"data":
                     if fmt is None:
                         return "unreadable: data before fmt", b"", 0, 0
+                    if f.tell() + size > os.fstat(f.fileno()).st_size:
+                        return "truncated", fmt, f.tell(), size
                     return ("empty" if size == 0 else None), fmt, f.tell(), size
                 f.seek(size + (size & 1), 1)
     except OSError as e:
@@ -632,7 +634,7 @@ def wav_info(path: Path) -> tuple[str | None, bytes, int, int]:
 
 
 def wav_problem(path: Path) -> str | None:
-    """None if the WAV has a non-empty data chunk; 'empty' or 'unreadable: why' otherwise."""
+    """None if the WAV has a complete, non-empty data chunk."""
     return wav_info(path)[0]
 
 
@@ -742,6 +744,7 @@ def mesh_checks(conv: Path, packages: list[dict]) -> dict[tuple, dict]:
     for p in packages:
         base = conv / p.get("out_prefix", "")
         for o in p.get("outputs") or []:
+            o = o.replace("\\", "/")
             parts = o.split("/")
             if not o.endswith(".gltf") or len(parts) < 3:
                 continue
@@ -763,6 +766,7 @@ def output_checks(conv: Path, packages: list[dict]) -> tuple[dict, dict, list[di
     for p in packages:
         base = conv / p.get("out_prefix", "")
         for o in p.get("outputs") or []:
+            o = o.replace("\\", "/")
             f = base / o
             parts = o.split("/")
             folder = parts[-2] if len(parts) > 1 else ""
@@ -1429,17 +1433,26 @@ class Sweep:
     def run_source(self, source: Path, sid: str) -> dict:
         a = self.args
         res_path = self.out / "results" / f"{sid}.json"
-        if a.resume and res_path.exists():
-            prev = json.loads(res_path.read_text())
-            if prev.get("finished"):
-                log(f"{sid}: finished already (resume)")
-                return prev
-        if not a.resume:
+        # Unit keys such as batch|0 are only meaningful for the same source.
+        marker = self.out / "work" / sid / "source.path"
+        source_path = os.fsencode(source.resolve())
+        prev = json.loads(res_path.read_text()) if a.resume and res_path.exists() else {}
+        if marker.is_file():
+            resume = a.resume and marker.read_bytes() == source_path
+        else:  # a sweep from before the marker still resumes
+            resume = a.resume and prev.get("source", str(source)) == str(source)
+        if a.resume and not resume:
+            log(f"{sid}: the source changed, starting over")
+        if resume and prev.get("finished"):
+            log(f"{sid}: finished already (resume)")
+            return prev
+        if not resume:
             for d in ("converted", "shots", "work", "extracted"):
                 shutil.rmtree(self.out / d / sid, ignore_errors=True)
             res_path.unlink(missing_ok=True)
             (self.out / "ledger" / f"{sid}.jsonl").unlink(missing_ok=True)
-        units = UnitLog(self.out / "work" / sid / "units.jsonl", a.resume)
+        units = UnitLog(marker.parent / "units.jsonl", resume)
+        marker.write_bytes(source_path)
         result: dict = {"id": sid, "started": now()}
         overlay_dir = self.out / "overlay" / sid
         try:
@@ -1486,7 +1499,8 @@ class Sweep:
             rows += [{"game": info.get("game"), "source": sid, "package": x["path"], "class": x["class"],
                       "object": Path(x["path"]).stem, "status": x["status"], "reason": x["reason"]}
                      | ({"render": x["render"]} if x.get("render") else {}) for x in result["loose"]]
-            rows += loose_music(info, [Path(r) for r in info["roots"]])
+            result["loose_music"] = loose_music(info, [Path(r) for r in info["roots"]])
+            rows += result["loose_music"]
             with open(self.out / "ledger" / f"{sid}.jsonl", "w") as f:
                 f.writelines(json.dumps(row) + "\n" for row in rows)
             result["ledger"] = ledger_counts(rows)
@@ -1956,6 +1970,9 @@ def evaluate(r: dict) -> dict:
     loose_warn = sum(1 for x in r.get("loose") or [] if x["status"] == "warn")
     if loose_warn:
         warns.append(f"{loose_warn} loose console file(s) with warnings (see the ledger)")
+    for m in r.get("loose_music") or []:
+        if m["status"] == "fail":
+            fails.append(("loose-music", f"music file `{m['package']}`: {m['reason']}", m["reason"]))
     for m in r.get("music") or []:
         bad = sorted(k for k, v in (m.get("files") or {}).items() if v)
         if m.get("rc") != 0 or bad or not m.get("files"):
@@ -2301,8 +2318,11 @@ def sparse_clone(dest: Path, game: str, types: list[str]) -> None:
 
 
 def download(item: dict, dest_dir: Path) -> str:
+    name = item["file"]
+    if not name or name == ".." or Path(name).name != name or PureWindowsPath(name).name != name:
+        return "FAILED"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    out = dest_dir / item["file"]
+    out = dest_dir / name
     if out.exists() and (not item["sha1"] or sha1_file(out) == item["sha1"]):
         return "cached"
     for url in item["urls"]:

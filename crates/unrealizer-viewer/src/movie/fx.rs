@@ -130,6 +130,7 @@ impl FxRig {
             kind: AssetKind::StaticMesh,
             game: None,
             source: "movie effects".into(),
+            meters_per_unit: 0.01,
             positions: Vec::new(),
             normals: Vec::new(),
             uvs: Vec::new(),

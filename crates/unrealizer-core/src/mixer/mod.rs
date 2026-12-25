@@ -301,7 +301,7 @@ pub fn mix(
     let target = PosedRig::new(
         target_skel,
         RigMap::build(target_skel, &recipe.overrides(&recipe.base)),
-        BindConvention::detect(&base.character),
+        BindConvention::Standard,
     );
 
     // Group regions by (source, nudge), in recipe order for stable slot numbering.
@@ -359,7 +359,25 @@ pub fn mix(
         let mut retarget: Option<Option<Retargeter>> = None;
         let mut morph_loss_noted = false;
 
-        for (_, (nudge, regions)) in by_nudge {
+        let donor_counts =
+            (id != &recipe.base).then(|| region_triangle_counts(&src_ch.mesh, &src_rig));
+        for (_, (nudge, mut regions)) in by_nudge {
+            if let Some(counts) = &donor_counts {
+                regions.retain(|r| {
+                    if counts.contains_key(r) {
+                        return true;
+                    }
+                    out.report.note(
+                        FidelitySeverity::Warning,
+                        "mesh",
+                        format!("{id} ({}) has no triangles in {r:?}", src_ch.name),
+                    );
+                    false
+                });
+                if regions.is_empty() {
+                    continue;
+                }
+            }
             let (piece, piece_cuts) =
                 part::extract_part_with_cuts(&src_ch.mesh, &src_rig, &regions);
             let region_list = regions
@@ -379,11 +397,8 @@ pub fn mix(
                 retarget = Some(if id == &recipe.base {
                     None
                 } else {
-                    let source = PosedRig::new(
-                        &src_ch.skeleton,
-                        src_rig.clone(),
-                        BindConvention::detect(src_ch),
-                    );
+                    let source =
+                        PosedRig::new(&src_ch.skeleton, src_rig.clone(), BindConvention::Standard);
                     Some(Retargeter::new(&source, &target).map_err(|e| {
                         ParseError::Unsupported(format!(
                             "cannot rebind {id} ({}): {e}",
@@ -774,6 +789,73 @@ mod tests {
             m.character.mesh.sections.len()
         );
         assert!(matches!(m.source, CharacterSource::Mixed { .. }));
+    }
+
+    /// A loose head lies far from most bones, so its mesh says nothing about
+    /// how the bones are stored.
+    #[test]
+    fn a_loose_head_stays_where_its_bones_put_it() {
+        let a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0);
+        let mut b = a.clone();
+        // The same bone positions with a turned chest.
+        let chest = b.character.skeleton.bone_index("spine_02").unwrap();
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let mut turned = vec![false; b.character.skeleton.bones.len()];
+        for (i, bone) in b.character.skeleton.bones.iter_mut().enumerate() {
+            if i == chest {
+                bone.bind_rotation = [0.0, h, 0.0, h];
+                turned[i] = true;
+            } else if bone.parent >= 0 && turned[bone.parent as usize] {
+                let [x, y, z] = bone.bind_translation;
+                bone.bind_translation = [-z, y, x];
+                turned[i] = true;
+            }
+        }
+        let head = b.character.skeleton.bone_index("head").unwrap();
+        let mesh = &mut b.character.mesh;
+        mesh.vertices
+            .retain(|v| v.influences[0].bone == head as u32);
+        for v in &mut mesh.vertices {
+            v.position[2] = 20.0;
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.sections.truncate(1);
+        mesh.sections[0].index_count = 3;
+        b.character.sync_mesh_skeleton();
+        let sources = HashMap::from([("a".to_string(), a.clone()), ("b".to_string(), b)]);
+        let m = mix(
+            &recipe(vec![PartPick::new("b", vec![BodyRegion::Head])]),
+            &sources,
+        )
+        .unwrap();
+        let v = m.character.mesh.vertices.last().unwrap();
+        assert_eq!(v.influences[0].bone, head as u32);
+        assert!((v.position[2] - 20.0).abs() < 1e-2, "{:?}", v.position);
+    }
+
+    #[test]
+    fn a_partial_pick_reports_the_missing_hand() {
+        let a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0);
+        let mut b = a.clone();
+        for v in &mut b.character.mesh.vertices[24..27] {
+            v.influences[0].bone = 7;
+        }
+        let r = recipe(vec![PartPick::new(
+            "b",
+            vec![BodyRegion::LeftArm, BodyRegion::LeftHand],
+        )]);
+        let m = mix(&r, &HashMap::from([("a".into(), a), ("b".into(), b)])).unwrap();
+        assert!(m
+            .report
+            .decisions
+            .iter()
+            .any(|d| d.severity == FidelitySeverity::Warning
+                && d.message.contains("no triangles in LeftHand")));
+        assert!(!m
+            .report
+            .decisions
+            .iter()
+            .any(|d| d.message.contains("LeftHand") && d.message.contains("rebound")));
     }
 
     #[test]

@@ -51,6 +51,9 @@ unrealizer script outline <file.uc|Pkg.u> [--class X]
 unrealizer script explain "Unrecognized type 'Weapn'"
 ```
 
+Extracting again is fine. If a `.uc` file there differs from the package's
+source because you edited it, nothing is written; extract into another folder.
+
 Checked on retail installs (2026-12-01): every UT99 and UT2004 `System/*.u`
 extracts and outlines without errors (UT99 BotPack: 505 classes; UT2004
 Engine: all 281 classes).

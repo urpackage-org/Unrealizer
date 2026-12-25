@@ -20,6 +20,9 @@ pub fn run(inputs: &[PathBuf], to: &str, group: Option<&str>, output: &Path) -> 
     }
     let mut sounds = Vec::new();
     for path in inputs {
+        if unrealizer_core::files::same_file(path, output) {
+            bail!("refusing to overwrite input sound {}", path.display());
+        }
         let bytes =
             std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let wav = match AudioFormat::detect(&bytes) {
@@ -42,7 +45,7 @@ pub fn run(inputs: &[PathBuf], to: &str, group: Option<&str>, output: &Path) -> 
         .map(|(name, wav)| UaxSound { name, wav })
         .collect();
     let bytes = write_uax(target, group, &list)?;
-    std::fs::write(output, &bytes)
+    unrealizer_core::files::write_atomic(output, &bytes)
         .with_context(|| format!("failed to write {}", output.display()))?;
     let package = output.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
     let prefix = group.map_or(package.to_string(), |g| format!("{package}.{g}"));
@@ -56,4 +59,18 @@ pub fn run(inputs: &[PathBuf], to: &str, group: Option<&str>, output: &Path) -> 
         println!("  {prefix}.{}", s.name);
     }
     Ok(())
+}
+
+#[test]
+fn pack_sound_preserves_input_and_aliases() {
+    let dir = super::batch::TempBatchDir::new().unwrap();
+    let input = dir.path().join("Hit.wav");
+    let alias = dir.path().join("Sounds.uax");
+    let wav = audio::write_pcm_wav(1, 22050, 16, &[0, 0]);
+    std::fs::write(&input, &wav).unwrap();
+    std::fs::hard_link(&input, &alias).unwrap();
+    for output in [&input, &alias] {
+        assert!(run(std::slice::from_ref(&input), "ut99", None, output).is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), wav);
+    }
 }

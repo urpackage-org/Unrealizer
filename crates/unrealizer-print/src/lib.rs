@@ -13,8 +13,8 @@
 //! 4. [`base`]: optional display base
 //! 5. [`solid`]: optional voxel remesh into one watertight, manifold solid
 //!    (unions overlapping pieces, can thicken walls)
-//! 6. [`thickness`]: wall-thickness check
-//! 7. [`cut`]: optional split into pieces or bed-sized parts
+//! 6. [`cut`]: optional split into pieces or bed-sized parts
+//! 7. [`thickness`]: check the finished parts
 //! 8. [`write`]: STL, 3MF (colour/texture) or OBJ
 //!
 //! [`prepare`] runs 2–7 on a [`Model`]; [`export`] runs everything from a
@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use serde::Serialize;
+use unrealizer_core::files::OutputGuard;
 
 pub use base::{BaseOptions, BaseShape};
 pub use color::ColorMode;
@@ -55,7 +56,7 @@ pub enum Size {
     HeightMm(f32),
     /// Longest side in millimetres.
     LongestMm(f32),
-    /// Multiply the model's real size (1 Unreal unit = 1 cm) by this factor,
+    /// Multiply the model's real size by this factor,
     /// e.g. 0.1 for 1:10.
     Factor(f32),
 }
@@ -63,7 +64,7 @@ pub enum Size {
 /// When to remesh into one solid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SolidMode {
-    /// Only if surface repair cannot make the model watertight.
+    /// For open or paper-thin surfaces, or when thickening is requested.
     Auto,
     Always,
     Never,
@@ -170,15 +171,22 @@ pub fn prepare(mut model: Model, opts: &PrintOptions) -> anyhow::Result<(PrintJo
     };
     let mesh = &mut model.mesh;
 
+    if opts.solid == SolidMode::Never && opts.solid_options.thicken_mm > 0.0 {
+        anyhow::bail!("--thicken requires solid remeshing, remove --solid never");
+    }
     // --- scale and place ------------------------------------------------
     let (lo, hi) = mesh
         .bounds()
         .ok_or_else(|| anyhow::anyhow!("the model has no triangles"))?;
     let ext = hi - lo;
     let factor = match opts.size {
-        Size::HeightMm(h) => h / ext.z.max(1e-6),
+        // Rounding noise can leave a flat model a hair of height.
+        Size::HeightMm(_) if ext.z <= ext.max_element() * 1e-6 => {
+            anyhow::bail!("the model has no height, size it by its longest side with --longest")
+        }
+        Size::HeightMm(h) => h / ext.z,
         Size::LongestMm(l) => l / ext.max_element().max(1e-6),
-        // Loaded as metres×1000 from glTF, where 1 UU = 1 cm.
+        // Loaded as metres×1000 from glTF.
         Size::Factor(f) => f,
     };
     if !factor.is_finite() || factor <= 0.0 {
@@ -193,10 +201,14 @@ pub fn prepare(mut model: Model, opts: &PrintOptions) -> anyhow::Result<(PrintJo
     repair::weld(mesh, (diag * 1e-6).max(1e-4));
     report.before = repair::analyze(mesh);
     report.faces_removed = repair::remove_degenerate(mesh);
+    if mesh.triangles.is_empty() {
+        anyhow::bail!("no triangles remain after surface repair");
+    }
     report.faces_flipped = repair::orient(mesh);
     report.holes_filled = repair::fill_holes(mesh);
     if report.holes_filled > 0 {
-        repair::orient(mesh);
+        // The holes are closed now, but this was never a hollow model.
+        repair::orient_pieces(mesh, false);
     }
     report.repaired = repair::analyze(mesh);
     report.overlapping_pieces = repair::intersecting_pieces(mesh);
@@ -214,10 +226,16 @@ pub fn prepare(mut model: Model, opts: &PrintOptions) -> anyhow::Result<(PrintJo
     let mesh = &mut model.mesh;
 
     // --- solid remesh -----------------------------------------------------
+    let no_thickness = 2.0 * report.repaired.volume_mm3.abs() < 0.01 * report.repaired.area_mm2;
+    if no_thickness && opts.solid == SolidMode::Never {
+        report.warnings.push("The surface encloses practically no volume. There is nothing with thickness to print. Use solid mode.".into());
+    }
     let solidify = match opts.solid {
         SolidMode::Always => true,
         SolidMode::Never => false,
-        SolidMode::Auto => !report.repaired.watertight || opts.solid_options.thicken_mm > 0.0,
+        SolidMode::Auto => {
+            no_thickness || !report.repaired.watertight || opts.solid_options.thicken_mm > 0.0
+        }
     };
     if solidify {
         let v = solid::voxel_size(mesh, &opts.solid_options);
@@ -225,14 +243,13 @@ pub fn prepare(mut model: Model, opts: &PrintOptions) -> anyhow::Result<(PrintJo
         report.solidified = true;
         report.voxel_mm = Some(v);
         // Put it back on the plate (thickening grows downwards too).
-        if let Some((lo, _)) = mesh.bounds() {
-            let dz = lo.z;
-            mesh.transform(|p| p - Vec3::Z * dz);
-        }
+        let Some((lo, _)) = mesh.bounds() else {
+            anyhow::bail!("no triangles remain after solid remeshing");
+        };
+        mesh.transform(|p| p - Vec3::Z * lo.z);
     }
     let mesh = &model.mesh;
     report.result = repair::analyze(mesh);
-    report.thickness = thickness::check(mesh, opts.min_wall_mm);
 
     // --- split ------------------------------------------------------------
     let cut_mat = push_material(
@@ -283,8 +300,31 @@ pub fn prepare(mut model: Model, opts: &PrintOptions) -> anyhow::Result<(PrintJo
     }
     let parts = layout(meshes, &model.name);
 
+    if parts.is_empty() {
+        anyhow::bail!("no printable parts remain");
+    }
+    let mut area = 0.0;
+    let mut offset = 0;
+    report.thickness.min_wall_mm = opts.min_wall_mm;
     for p in &parts {
         let s = repair::analyze(&p.mesh);
+        let wall = thickness::check(&p.mesh, opts.min_wall_mm);
+        let total = &mut report.thickness;
+        if wall.thinnest_mm > 0.0
+            && (total.thinnest_mm == 0.0 || wall.thinnest_mm < total.thinnest_mm)
+        {
+            total.thinnest_mm = wall.thinnest_mm;
+        }
+        total
+            .thin_triangles
+            .extend(wall.thin_triangles.into_iter().map(|t| t + offset));
+        offset += s.triangles as u32;
+        if parts.len() == 1 {
+            total.thin_area_percent = wall.thin_area_percent;
+        } else {
+            total.thin_area_percent += wall.thin_area_percent * s.area_mm2;
+            area += s.area_mm2;
+        }
         report.parts.push(PartInfo {
             name: p.name.clone(),
             size_mm: s.size_mm,
@@ -292,6 +332,19 @@ pub fn prepare(mut model: Model, opts: &PrintOptions) -> anyhow::Result<(PrintJo
             watertight: s.watertight,
             volume_cm3: s.volume_mm3 / 1000.0,
         });
+    }
+    if area > 0.0 {
+        report.thickness.thin_area_percent /= area;
+    }
+    if let Split::FitBed(bed) = opts.split {
+        let oversized = report
+            .parts
+            .iter()
+            .filter(|p| Vec3::from(p.size_mm).cmpgt(Vec3::from(bed)).any())
+            .count();
+        if oversized > 0 {
+            report.warnings.push(format!("{oversized} part(s) still exceed the printer bed. Print smaller or cut them again."));
+        }
     }
     advise(&mut report, opts);
     Ok((
@@ -382,26 +435,43 @@ pub fn export(
     opts: &PrintOptions,
     output: &Path,
 ) -> anyhow::Result<PrintReport> {
+    with_work_dir(|work| {
+        let gltf = stage::to_gltf(source, work)?;
+        let model = pose::load_posed(&gltf, pose)?;
+        let (job, mut report) = prepare(model, opts)?;
+        let mut guard = OutputGuard::new(std::iter::once(&source.path).chain(&source.skins));
+        report.files = write::write_guarded(&job, output, opts.color, &mut guard)?;
+        Ok(report)
+    })
+}
+
+fn with_work_dir<T>(run: impl FnOnce(&Path) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let work = work_dir()?;
-    let gltf = stage::to_gltf(source, &work)?;
-    let model = pose::load_posed(&gltf, pose)?;
-    let (job, mut report) = prepare(model, opts)?;
-    report.files = write::write(&job, output, opts.color)?;
+    let result = run(&work);
     let _ = std::fs::remove_dir_all(&work);
-    Ok(report)
+    result
 }
 
 /// A fresh scratch folder for converted inputs.
 pub fn work_dir() -> anyhow::Result<PathBuf> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "unrealizer-print-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    fresh_dir(&std::env::temp_dir(), || N.fetch_add(1, Ordering::Relaxed))
+}
+
+fn fresh_dir(parent: &Path, mut next: impl FnMut() -> u32) -> anyhow::Result<PathBuf> {
+    loop {
+        let dir = parent.join(format!(
+            "unrealizer-print-{}-{}",
+            std::process::id(),
+            next()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +490,124 @@ mod tests {
     }
 
     #[test]
+    fn scratch_directory_skips_existing_names() {
+        let root = work_dir().unwrap();
+        let old = fresh_dir(&root, || 0).unwrap();
+        let mut ids = 0..;
+        let new = fresh_dir(&root, || ids.next().unwrap()).unwrap();
+        assert_ne!(old, new);
+        assert!(old.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_staging_removes_scratch_directory() {
+        let mut scratch = PathBuf::new();
+        let result = with_work_dir(|dir| {
+            scratch = dir.to_owned();
+            std::fs::write(dir.join("partial.bin"), b"partial")?;
+            stage::to_gltf(
+                &Source {
+                    path: dir.join("missing.json"),
+                    ..Default::default()
+                },
+                dir,
+            )
+        });
+        assert!(result.is_err());
+        assert!(!scratch.as_os_str().is_empty() && !scratch.exists());
+    }
+
+    #[test]
+    fn flat_height_suggests_longest_side() {
+        let mut model = model_with_hole();
+        model.mesh = model.mesh.retain(|t| t == 0);
+        model.mesh.transform(|p| p.with_z(0.0));
+        let err = prepare(model, &PrintOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no height") && err.contains("--longest"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn empty_repair_fails_even_with_a_base() {
+        let mut model = model_with_hole();
+        model.mesh = model.mesh.retain(|t| t == 0);
+        let [a, b, c] = model.mesh.triangles[0];
+        model.mesh.triangles.push([a, c, b]);
+        let opts = PrintOptions {
+            size: Size::Factor(1.0),
+            base: Some(BaseOptions::default()),
+            ..Default::default()
+        };
+        assert!(prepare(model, &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("surface repair"));
+    }
+
+    #[test]
+    fn paper_thin_surface_needs_solid_mode() {
+        let mut model = model_with_hole();
+        model.mesh = model.mesh.retain(|t| t == 0);
+        let mut opts = PrintOptions {
+            size: Size::LongestMm(3.0),
+            ..Default::default()
+        };
+        assert!(prepare(model.clone(), &opts).unwrap().1.solidified);
+        opts.solid = SolidMode::Never;
+        let (_, r) = prepare(model, &opts).unwrap();
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("nothing with thickness")));
+    }
+
+    #[test]
+    fn fit_warns_when_parts_still_exceed_the_bed() {
+        let opts = PrintOptions {
+            split: Split::FitBed([200.0, 200.0, 1.0]),
+            ..Default::default()
+        };
+        let (_, r) = prepare(model_with_hole(), &opts).unwrap();
+        assert!(r.parts.iter().any(|p| p.size_mm[2] > 1.0));
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("exceed the printer bed")));
+    }
+
+    #[test]
+    fn thickness_includes_cut_walls() {
+        let opts = PrintOptions {
+            split: Split::Planes(vec![(2, 0.5)]),
+            ..Default::default()
+        };
+        let (_, r) = prepare(model_with_hole(), &opts).unwrap();
+        assert!((r.thickness.thinnest_mm - 0.5).abs() < 1e-5);
+        assert!(!r.thickness.thin_triangles.is_empty());
+    }
+
+    #[test]
+    fn thickening_requires_remeshing() {
+        let opts = PrintOptions {
+            solid: SolidMode::Never,
+            solid_options: SolidOptions {
+                thicken_mm: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(prepare(model_with_hole(), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("--thicken"));
+    }
+
+    #[test]
     fn pipeline_scales_repairs_and_bases() {
         let opts = PrintOptions {
             size: Size::HeightMm(50.0),
@@ -435,6 +623,103 @@ mod tests {
         let (lo, hi) = job.parts[0].mesh.bounds().unwrap();
         assert!(lo.z.abs() < 1e-4);
         assert!((hi.z - (50.0 + 3.0 - base::EMBED_MM)).abs() < 1e-3, "{hi}");
+    }
+
+    #[test]
+    fn report_and_source_are_protected() {
+        let dir = work_dir().unwrap();
+        let (job, _) = prepare(model_with_hole(), &PrintOptions::default()).unwrap();
+        let input = dir.join("recipe.stl");
+        std::fs::write(&input, b"source").unwrap();
+        let write = |out: &Path, report: &Path| {
+            let mut guard = OutputGuard::new([&input]);
+            guard.export(report)?;
+            write::write_guarded(&job, out, ColorMode::None, &mut guard)
+        };
+        let report = dir.join("r.json");
+        assert!(write(&input, &report).is_err());
+        assert!(write(&dir.join("box.stl"), &input).is_err());
+        assert!(write(&dir.join("box.stl"), &dir.join("box.stl")).is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), b"source");
+        assert!(!dir.join("box.stl").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multipart_stl_checks_all_names_first() {
+        let dir = work_dir().unwrap();
+        let opts = PrintOptions {
+            split: Split::Planes(vec![(2, 50.0)]),
+            ..Default::default()
+        };
+        let (job, _) = prepare(model_with_hole(), &opts).unwrap();
+        let second = dir.join("kit_02_Box_part_2.stl");
+        std::fs::write(&second, b"source").unwrap();
+        let kit = dir.join("kit.stl");
+        let mut guard = OutputGuard::new([&second]);
+        assert!(write::write_guarded(&job, &kit, ColorMode::None, &mut guard).is_err());
+        assert_eq!(std::fs::read(&second).unwrap(), b"source");
+        assert!(!dir.join("kit_01_Box_part_1.stl").exists());
+        // Running again replaces the parts.
+        write::write(&job, &kit, ColorMode::None).unwrap();
+        write::write(&job, &kit, ColorMode::None).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_stl_job_is_an_error() {
+        let dir = work_dir().unwrap();
+        let (mut job, _) = prepare(model_with_hole(), &PrintOptions::default()).unwrap();
+        job.parts.clear();
+        assert!(write::write(&job, &dir.join("empty.stl"), ColorMode::None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_obj_write_keeps_previous_obj() {
+        let dir = work_dir().unwrap();
+        let (job, _) = prepare(model_with_hole(), &PrintOptions::default()).unwrap();
+        let obj = dir.join("figure.obj");
+        std::fs::write(&obj, b"previous").unwrap();
+        std::fs::create_dir(dir.join("figure.mtl")).unwrap();
+        std::fs::create_dir(dir.join("figure_print.mtl")).unwrap();
+        assert!(write::write(&job, &obj, ColorMode::Palette(2)).is_err());
+        assert_eq!(std::fs::read(&obj).unwrap(), b"previous");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn obj_preserves_unowned_sidecars() {
+        let dir = work_dir().unwrap();
+        let (mut job, _) = prepare(model_with_hole(), &PrintOptions::default()).unwrap();
+        job.materials[0].texture = Some(std::sync::Arc::new(model::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        }));
+        let obj = dir.join("figure.obj");
+        let textures = dir.join("figure_textures");
+        std::fs::create_dir(&textures).unwrap();
+        std::fs::write(textures.join("mat_0.png"), b"mine").unwrap();
+        let mtllib = |name: &str| {
+            std::fs::read_to_string(&obj)
+                .unwrap()
+                .contains(&format!("mtllib {name}\n"))
+        };
+        for _ in 0..2 {
+            write::write(&job, &obj, ColorMode::Texture).unwrap();
+            assert!(mtllib("figure_print.mtl"));
+            let mtl = std::fs::read_to_string(dir.join("figure_print.mtl")).unwrap();
+            assert!(mtl.contains("map_Kd figure_print_textures/mat_0.png"));
+        }
+        assert_eq!(std::fs::read(textures.join("mat_0.png")).unwrap(), b"mine");
+        // With no files in the way, the export keeps the OBJ's name, twice.
+        std::fs::remove_dir_all(&textures).unwrap();
+        for _ in 0..2 {
+            write::write(&job, &obj, ColorMode::Texture).unwrap();
+            assert!(mtllib("figure.mtl"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

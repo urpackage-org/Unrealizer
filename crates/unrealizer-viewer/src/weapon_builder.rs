@@ -19,8 +19,8 @@ use unrealizer_core::games::{
     apply_install, plan_weapon_install, sanitize_name, ut2004, Game, GameInstall, InstallPlan,
 };
 use unrealizer_core::mixer::weapon::{
-    analyze, load_projectile, load_weapon, mix_weapon, weapon_payloads, write_weapon_folder,
-    FireModePick, LoadedProjectile, LoadedWeapon, MixedWeapon, ProjectileRef, WeaponAnalysis,
+    analyze, load_projectile, load_weapon, mix_weapon, weapon_payloads, FireModePick,
+    LoadedProjectile, LoadedWeapon, MixedFireMode, MixedWeapon, ProjectileRef, WeaponAnalysis,
     WeaponPart, WeaponPartPick, WeaponRecipe, WeaponSourceRef, WeaponView,
 };
 use unrealizer_core::mixer::PartNudge;
@@ -29,8 +29,9 @@ use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeMeta};
 
 use crate::builder::{
     detect_viewer_installs, file_stem_label, install_panel_ui, nudge_editor_ui, recipe_toolbar_ui,
-    BuilderEvent, CompileJob, RecipeBarAction, LIVE_DEBOUNCE,
+    BuilderEvent, CompileJob, RecipeBarAction, ShownMix, LIVE_DEBOUNCE,
 };
+use crate::builder::{save_recipe, KnownFile, Unsaved};
 use crate::history::{self, History, Step};
 use crate::loaders::{self, PackageEntry};
 use crate::presets;
@@ -121,6 +122,8 @@ pub struct WeaponBuilder {
     preset_pick: usize,
     /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
+    unsaved: Unsaved<WeaponState>,
+    known_file: KnownFile,
     /// Editable path input shown in the Presets & Recipes toolbar.
     recipe_input: String,
     live_preview: bool,
@@ -169,6 +172,8 @@ impl Default for WeaponBuilder {
             projectile_class_input: String::new(),
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
+            unsaved: Unsaved::default(),
+            known_file: KnownFile::default(),
             recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
@@ -459,7 +464,7 @@ impl WeaponBuilder {
         }
     }
 
-    fn recipe(&self) -> Option<WeaponRecipe> {
+    pub(crate) fn recipe(&self) -> Option<WeaponRecipe> {
         let base = self.sources.get(self.base)?;
         let (parts, remove) =
             build_weapon_part_picks(self.base, &self.sources, &self.picks, &self.nudges);
@@ -494,6 +499,25 @@ impl WeaponBuilder {
         })
     }
 
+    fn shown_mix(&self) -> Option<ShownMix> {
+        let file = RecipeFile::from_weapon(RecipeMeta::default(), &self.recipe()?, &[]);
+        ShownMix::new(&self.name, file)
+    }
+
+    pub(crate) fn may_replace(&mut self, target: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state(), target);
+        if !ok {
+            events.push(BuilderEvent::Error(
+                "There are unsaved changes. Load again to drop them.".into(),
+            ));
+        }
+        ok
+    }
+
+    pub(crate) fn recipe_path(&self) -> &str {
+        &self.recipe_path
+    }
+
     /// Wrap the current build in a portable `RecipeFile` using detected installs.
     pub fn portable_recipe_file(&mut self) -> anyhow::Result<RecipeFile> {
         let recipe = self
@@ -501,6 +525,7 @@ impl WeaponBuilder {
             .ok_or_else(|| anyhow::anyhow!("add a weapon first"))?;
         let installs = self.ensure_installs();
         let mut meta = self.recipe_meta.clone();
+        meta.games.clear();
         if meta.title.trim().is_empty() {
             meta.title = recipe.name.clone();
         }
@@ -613,6 +638,7 @@ impl WeaponBuilder {
         self.has_built = false;
         self.live_dirty_since = None;
         self.history.clear();
+        self.unsaved.saved(self.state());
         Ok(format!(
             "Loaded weapon recipe {title} ({} source(s))",
             self.sources.len()
@@ -669,10 +695,10 @@ impl WeaponBuilder {
 
     /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
     pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) -> bool {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                if self.load_and_build(&text, dir, events) {
+        match crate::builder::read_recipe(path) {
+            Ok((text, dir)) => {
+                if self.load_and_build(&text, &dir, events) {
+                    self.known_file.note(path);
                     let saved = path.display().to_string();
                     self.recipe_path = saved.clone();
                     self.recipe_input = saved;
@@ -741,11 +767,8 @@ impl WeaponBuilder {
         view.name = self.name.clone();
         let mut out = vec![(view, Mat4::IDENTITY)];
         let muzzle = weapon.sockets.iter().find(|s| s.name == "Muzzle");
-        let shot = weapon
-            .fire_modes
-            .iter()
-            .filter_map(|m| m.projectile.as_ref())
-            .find_map(|id| projectiles.get(id)?.mesh.as_ref());
+        let shot = primary_projectile(&weapon.fire_modes)
+            .and_then(|id| projectiles.get(id)?.mesh.as_ref());
         if let (Some(m), Some(p)) = (muzzle, shot) {
             let size = weapon_length(&weapon) * 0.15 / mesh_length(p).max(1e-3);
             let at = Vec3::from(m.position) + Vec3::from(m.forward) * mesh_length(p) * size;
@@ -780,31 +803,44 @@ impl WeaponBuilder {
                 events.push(BuilderEvent::ShowMany {
                     models,
                     keep_camera,
+                    mix: self.shown_mix(),
                 });
             }
             Err(e) => events.push(BuilderEvent::Error(format!("Build failed: {e:#}"))),
         }
     }
 
-    fn export(&mut self) -> anyhow::Result<PathBuf> {
+    fn payloads(&mut self) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+        let portable = self.portable_recipe_file()?;
         let recipe = self
             .recipe()
             .ok_or_else(|| anyhow::anyhow!("add a weapon first"))?;
-        let portable = self.portable_recipe_file().ok();
         let weapon = self
             .result
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("build first"))?;
         let (_, projectiles) = self.loaded();
-        let name = sanitize_name(&self.name);
-        let dir = PathBuf::from(self.export_dir.trim()).join(&name);
-        write_weapon_folder(&dir, &recipe, weapon, &projectiles)?;
-        if let Some(file) = portable {
-            std::fs::write(
-                dir.join(format!("{name}.recipe.json")),
-                serde_json::to_vec_pretty(&file)?,
-            )?;
-        }
+        let mut files = weapon_payloads(&recipe, weapon, &projectiles)?;
+        let sidecar = PathBuf::from(format!(
+            "{}.recipe.json",
+            unrealizer_core::export::gltf::sanitize_file_stem(
+                &sanitize_name(&weapon.name),
+                "weapon",
+            )
+        ));
+        let (_, bytes) = files
+            .iter_mut()
+            .find(|(path, _)| *path == sidecar)
+            .ok_or_else(|| anyhow::anyhow!("missing weapon recipe"))?;
+        *bytes = serde_json::to_vec_pretty(&portable)?;
+        Ok(files)
+    }
+
+    fn export(&mut self) -> anyhow::Result<PathBuf> {
+        let stem =
+            unrealizer_core::export::gltf::sanitize_file_stem(&sanitize_name(&self.name), "weapon");
+        let dir = crate::export::reserve_export_folder(Path::new(self.export_dir.trim()), &stem)?;
+        crate::builder::write_payloads(&dir, self.payloads()?)?;
         Ok(dir)
     }
 
@@ -813,6 +849,7 @@ impl WeaponBuilder {
     }
 
     fn install(&mut self, install: &GameInstall, overwrite: bool) -> anyhow::Result<Vec<PathBuf>> {
+        let _guard = crate::builder::try_install_lock(install)?;
         let plan = self.plan(install);
         let name = sanitize_name(&self.name);
         let payloads: HashMap<PathBuf, Vec<u8>> = match install.game {
@@ -825,20 +862,11 @@ impl WeaponBuilder {
                     .ok_or_else(|| anyhow::anyhow!("build first"))?;
                 ut2004::weapon_files(weapon, &name)?
             }
-            Game::Ue5Project => {
-                let recipe = self
-                    .recipe()
-                    .ok_or_else(|| anyhow::anyhow!("add a weapon first"))?;
-                let weapon = self
-                    .result
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("build first"))?;
-                let (_, projectiles) = self.loaded();
-                weapon_payloads(&recipe, weapon, &projectiles)?
-                    .into_iter()
-                    .map(|(rel, b)| (plan.content_dir.join(rel), b))
-                    .collect()
-            }
+            Game::Ue5Project => self
+                .payloads()?
+                .into_iter()
+                .map(|(rel, b)| (plan.content_dir.join(rel), b))
+                .collect(),
             _ => HashMap::new(),
         };
         Ok(apply_install(&plan, &payloads, overwrite)?)
@@ -850,6 +878,7 @@ impl WeaponBuilder {
         selection: Option<(&Path, Option<&PackageEntry>)>,
     ) -> Vec<BuilderEvent> {
         let mut events = Vec::new();
+        crate::builder::poll_compile_job(ui, &mut self.compile_job, &mut events);
         let mut live_changed = false;
         let ctx = ui.ctx().clone();
         let now = self.state();
@@ -887,42 +916,37 @@ impl WeaponBuilder {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        self.load_preset(p.json, &mut events);
+                        if self.may_replace(&format!("preset:{i}"), &mut events) {
+                            self.load_preset(p.json, &mut events);
+                        }
                     }
                 }
                 RecipeBarAction::LoadFile(path) => {
-                    if !self.open_recipe_file(&path, &mut events) {
-                        self.recipe_input = self.recipe_path.clone();
+                    if self.may_replace(&crate::builder::path_target_key(&path), &mut events)
+                        && !self.open_recipe_file(&path, &mut events)
+                    {
+                        self.recipe_input = self.recipe_path().to_owned();
                     }
                 }
-                RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
-                    Ok(file) => match serde_json::to_string_pretty(&file) {
-                        Ok(json) => {
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            match std::fs::write(&path, json) {
-                                Ok(()) => {
-                                    let saved = path.display().to_string();
-                                    self.recipe_path = saved.clone();
-                                    self.recipe_input = saved;
-                                    events.push(BuilderEvent::Saved(
-                                        crate::saved::Saved::new(
-                                            format!("Saved recipe to {}", path.display()),
-                                            path.clone(),
-                                        )
-                                        .next(crate::saved::NEXT_RECIPE),
-                                    ));
-                                }
-                                Err(e) => {
-                                    events.push(BuilderEvent::Error(format!("Save failed: {e}")))
-                                }
-                            }
+                RecipeBarAction::SaveFile(path) => {
+                    let file = self.portable_recipe_file();
+                    match save_recipe(&path, file, &mut self.known_file) {
+                        Ok(()) => {
+                            self.unsaved.saved(self.state());
+                            let saved = path.display().to_string();
+                            self.recipe_path = saved.clone();
+                            self.recipe_input = saved;
+                            events.push(BuilderEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Saved recipe to {}", path.display()),
+                                    path.clone(),
+                                )
+                                .next(crate::saved::NEXT_RECIPE),
+                            ));
                         }
-                        Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e}"))),
-                    },
-                    Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e:#}"))),
-                },
+                        Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e:#}"))),
+                    }
+                }
                 RecipeBarAction::CopyJson => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -1431,9 +1455,7 @@ impl WeaponBuilder {
                                 RichText::new(format!(
                                     "{}: {} · {}",
                                     m.mode,
-                                    m.projectile_class
-                                        .clone()
-                                        .unwrap_or_else(|| "instant hit".into()),
+                                    fire_description(m),
                                     props.join(", ")
                                 ))
                                 .size(11.0),
@@ -1514,6 +1536,22 @@ impl WeaponBuilder {
     }
 }
 
+fn primary_projectile(modes: &[MixedFireMode]) -> Option<&str> {
+    modes
+        .iter()
+        .find(|m| m.mode == "primary")?
+        .projectile
+        .as_deref()
+}
+
+fn fire_description(mode: &MixedFireMode) -> &str {
+    mode.projectile_class
+        .as_deref()
+        .or(mode.instant_hit.then_some("instant hit"))
+        .or(mode.projectile.as_deref())
+        .unwrap_or("unknown projectile")
+}
+
 fn mesh_length(c: &unrealizer_core::ir::CharacterClosure) -> f32 {
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
@@ -1533,6 +1571,190 @@ fn weapon_length(w: &MixedWeapon) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fire_mode(mode: &str, projectile: Option<&str>) -> MixedFireMode {
+        MixedFireMode {
+            mode: mode.into(),
+            projectile: projectile.map(str::to_owned),
+            projectile_class: None,
+            instant_hit: projectile.is_none(),
+            properties: BTreeMap::new(),
+            effects: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn preview_only_uses_primary_projectile() {
+        let mut modes = [fire_mode("alt", Some("Rocket")), fire_mode("primary", None)];
+        assert_eq!(primary_projectile(&modes), None);
+        modes[1] = fire_mode("primary", Some("Bolt"));
+        assert_eq!(primary_projectile(&modes), Some("Bolt"));
+    }
+
+    #[test]
+    fn mesh_only_projectile_is_not_instant_hit() {
+        let mut mode = fire_mode("primary", Some("Bolt"));
+        assert_eq!(fire_description(&mode), "Bolt");
+        mode.projectile_class = Some("BoltClass".into());
+        assert_eq!(fire_description(&mode), "BoltClass");
+        assert_eq!(fire_description(&fire_mode("primary", None)), "instant hit");
+    }
+
+    #[test]
+    fn compile_error_survives_invalidated_weapon() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("test error".into())).unwrap();
+        let mut b = WeaponBuilder {
+            compile_job: Some(CompileJob {
+                package: "Bolt".into(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let mut out =
+            egui::Context::default().run_ui(Default::default(), |ui| events.extend(b.ui(ui, None)));
+        out.textures_delta.clear();
+        assert!(matches!(events.as_slice(), [BuilderEvent::Error(e)] if e.contains("test error")));
+        assert!(b.compile_job.is_none());
+    }
+
+    #[test]
+    fn ue5_installs_portable_weapon_recipe() {
+        use unrealizer_core::ir::{
+            closure::CharacterSource, CharacterClosure, IrBone, IrCharacter, IrMeshMaterial,
+            IrMeshSection, IrVertex,
+        };
+        let root = std::env::temp_dir().join(format!("weapon-ue5-{}", getrandom::u64().unwrap()));
+        let mut ch = IrCharacter::new("Bolt");
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        for p in [[0., 0., 0.], [10., 0., 0.], [0., 1., 1.]] {
+            ch.mesh.add_vertex(IrVertex::new(p, [0.; 2]));
+        }
+        ch.mesh.indices.extend([0, 1, 2]);
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        ch.mesh.materials.push(IrMeshMaterial::default());
+        ch.sync_mesh_skeleton();
+        let closure = CharacterClosure::new(
+            CharacterSource::ActorXPsk {
+                path: "Bolt.psk".into(),
+            },
+            ch,
+        );
+        let reference = WeaponSourceRef {
+            package: "Bolt.psk".into(),
+            ..Default::default()
+        };
+        let mut b = WeaponBuilder {
+            name: "Bolt".into(),
+            installs: Some(Vec::new()),
+            ..Default::default()
+        };
+        b.recipe_meta.author = "Tester".into();
+        b.recipe_meta.games.push("ut99".into());
+        assert_eq!(b.shown_mix(), None);
+        b.sources.push(Arc::new(Source {
+            id: "base".into(),
+            label: "Bolt".into(),
+            analysis: analyze(&closure, &reference),
+            reference,
+            weapon: LoadedWeapon {
+                id: "base".into(),
+                closure: closure.clone(),
+                class_info: None,
+            },
+        }));
+        let shown = b.shown_mix().unwrap();
+        let recipe = RecipeFile::parse(&shown.json).unwrap().weapon().unwrap();
+        assert!(recipe.sources["base"].package.is_absolute());
+        b.result = Some(MixedWeapon {
+            name: "Bolt".into(),
+            closure,
+            parts: BTreeMap::new(),
+            sockets: vec![],
+            fire_modes: vec![],
+        });
+        let install = GameInstall {
+            game: Game::Ue5Project,
+            root: root.clone(),
+        };
+        b.install(&install, false).unwrap();
+        let path = root
+            .join(b.plan(&install).content_dir)
+            .join("Bolt.recipe.json");
+        let file = RecipeFile::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(file.weapon().unwrap().base, "base");
+        assert_eq!(file.meta.author, "Tester");
+        assert!(file.meta.games.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn weapon_export_reserves_fresh_folder_without_overwriting() {
+        use unrealizer_core::ir::{
+            closure::{CharacterClosure, CharacterSource},
+            IrCharacter, IrMeshSection, IrVertex,
+        };
+        let dir = std::env::temp_dir().join(format!("weapon-export-{}", getrandom::u64().unwrap()));
+        let mut ch = IrCharacter::new("Bolt");
+        ch.mesh.vertices = vec![
+            IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+            IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let closure = CharacterClosure::new(
+            CharacterSource::ActorXPsk {
+                path: "Bolt.psk".into(),
+            },
+            ch,
+        );
+        let reference = WeaponSourceRef {
+            package: "Bolt.psk".into(),
+            ..Default::default()
+        };
+        let mut b = WeaponBuilder {
+            name: "Bolt".into(),
+            export_dir: dir.display().to_string(),
+            installs: Some(Vec::new()),
+            result: Some(MixedWeapon {
+                name: "Bolt".into(),
+                closure: closure.clone(),
+                parts: BTreeMap::new(),
+                sockets: vec![],
+                fire_modes: vec![],
+            }),
+            ..Default::default()
+        };
+        b.sources.push(Arc::new(Source {
+            id: "base".into(),
+            label: "Bolt".into(),
+            analysis: analyze(&closure, &reference),
+            reference,
+            weapon: LoadedWeapon {
+                id: "base".into(),
+                closure,
+                class_info: None,
+            },
+        }));
+        let first = b.export().unwrap();
+        std::fs::write(first.join("Bolt.gltf"), b"edited").unwrap();
+        let second = b.export().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, dir.join("Bolt_1"));
+        assert_eq!(std::fs::read(first.join("Bolt.gltf")).unwrap(), b"edited");
+        assert!(second.join("Bolt.gltf").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn upak() -> Option<PathBuf> {
         unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
@@ -1594,6 +1816,7 @@ mod tests {
         let entry = PackageEntry {
             name: "RocketLauncher".into(),
             class: "Class".into(),
+            export_index: None,
         };
         let p = Path::new("/tmp/UPak.u");
         let (target, label) = selection_target(Some((p, Some(&entry))), "");
@@ -1642,6 +1865,7 @@ mod tests {
         let mut events = Vec::new();
         b.open_recipe_file(Path::new("/nonexistent/bad.recipe.json"), &mut events);
         assert_eq!(b.recipe_path, "/existing/good.recipe.json");
+        assert_eq!(b.recipe_path(), "/existing/good.recipe.json");
         assert!(events.iter().any(|e| matches!(e, BuilderEvent::Error(_))));
     }
 
@@ -1679,6 +1903,17 @@ mod tests {
         b2.load_recipe_str(&json, Path::new(".")).unwrap();
         assert!(!b2.can_undo());
         assert!(!b2.can_redo());
+        // Loading and drawing a frame leaves nothing unsaved; an edit does.
+        let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+            b2.ui(ui, None);
+        });
+        out.textures_delta.clear();
+        assert!(b2.may_replace("file:/a.recipe.json", &mut Vec::new()));
+        b2.name = "Edited".into();
+        assert!(!b2.may_replace("file:/a.recipe.json", &mut Vec::new()));
+        assert!(!b2.may_replace("file:/b.recipe.json", &mut Vec::new()));
+        assert!(b2.may_replace("file:/b.recipe.json", &mut Vec::new()));
+        b2.name = "Rocket Carbine".into();
 
         let saved = b2.portable_recipe_file().unwrap();
         assert_eq!(saved.meta.title, "Rocket Carbine");
@@ -1719,5 +1954,84 @@ mod tests {
         );
         assert!(!dir.join("ForeignWeapon/Classes/ForeignWeapon.uc").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_windows_weapon_names_sanitize_payload_files_sidecar_and_bin_uri() {
+        use unrealizer_core::ir::{
+            closure::{CharacterClosure, CharacterSource},
+            IrCharacter, IrMeshSection, IrVertex,
+        };
+        use unrealizer_core::mixer::weapon::MixedWeapon;
+
+        for raw in ["CON", "NUL"] {
+            let mut ch = IrCharacter::new(raw);
+            ch.mesh.vertices = vec![
+                IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ];
+            ch.mesh.indices = vec![0, 1, 2];
+            ch.mesh.sections.push(IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 3,
+            });
+            let closure = CharacterClosure::new(
+                CharacterSource::ActorXPsk {
+                    path: "x.psk".into(),
+                },
+                ch,
+            );
+            let loaded = LoadedWeapon {
+                id: raw.into(),
+                closure: closure.clone(),
+                class_info: None,
+            };
+            let reference = WeaponSourceRef {
+                package: PathBuf::from("x.ukx"),
+                asset: Some(raw.into()),
+                ..Default::default()
+            };
+            let analysis = analyze(&loaded.closure, &reference);
+            let mut b = WeaponBuilder {
+                name: raw.into(),
+                sources: vec![Arc::new(Source {
+                    id: raw.into(),
+                    label: raw.into(),
+                    reference,
+                    weapon: loaded,
+                    analysis,
+                })],
+                base: 0,
+                result: Some(MixedWeapon {
+                    name: raw.into(),
+                    closure,
+                    parts: BTreeMap::new(),
+                    sockets: Vec::new(),
+                    fire_modes: Vec::new(),
+                }),
+                ..Default::default()
+            };
+            let files = b.payloads().unwrap();
+            let safe = format!("_{raw}");
+            let names: Vec<String> = files
+                .iter()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .collect();
+            assert!(names.contains(&format!("{safe}.gltf")), "{names:?}");
+            assert!(names.contains(&format!("{safe}.bin")), "{names:?}");
+            assert!(names.contains(&format!("{safe}.recipe.json")), "{names:?}");
+            assert!(!names.contains(&format!("{raw}.gltf")), "{names:?}");
+            assert!(!names.contains(&format!("{raw}.bin")), "{names:?}");
+            assert!(!names.contains(&format!("{raw}.recipe.json")), "{names:?}");
+            let gltf_bytes = &files
+                .iter()
+                .find(|(p, _)| p.as_path() == Path::new(&format!("{safe}.gltf")))
+                .unwrap()
+                .1;
+            let gltf_json: serde_json::Value = serde_json::from_slice(gltf_bytes).unwrap();
+            assert_eq!(gltf_json["buffers"][0]["uri"], format!("{safe}.bin"));
+        }
     }
 }

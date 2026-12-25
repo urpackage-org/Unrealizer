@@ -40,10 +40,7 @@ impl ViewerApp {
             }
             Action::Print3d => {
                 in_viewer("Switch to the Viewer first")?;
-                if self.model_source.is_some()
-                    && !self.map_shown
-                    && matches!(self.active_view, ActiveView::Mesh)
-                {
+                if self.can_print() && matches!(self.active_view, ActiveView::Mesh) {
                     Ok(())
                 } else {
                     Err("Open a character, weapon or other model first")

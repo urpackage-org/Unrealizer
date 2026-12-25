@@ -101,6 +101,8 @@ pub struct MoviePanel {
     looping: bool,
     /// The playhead moved while paused: show that moment once.
     seek: bool,
+    source: Option<PathBuf>,
+    object: Option<String>,
     scenes: Option<(PathBuf, Vec<MatineeScene>)>,
     scenes_rx: Option<mpsc::Receiver<ScenesLoad>>,
     selected_scene: Option<usize>,
@@ -108,6 +110,10 @@ pub struct MoviePanel {
     file: String,
     /// Write the shot file as soon as the Save As dialog picks a path.
     pending_save: bool,
+    pending_scene: Option<Movie>,
+    saved_path: Option<PathBuf>,
+    confirmed_path: Option<PathBuf>,
+    automatic_output: bool,
     output: String,
     export: ExportPreset,
     job: Option<ExportJob>,
@@ -126,12 +132,18 @@ impl Default for MoviePanel {
             playing: false,
             looping: false,
             seek: false,
+            source: None,
+            object: None,
             scenes: None,
             scenes_rx: None,
             selected_scene: None,
             preset_seconds: 8.0,
             file: String::new(),
             pending_save: false,
+            pending_scene: None,
+            saved_path: None,
+            confirmed_path: None,
+            automatic_output: true,
             output: dir.join("movie.mp4").display().to_string(),
             export: ExportPreset::Hd1080p30,
             job: None,
@@ -151,6 +163,36 @@ fn is_map(scene: &Scene) -> bool {
 fn fmt_time(t: f32) -> String {
     let m = (t / 60.0).floor() as u32;
     format!("{m}:{:05.2}", t - m as f32 * 60.0)
+}
+
+fn render_command(map: &Path, scene: &str) -> String {
+    let quote = |s: &str| {
+        // Windows paths keep their backslashes, and names cannot hold quotes.
+        if cfg!(windows) {
+            return format!("\"{}\"", s.replace('"', ""));
+        }
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        format!("\"{escaped}\"")
+    };
+    let safe: String = scene
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem =
+        unrealizer_core::export::gltf::sanitize_file_stem(safe.trim_start_matches('-'), "scene");
+    let sep = if scene.starts_with('-') { "=" } else { " " };
+    format!("unrealizer movie import {} --scene{sep}{} -o {stem}.movie.json && unrealizer movie render {stem}.movie.json -o {stem}.mp4",
+        quote(&map.to_string_lossy()), quote(scene))
 }
 
 impl MoviePanel {
@@ -238,12 +280,26 @@ impl MoviePanel {
         Some(state.orbit(depth))
     }
 
+    fn update_source(&mut self, source: Option<&Path>) {
+        if self.source.as_deref() != source {
+            self.source = source.map(Path::to_owned);
+            self.object = None;
+            self.scenes = None;
+            self.scenes_rx = None;
+            self.selected_scene = None;
+            self.cast.cancel_duel();
+        }
+    }
+
     fn poll_scenes(&mut self, ctx: &egui::Context, scene: &Scene, source: Option<&Path>) {
+        self.update_source(source);
         if let Some(rx) = &self.scenes_rx {
             if let Ok((path, result)) = rx.try_recv() {
                 self.scenes_rx = None;
                 self.selected_scene = None;
-                self.scenes = Some((path, result.unwrap_or_default()));
+                if Some(path.as_path()) == source {
+                    self.scenes = Some((path, result.unwrap_or_default()));
+                }
             }
             return;
         }
@@ -305,6 +361,12 @@ impl MoviePanel {
         label: &str,
         clear_file: bool,
     ) {
+        self.pending_save = false;
+        self.picker.cancel(SAVE_AS_SLOT);
+        self.pending_scene = None;
+        self.confirmed_path = None;
+        self.cast.cancel_duel();
+        self.saved_path = (!clear_file).then(|| PathBuf::from(self.file.trim()));
         if clear_file {
             self.file.clear();
         }
@@ -318,13 +380,20 @@ impl MoviePanel {
         self.seek = true;
     }
 
-    /// Bake scene `i` of the open map and start playing it.
+    fn bake_scene(&self, i: usize) -> Option<Movie> {
+        let (path, scenes) = self.scenes.as_ref()?;
+        Some(super::matinee::bake(
+            scenes.get(i)?,
+            path,
+            super::matinee::BAKE_RATE,
+        ))
+    }
+
+    /// Bake a scene of the open map and start playing it.
     fn play_scene(&mut self, i: usize, events: &mut Vec<MovieEvent>) {
-        let Some((path, scenes)) = &self.scenes else {
+        let Some(movie) = self.bake_scene(i) else {
             return;
         };
-        let Some(s) = scenes.get(i) else { return };
-        let movie = super::matinee::bake(s, path, super::matinee::BAKE_RATE);
         self.selected_scene = Some(i);
         self.set_movie(movie, events, "Matinee scene", true);
         self.playing = true;
@@ -369,6 +438,8 @@ impl MoviePanel {
         }
         if p {
             if let Some(movie) = &self.movie {
+                let (w, h, ..) = self.export.spec();
+                self.cast.preview_size = Some((w, h));
                 self.cast.preview(movie, self.time);
             }
         }
@@ -408,31 +479,49 @@ impl MoviePanel {
     fn add_key(&mut self, scene: &Scene, viewport: &Viewport, events: &mut Vec<MovieEvent>) {
         let cam = viewport.camera;
         if self.movie.is_none() {
-            self.file.clear();
-        }
-        let movie = self.movie.get_or_insert_with(|| Movie {
-            title: "New movie".into(),
-            source: Some("Keys from the viewer".into()),
-            ..Default::default()
-        });
-        if movie.map.is_none() && movie.actors.is_empty() && is_map(scene) {
-            if let Some((p, _)) = &self.scenes {
-                movie.map = Some(p.clone());
+            let mut m = Movie {
+                title: "New movie".into(),
+                source: Some("Keys from the viewer".into()),
+                ..Default::default()
+            };
+            if !is_map(scene) {
+                if let (Some(source), Some((lo, hi))) = (&self.source, scene.bounds()) {
+                    m.actors.push(super::Actor {
+                        source: source.clone(),
+                        asset: self.object.clone(),
+                        position: [(lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z],
+                        yaw: photo::MESH_FORWARD_YAW.to_degrees(),
+                        ..Default::default()
+                    });
+                }
             }
+            self.set_movie(m, events, "Keys", true);
+        }
+        let movie = self.movie.as_mut().expect("new movie");
+        if movie.map.is_none() && movie.actors.is_empty() && is_map(scene) {
+            movie.map = self.source.clone();
         }
         // Keys go on the camera live at the playhead when it is editable;
         // baked Matinee tracks get a separate "main" camera instead.
-        let live = movie
-            .live_camera(self.time)
-            .map(|c| c.id.clone())
-            .filter(|id| id != "matinee");
-        let id = live.unwrap_or_else(|| "main".into());
+        let live = movie.live_camera(self.time).map(|c| c.id.clone());
+        let id = live
+            .as_deref()
+            .filter(|&id| id != "matinee")
+            .unwrap_or("main")
+            .to_owned();
         if !movie.cameras.iter().any(|c| c.id == id) {
             movie.cameras.push(CameraTrack {
                 id: id.clone(),
                 interp: Interp::Smooth,
                 keys: Vec::new(),
             });
+        }
+        if live.as_ref() != Some(&id) {
+            if movie.cuts.is_empty() {
+                if let Some(camera) = live {
+                    movie.cuts.push(super::Cut { t: 0.0, camera });
+                }
+            }
             movie.cuts.push(super::Cut {
                 t: self.time,
                 camera: id.clone(),
@@ -454,8 +543,20 @@ impl MoviePanel {
             .iter_mut()
             .find(|c| c.id == id)
             .expect("track");
-        track.keys.retain(|k| (k.t - self.time).abs() > 1e-3);
-        track.keys.push(key);
+        if let Some(old) = track
+            .keys
+            .iter_mut()
+            .rev()
+            .find(|k| (k.t - self.time).abs() <= 1e-3)
+        {
+            *old = CameraKey {
+                cut: old.cut,
+                t: old.t,
+                ..key
+            };
+        } else {
+            track.keys.push(key);
+        }
         track.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
         if movie.duration.is_some_and(|d| d < self.time) {
             movie.duration = Some(self.time);
@@ -465,6 +566,28 @@ impl MoviePanel {
             fmt_time(self.time),
             track.keys.len()
         )));
+    }
+
+    fn remove_key(&mut self) {
+        let Some(m) = &mut self.movie else { return };
+        let Some(live) = m.live_camera(self.time).filter(|c| c.id != "matinee") else {
+            return;
+        };
+        let id = live.id.clone();
+        let Some(c) = m.cameras.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        let distance = |k: &CameraKey| (k.t - self.time).abs();
+        if let Some((i, _)) = c
+            .keys
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, k)| distance(k) <= 0.25)
+            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+        {
+            c.keys.remove(i);
+        }
     }
 
     fn make_preset(
@@ -534,12 +657,10 @@ impl MoviePanel {
         object: Option<&str>,
     ) -> Vec<MovieEvent> {
         let mut events = Vec::new();
+        self.update_source(source);
+        self.object = object.map(str::to_owned);
         if let Some(path) = self.picker.poll_slot(ui.ctx(), SAVE_AS_SLOT) {
-            self.file = path.display().to_string();
-            if self.pending_save {
-                self.pending_save = false;
-                self.save_file(&mut events);
-            }
+            self.finish_save_as(path, &mut events);
         }
         ui.heading("Movie");
         ui.label(
@@ -600,16 +721,19 @@ impl MoviePanel {
                             play = Some(i);
                             ui.close();
                         }
-                        if ui.button("💾 Save as shot file").on_hover_text("Bake it to a .movie.json you can edit and render").clicked() {
+                        if ui
+                            .button("💾 Save as shot file")
+                            .on_hover_text("Bake it to a .movie.json you can edit and render")
+                            .clicked()
+                        {
                             save = Some(i);
                             ui.close();
                         }
                         if ui.button("📋 Copy render command").clicked() {
                             if let Some((p, _)) = &self.scenes {
-                                ui.ctx().copy_text(format!(
-                                    "unrealizer movie import \"{}\" --scene {} -o scene.movie.json && unrealizer movie render scene.movie.json -o scene.mp4",
-                                    p.display(),
-                                    s.tag.as_deref().unwrap_or(&s.name)
+                                ui.ctx().copy_text(render_command(
+                                    p,
+                                    s.tag.as_deref().unwrap_or(&s.name),
                                 ));
                             }
                             ui.close();
@@ -619,10 +743,8 @@ impl MoviePanel {
                 if let Some(i) = play {
                     self.play_scene(i, &mut events);
                 }
-                if let Some(i) = save {
-                    self.play_scene(i, &mut events);
-                    self.playing = false;
-                    self.save_or_prompt(ui.ctx(), &mut events);
+                if let Some(movie) = save.and_then(|i| self.bake_scene(i)) {
+                    self.prompt_save(ui.ctx(), Some(movie));
                 }
             }
         }
@@ -732,11 +854,7 @@ impl MoviePanel {
                 .on_hover_text("Remove the camera key nearest the playhead (within 0.25 s)")
                 .clicked()
             {
-                if let Some(m) = &mut self.movie {
-                    for c in m.cameras.iter_mut().filter(|c| c.id != "matinee") {
-                        c.keys.retain(|k| (k.t - self.time).abs() > 0.25);
-                    }
-                }
+                self.remove_key();
             }
         });
         if let Some(m) = &mut self.movie {
@@ -794,7 +912,7 @@ impl MoviePanel {
                 .on_hover_text("Size, frame rate and quality of the video");
         });
         ui.horizontal(|ui| {
-            self.picker.save_file_button(
+            let browsed = self.picker.save_file_button(
                 ui,
                 2,
                 &mut self.output,
@@ -802,7 +920,12 @@ impl MoviePanel {
                 &[("Video", &["mp4", "mov", "webm", "gif"])],
                 "Choose where to save the video (.mp4, .mov, .webm or .gif)",
             );
-            ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+            let typed = ui
+                .add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY))
+                .changed();
+            if typed || browsed {
+                self.automatic_output = false;
+            }
         });
         if let Some(job) = &self.job {
             let p = job.progress;
@@ -813,7 +936,7 @@ impl MoviePanel {
                 p.total,
                 p.eta_s()
             )));
-            if ui.button("✖ Cancel").on_hover_text("Stop; the video keeps the frames done so far").clicked() {
+            if ui.button("✖ Cancel").on_hover_text("Stop; a new video keeps the frames done so far, an older file is left as it was").clicked() {
                 job.cancel.store(true, Ordering::Relaxed);
             }
         } else if ui
@@ -834,6 +957,8 @@ impl MoviePanel {
         source: Option<&Path>,
         events: &mut Vec<MovieEvent>,
     ) {
+        let (w, h, ..) = self.export.spec();
+        self.cast.preview_size = Some((w, h));
         let out = self.cast.ui(
             ui,
             &mut self.movie,
@@ -851,6 +976,7 @@ impl MoviePanel {
                     .map(|n| n.to_string_lossy().into_owned());
                 if let Some(name) = p {
                     let dir = crate::prefs::user_output_dir("movies");
+                    self.automatic_output = true;
                     self.output = dir.join(format!("duel-{name}.mp4")).display().to_string();
                 }
             }
@@ -859,17 +985,38 @@ impl MoviePanel {
         }
     }
 
+    fn open_file(&mut self, events: &mut Vec<MovieEvent>) {
+        match Movie::load(Path::new(self.file.trim())) {
+            Ok(m) => {
+                if let Some(set) = m
+                    .map
+                    .clone()
+                    .or_else(|| m.actors.first().map(|a| a.source.clone()))
+                {
+                    events.push(MovieEvent::Open(set));
+                }
+                self.set_movie(m, events, "Opened", false);
+            }
+            Err(e) => {
+                self.confirmed_path = None;
+                events.push(MovieEvent::Error(format!("{e:#}")));
+            }
+        }
+    }
+
     fn file_row(&mut self, ui: &mut egui::Ui, events: &mut Vec<MovieEvent>) {
         ui.label(RichText::new("Shot file").strong());
         ui.horizontal(|ui| {
-            self.picker.save_file_button(
+            if self.picker.save_file_button(
                 ui,
                 1,
                 &mut self.file,
                 "Shot File",
                 &[("Unrealizer movie", &["json"])],
                 "Choose a .movie.json to open or save",
-            );
+            ) {
+                self.confirmed_path = Some(PathBuf::from(self.file.trim()));
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.file)
                     .hint_text("path/to/shot.movie.json")
@@ -883,15 +1030,7 @@ impl MoviePanel {
                 .on_hover_text("Load this shot file and open its map or character")
                 .clicked()
             {
-                match Movie::load(Path::new(self.file.trim())) {
-                    Ok(m) => {
-                        if let Some(set) = m.map.clone().or_else(|| m.actors.first().map(|a| a.source.clone())) {
-                            events.push(MovieEvent::Open(set));
-                        }
-                        self.set_movie(m, events, "Opened", false);
-                    }
-                    Err(e) => events.push(MovieEvent::Error(format!("{e:#}"))),
-                }
+                self.open_file(events);
             }
             if ui
                 .add_enabled(self.movie.is_some(), egui::Button::new("💾 Save"))
@@ -904,43 +1043,98 @@ impl MoviePanel {
     }
 
     fn save_or_prompt(&mut self, ctx: &egui::Context, events: &mut Vec<MovieEvent>) {
-        let Some(m) = &self.movie else { return };
         if self.file.trim().is_empty() {
-            let dir = crate::prefs::user_output_dir("movies");
-            let stem = unrealizer_core::export::gltf::sanitize_file_stem(&m.title, "shot");
-            let default_name = format!("{stem}.movie.json");
-            if self.picker.start_save_file(
-                ctx,
-                SAVE_AS_SLOT,
-                "Save Shot File",
-                Some(&dir),
-                Some(&default_name),
-                &[("Unrealizer movie", &["json"])],
-            ) {
-                self.pending_save = true;
-            }
+            self.prompt_save(ctx, None);
+        } else {
+            self.save_file(events);
+        }
+    }
+
+    fn prompt_save(&mut self, ctx: &egui::Context, scene: Option<Movie>) {
+        let Some(m) = scene.as_ref().or(self.movie.as_ref()) else {
+            return;
+        };
+        let dir = crate::prefs::user_output_dir("movies");
+        let stem = unrealizer_core::export::gltf::sanitize_file_stem(&m.title, "shot");
+        let default_name = format!("{stem}.movie.json");
+        if self.picker.start_save_file(
+            ctx,
+            SAVE_AS_SLOT,
+            "Save Shot File",
+            Some(&dir),
+            Some(&default_name),
+            &[("Unrealizer movie", &["json"])],
+        ) {
+            self.pending_save = true;
+            self.pending_scene = scene;
+        }
+    }
+
+    fn finish_save_as(&mut self, path: PathBuf, events: &mut Vec<MovieEvent>) {
+        if !std::mem::take(&mut self.pending_save) {
             return;
         }
-        self.save_file(events);
+        let scene = self.pending_scene.take();
+        self.write_shot(path, true, scene, events);
     }
 
     fn save_file(&mut self, events: &mut Vec<MovieEvent>) {
-        let Some(m) = &self.movie else { return };
-        let trimmed = self.file.trim();
-        if trimmed.is_empty() {
+        let path = PathBuf::from(self.file.trim());
+        if path.as_os_str().is_empty() {
             events.push(MovieEvent::Error(
                 "Choose a shot file path before saving".into(),
             ));
             return;
         }
-        let path = PathBuf::from(trimmed);
-        match m.save(&path) {
-            Ok(()) => events.push(MovieEvent::Saved(
-                crate::saved::Saved::new(format!("Saved shot file {}", path.display()), path)
-                    .next(crate::saved::NEXT_MOVIE_FILE),
-            )),
-            Err(e) => events.push(MovieEvent::Error(format!("{e:#}"))),
+        let confirmed =
+            self.saved_path.as_ref() == Some(&path) || self.confirmed_path.as_ref() == Some(&path);
+        self.write_shot(path, confirmed, None, events);
+    }
+
+    fn write_shot(
+        &mut self,
+        path: PathBuf,
+        confirmed: bool,
+        scene: Option<Movie>,
+        events: &mut Vec<MovieEvent>,
+    ) {
+        let Some(m) = scene.as_ref().or(self.movie.as_ref()) else {
+            return;
+        };
+        let result = (|| {
+            m.output_guard().export(&path)?;
+            if !confirmed {
+                m.check_shot_path(&path)?;
+            }
+            m.save(&path)
+        })();
+        if let Err(e) = result {
+            events.push(MovieEvent::Error(format!("{e:#}")));
+            return;
         }
+        if let Some(movie) = scene {
+            self.set_movie(movie, events, "Matinee scene", true);
+            self.playing = false;
+        }
+        self.file = path.display().to_string();
+        self.saved_path = Some(path.clone());
+        self.confirmed_path = None;
+        events.push(MovieEvent::Saved(
+            crate::saved::Saved::new(format!("Saved shot file {}", path.display()), path)
+                .next(crate::saved::NEXT_MOVIE_FILE),
+        ));
+    }
+
+    fn export_path(&self) -> PathBuf {
+        let path = PathBuf::from(self.output.trim());
+        if !self.automatic_output || !path.exists() {
+            return path;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        (2..)
+            .map(|n| path.with_file_name(format!("{stem}-{n}.mp4")))
+            .find(|p| !p.exists())
+            .expect("free video name")
     }
 
     fn start_export(&mut self, events: &mut Vec<MovieEvent>) {
@@ -953,13 +1147,19 @@ impl MoviePanel {
         movie.height = h;
         movie.fps = fps;
         movie.supersample = ss;
-        let output = PathBuf::from(self.output.trim());
+        let output = self.export_path();
+        let shot = self.saved_path.clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         let out_bg = output.clone();
         std::thread::spawn(move || {
             let result = (|| {
+                Output::from_path(&out_bg).check(
+                    &movie,
+                    &RenderOptions::default(),
+                    shot.as_deref(),
+                )?;
                 let mut stage = MovieStage::load(&movie, &default_loader)?;
                 let (device, queue) = photo::headless_device()?;
                 let mut gpu = PhotoRenderer::new(&device, &queue);
@@ -1037,5 +1237,231 @@ mod tests {
         panel.add_key(&scene, &viewport, &mut events);
         assert!(panel.movie.is_some());
         assert!(panel.file.is_empty());
+    }
+
+    #[test]
+    fn stale_save_as_cannot_save_a_new_movie() {
+        let dir = crate::movie::test_dir("late-save");
+        let path = dir.join("old.movie.json");
+        let mut panel = MoviePanel {
+            movie: Some(Movie::default()),
+            pending_save: true,
+            ..Default::default()
+        };
+        panel.picker.queue_test_result(SAVE_AS_SLOT, path.clone());
+        let mut events = Vec::new();
+        panel.set_movie(Movie::default(), &mut events, "Duel", true);
+        let polled = panel
+            .picker
+            .poll_slot(&egui::Context::default(), SAVE_AS_SLOT);
+        assert!(polled.is_none());
+        panel.finish_save_as(path.clone(), &mut events);
+        assert!(!path.exists() && panel.file.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matinee_export_waits_for_a_successful_save() {
+        let dir = crate::movie::test_dir("matinee-save");
+        let original = Movie {
+            title: "edited".into(),
+            ..Default::default()
+        };
+        let scene = MatineeScene {
+            name: "Intro".into(),
+            tag: None,
+            affects_actor: false,
+            affected_actor: None,
+            looping: false,
+            cinematic_view: true,
+            next_scene_tag: None,
+            actions: Vec::new(),
+        };
+        let mut panel = MoviePanel {
+            movie: Some(original.clone()),
+            time: 1.5,
+            file: "edited.json".into(),
+            scenes: Some((dir.join("map.ut2"), vec![scene])),
+            ..Default::default()
+        };
+        panel.pending_scene = panel.bake_scene(0);
+        panel.pending_save = true;
+        // Cancellation yields no path. A failed write must also leave the edit alone.
+        assert_eq!(panel.movie.as_ref(), Some(&original));
+        let mut events = Vec::new();
+        panel.finish_save_as(dir.clone(), &mut events);
+        assert!(matches!(events.last(), Some(MovieEvent::Error(_))));
+        assert_eq!(panel.movie, Some(original));
+        assert_eq!(panel.file, "edited.json");
+        assert_eq!(panel.time, 1.5);
+
+        let saved = dir.join("intro.movie.json");
+        panel.pending_scene = panel.bake_scene(0);
+        panel.pending_save = true;
+        panel.finish_save_as(saved.clone(), &mut events);
+        assert_eq!(panel.saved_path.as_ref(), Some(&saved));
+        assert_eq!(panel.movie.as_ref().unwrap().map, Some(dir.join("map.ut2")));
+        assert_eq!(Movie::load(&saved).unwrap().map, Some(dir.join("map.ut2")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_open_does_not_authorize_overwrite() {
+        let dir = crate::movie::test_dir("bad-open");
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        Movie::default().save(&a).unwrap();
+        std::fs::write(&b, r#"{"version":2}"#).unwrap();
+        let mut panel = MoviePanel {
+            file: a.display().to_string(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        panel.open_file(&mut events);
+        panel.file = b.display().to_string();
+        panel.confirmed_path = Some(b.clone());
+        panel.open_file(&mut events);
+        panel.save_file(&mut events);
+        assert_eq!(std::fs::read_to_string(b).unwrap(), r#"{"version":2}"#);
+        panel.file = a.display().to_string();
+        panel.movie.as_mut().unwrap().title = "updated".into();
+        panel.save_file(&mut events);
+        assert_eq!(Movie::load(&a).unwrap().title, "updated");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_movie_drops_queued_duel() {
+        let mut panel = MoviePanel::default();
+        panel.cast.queue_duel(Movie::default());
+        assert!(panel.cast.is_busy());
+        panel.set_movie(Movie::default(), &mut Vec::new(), "Orbit", true);
+        assert!(!panel.cast.is_busy());
+    }
+
+    #[test]
+    fn updating_flythrough_boundary_keeps_both_keys() {
+        let room = crate::movie::scenario::tests::room();
+        let m = presets::flythrough(Path::new("x.ut2"), &room.spawns[..2], None, 450.0);
+        let endpoint = m.cameras[0].keys[1].clone();
+        let mut panel = MoviePanel {
+            movie: Some(m),
+            time: 4.0,
+            ..Default::default()
+        };
+        let viewport = Viewport::default();
+        panel.add_key(&Scene::default(), &viewport, &mut Vec::new());
+        let keys = &panel.movie.unwrap().cameras[0].keys;
+        assert_eq!(keys.len(), 4);
+        assert_eq!(keys[1], endpoint);
+        assert!(keys[2].cut && keys[2].t == 4.0);
+        assert_eq!(keys[2].pos, viewport.camera.eye().to_array());
+    }
+
+    #[test]
+    fn remove_targets_one_live_key() {
+        let m: Movie = serde_json::from_str(r#"{"cameras":[{"id":"a","keys":[{"t":1}]},{"id":"b","keys":[{"t":1},{"t":1.1}]}],"cuts":[{"t":0,"camera":"b"}]}"#).unwrap();
+        let mut panel = MoviePanel {
+            movie: Some(m),
+            time: 1.08,
+            ..Default::default()
+        };
+        panel.remove_key();
+        let m = panel.movie.unwrap();
+        assert_eq!(m.cameras[0].keys.len(), 1);
+        assert_eq!(m.cameras[1].keys.len(), 1);
+        assert_eq!(m.cameras[1].keys[0].t, 1.0);
+    }
+
+    #[test]
+    fn map_switch_discards_old_scan_before_first_key() {
+        let mut scene = Scene::default();
+        let mut map = crate::movie::scenario::tests::room();
+        map.kind = AssetKind::Map;
+        scene.set_single(map);
+        let (tx, rx) = mpsc::channel();
+        let mut panel = MoviePanel {
+            source: Some("a.ut2".into()),
+            scenes: Some(("a.ut2".into(), vec![])),
+            scenes_rx: Some(rx),
+            selected_scene: Some(0),
+            ..Default::default()
+        };
+        tx.send(("a.ut2".into(), Ok(vec![]))).unwrap();
+        panel.update_source(Some(Path::new("b.ut2")));
+        assert!(
+            panel.scenes.is_none() && panel.selected_scene.is_none() && panel.scenes_rx.is_none()
+        );
+        panel.add_key(&scene, &Viewport::default(), &mut Vec::new());
+        assert_eq!(
+            panel.movie.unwrap().map.as_deref(),
+            Some(Path::new("b.ut2"))
+        );
+    }
+
+    #[test]
+    fn first_key_keeps_the_viewed_character() {
+        let mut scene = Scene::default();
+        let mut mesh = crate::movie::scenario::tests::room();
+        mesh.kind = AssetKind::Character;
+        scene.set_single(mesh);
+        let mut panel = MoviePanel {
+            source: Some("cast.ukx".into()),
+            object: Some("Hero".into()),
+            ..Default::default()
+        };
+        let viewport = Viewport::default();
+        panel.add_key(&scene, &viewport, &mut Vec::new());
+        let m: Movie = serde_json::from_str(&serde_json::to_string(&panel.movie).unwrap()).unwrap();
+        let a = &m.actors[0];
+        assert_eq!(a.source, Path::new("cast.ukx"));
+        assert_eq!(a.asset.as_deref(), Some("Hero"));
+        assert_eq!(a.position, [1000.0, 0.0, -10.0]);
+        assert_eq!(a.yaw, photo::MESH_FORWARD_YAW.to_degrees());
+        assert_eq!(m.cameras[0].keys[0].pos, viewport.camera.eye().to_array());
+    }
+
+    #[test]
+    fn key_after_matinee_keeps_the_opening_camera() {
+        let mut movie = Movie::default();
+        movie.cameras.push(CameraTrack {
+            id: "matinee".into(),
+            ..Default::default()
+        });
+        let mut panel = MoviePanel {
+            movie: Some(movie),
+            time: 2.0,
+            ..Default::default()
+        };
+        panel.add_key(&Scene::default(), &Viewport::default(), &mut Vec::new());
+        let m = panel.movie.unwrap();
+        assert_eq!(m.live_camera(1.99).unwrap().id, "matinee");
+        assert_eq!(m.live_camera(2.0).unwrap().id, "main");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn copied_command_quotes_the_scene_and_uses_safe_names() {
+        let command = render_command(Path::new("DM Test.ut2"), r#"My "$tag";"#);
+        assert!(command.contains(r#"--scene "My \"\$tag\";""#), "{command}");
+        assert!(command.contains("-o My___tag__.movie.json"));
+        assert!(command.ends_with("-o My___tag__.mp4"));
+        let flag = render_command(Path::new("test.ut2"), "-intro");
+        assert!(flag.contains(r#"--scene="-intro" -o intro.movie.json"#));
+    }
+
+    #[test]
+    fn automatic_exports_pick_a_free_name() {
+        let dir = crate::movie::test_dir("video-name");
+        let video = dir.join("movie.mp4");
+        std::fs::write(&video, "old").unwrap();
+        let mut panel = MoviePanel {
+            output: video.display().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(panel.export_path(), dir.join("movie-2.mp4"));
+        panel.automatic_output = false;
+        assert_eq!(panel.export_path(), video);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

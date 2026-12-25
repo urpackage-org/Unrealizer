@@ -8,7 +8,6 @@
 //! reader; every source is decoded once with ffmpeg and cached.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -217,7 +216,7 @@ fn source_bytes(s: &SoundRef) -> anyhow::Result<Vec<u8>> {
 
 fn decode(s: &SoundRef) -> anyhow::Result<Vec<f32>> {
     let bytes = source_bytes(s)?;
-    let mut child = Command::new("ffmpeg")
+    let child = Command::new("ffmpeg")
         .args([
             "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "2", "-ar",
         ])
@@ -228,26 +227,38 @@ fn decode(s: &SoundRef) -> anyhow::Result<Vec<f32>> {
         .stderr(Stdio::piped())
         .spawn()
         .context("starting ffmpeg (is it installed?)")?;
+    decode_child(child, bytes)
+}
+
+fn decode_child(mut child: std::process::Child, bytes: Vec<u8>) -> anyhow::Result<Vec<f32>> {
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || {
         use std::io::Write;
         let _ = stdin.write_all(&bytes);
     });
-    let mut out = Vec::new();
-    child.stdout.take().unwrap().read_to_end(&mut out)?;
-    let mut err = String::new();
-    child.stderr.take().unwrap().read_to_string(&mut err)?;
+    let output = child.wait_with_output()?;
     let _ = writer.join();
-    let status = child.wait()?;
-    if !status.success() || out.is_empty() {
-        bail!("ffmpeg could not decode it: {}", err.trim());
+    if !output.status.success() || output.stdout.is_empty() {
+        bail!(
+            "ffmpeg could not decode it: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
-    Ok(out
+    Ok(output
+        .stdout
         .as_chunks::<4>()
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect())
+}
+
+// A cue starting before the window can still have samples left to play.
+pub(super) fn trim_events(events: &mut Vec<AudioEvent>, start: f32, length: f32) {
+    events.retain(|e| e.t < start + length);
+    for e in events {
+        e.t -= start;
+    }
 }
 
 /// Where the camera is and which way is right on screen, at a time.
@@ -311,7 +322,8 @@ pub fn mix(
             right = a.sin() * std::f32::consts::SQRT_2;
         }
         let start = (e.t.max(0.0) * RATE as f32) as usize;
-        for (k, s) in pcm.as_chunks::<2>().0.iter().enumerate() {
+        let skip = ((-e.t).max(0.0) * RATE as f32) as usize;
+        for (k, s) in pcm.as_chunks::<2>().0.iter().skip(skip).enumerate() {
             let f = start + k;
             if f >= frames {
                 break;
@@ -375,10 +387,7 @@ pub fn mux(video: &Path, raw: &Path, output: &Path) -> anyhow::Result<()> {
         .status()
         .context("starting ffmpeg")?;
     if !status.success() {
-        bail!(
-            "ffmpeg could not add the sound track to {}",
-            output.display()
-        );
+        bail!("ffmpeg could not add the sound track (see its message above)");
     }
     Ok(())
 }
@@ -560,5 +569,59 @@ mod tests {
         let planar_snd = unrealizer_core::ir::IrSound::new("BadPlanar", "SoundWave", planar_bad)
             .with_audio_meta(Some(22_050), Some(1), Some(true));
         assert!(sound_to_ffmpeg_input(&planar_snd).is_err());
+    }
+
+    #[test]
+    fn trimmed_cue_continues_at_the_matching_sample() {
+        let mut bank = SoundBank::default();
+        let sound = SoundRef::default();
+        let mut samples = vec![0.1; RATE as usize];
+        samples.extend([0.3, 0.4]);
+        bank.decoded.insert((sound.file.clone(), None), samples);
+        let event = AudioEvent {
+            t: 0.0,
+            sound,
+            at: None,
+            gain: 1.0,
+        };
+        let mut events = vec![event.clone(), AudioEvent { t: 1.0, ..event }];
+        trim_events(&mut events, 0.5, 0.01);
+        assert_eq!(events.len(), 1);
+        let pcm = mix(
+            &Movie::default(),
+            &events,
+            &|_| (Vec3::ZERO, Vec3::X),
+            0.01,
+            &mut bank,
+        );
+        assert_eq!(&pcm[..4], &[0.3, 0.4, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn decoder_drains_large_diagnostics() {
+        const CHILD: &str = "UNREALIZER_TEST_DECODER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use std::io::Write;
+            std::io::stderr().write_all(&vec![b'x'; 2_000_000]).unwrap();
+            std::process::exit(1);
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "movie::audio::tests::decoder_drains_large_diagnostics",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_child(child, Vec::new()).unwrap_err());
+        });
+        let err = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(err.to_string().len() >= 2_000_000);
     }
 }

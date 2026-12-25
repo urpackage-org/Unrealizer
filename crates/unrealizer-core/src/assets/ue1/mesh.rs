@@ -2,13 +2,16 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 `USkeletalMesh` deserialization (`SerializeSkelMesh1`, UEViewer
 //! `UnMesh1.cpp`): packed int16 vertices, byte UVs, one weight per vertex, and
-//! the embedded reference skeleton. Applies the UE1 X-mirror at the boundary.
+//! the embedded reference skeleton. The file keeps the ActorX axes (right-handed,
+//! front -Y); the reader flips Y, as the `.psk` reader does, so the mesh enters IR
+//! the way UE2 stores it: front +Y, turned to the engine's +X by `RotOrigin`.
 
 use std::collections::HashMap;
 
 use crate::assets::common::{export_reader, safe_vec_capacity, skip_state_frame, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::games::catalog::{Title, UT99_PS2_MARKERS};
+use crate::ir::mesh::LegacyMeshPlacement;
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
@@ -30,6 +33,21 @@ pub(super) struct RawWedge {
 pub(super) struct RawFace {
     pub i_wedge: [u16; 3],
     pub material_index: u16,
+}
+
+impl RawFace {
+    pub(super) fn check_wedges(&self, len: usize) -> Result<()> {
+        for index in self.i_wedge {
+            if usize::from(index) >= len {
+                return Err(ParseError::IndexOutOfRange {
+                    offset: 0,
+                    index: i64::from(index),
+                    len,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `FMeshMaterial`: poly flags + texture index.
@@ -75,13 +93,19 @@ pub(super) fn parse_skeletal_mesh(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
+    skinned: bool,
 ) -> Result<(IrSkeletalMesh, i32)> {
     if is_early_ue2_skeletal_mesh(pkg) {
-        return parse_early_ue2_skeletal_mesh(pkg, export, data);
+        return parse_early_ue2_skeletal_mesh(pkg, export, data, skinned);
     }
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let base = read_mesh_base(&mut r, pkg, true)?;
+    let placement = LegacyMeshPlacement {
+        origin: base.mesh_origin,
+        rotation: base.rot_origin,
+        scale: base.mesh_scale,
+    };
     let textures = base.textures;
     let faces = base.faces;
     let wedges = base.wedges;
@@ -97,8 +121,7 @@ pub(super) fn parse_skeletal_mesh(
         points.push(r.read_fvector()?);
     }
     let bones = read_ref_skeleton(&mut r, pkg)?;
-    let bone_weight_idx = read_bone_inf_index_array(&mut r)?;
-    let bone_weights = read_bone_influence_array(&mut r)?;
+    let influences = read_point_influences(&mut r, points.len(), skinned)?;
     let points2 = r.read_array_count()?;
     skip_fixed(&mut r, points2, 12)?;
     let _skeletal_depth = r.read_i32()?;
@@ -106,13 +129,11 @@ pub(super) fn parse_skeletal_mesh(
     let _weapon_bone_index = r.read_i32()?;
     skip_fixed(&mut r, 1, 48)?; // WeaponAdjust FCoords = 4 * FVector
 
-    // X-mirror points at the reader boundary.
     for p in &mut points {
-        p.x = -p.x;
+        p.y = -p.y;
     }
 
     let skeleton = build_skeleton(bones)?;
-    let influences = build_influences(&bone_weight_idx, &bone_weights, points.len())?;
     let wedge_uvs: Vec<(usize, [f32; 2])> = wedges
         .iter()
         .map(|w| {
@@ -131,7 +152,8 @@ pub(super) fn parse_skeletal_mesh(
         &influences,
         &materials,
         &textures,
-    );
+    )?;
+    mesh.legacy_placement = Some(placement);
     // UT99 shares its package header with PC. Look for PS2 disc markers
     // beside the package or one directory above it.
     if pkg.source_dir.as_deref().is_some_and(|dir| {
@@ -141,15 +163,19 @@ pub(super) fn parse_skeletal_mesh(
                 .any(|marker| root.join(marker).is_file())
         })
     }) {
-        let (min_z, max_z) = mesh
-            .vertices
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v.position[2]), hi.max(v.position[2]))
-            });
-        mesh.meters_per_uu =
-            crate::ir::meters_per_uu_for_title(Some(Title::Ut99Ps2), max_z - min_z)
-                .unwrap_or(crate::ir::METERS_PER_UU_UE1_UE2);
+        let [pitch, yaw, roll] = placement.rotation;
+        let axes = crate::ir::math::rotator_axes(pitch, yaw, roll);
+        let (min_z, max_z) =
+            mesh.vertices
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                    let offset = placement.scaled_offset(v.position);
+                    let z = crate::ir::math::rotate_by_axes(&axes, offset)[2];
+                    (lo.min(z), hi.max(z))
+                });
+        let drawn_height = max_z - min_z;
+        mesh.meters_per_uu = crate::ir::meters_per_uu_for_title(Some(Title::Ut99Ps2), drawn_height)
+            .unwrap_or(crate::ir::METERS_PER_UU_UE1_UE2);
     }
     Ok((mesh, animation_ref))
 }
@@ -164,10 +190,19 @@ fn assemble_skeletal_mesh(
     influences: &[Vec<(usize, f32)>],
     materials: &[RawMaterial],
     textures: &[i32],
-) -> IrSkeletalMesh {
+) -> Result<IrSkeletalMesh> {
     let mut mesh = IrSkeletalMesh::new(name.to_string());
     mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = skeleton;
+    if !influences.is_empty() {
+        check_expansion(
+            wedge_uvs
+                .iter()
+                .filter_map(|(i, _)| influences.get(*i))
+                .map(|v| v.len() as u64)
+                .sum(),
+        )?;
+    }
     for &(point_index, uv) in wedge_uvs {
         let p = points.get(point_index).copied().unwrap_or_default();
         let mut vertex = IrVertex::new([p.x, p.y, p.z], uv);
@@ -186,6 +221,7 @@ fn assemble_skeletal_mesh(
     let mut by_material: HashMap<u16, Vec<u32>> = HashMap::new();
     let mut order: Vec<u16> = Vec::new();
     for face in faces {
+        face.check_wedges(wedge_uvs.len())?;
         let slot = by_material.entry(face.material_index).or_insert_with(|| {
             order.push(face.material_index);
             Vec::new()
@@ -217,7 +253,7 @@ fn assemble_skeletal_mesh(
         })
         .collect();
 
-    mesh
+    Ok(mesh)
 }
 
 /// Early-UE2 `USkeletalMesh` Version `<= 1` (`UpgradeMesh()`): omits `ULodMesh::Version`
@@ -226,6 +262,7 @@ fn parse_early_ue2_skeletal_mesh(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
+    skinned: bool,
 ) -> Result<(IrSkeletalMesh, i32)> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
@@ -240,9 +277,9 @@ fn parse_early_ue2_skeletal_mesh(
     let tri2_count = r.read_array_count()?;
     skip_fixed(&mut r, tri2_count, 16)?;
     let textures = read_object_ref_array(&mut r)?;
-    let _mesh_scale = r.read_fvector()?;
-    let _mesh_origin = r.read_fvector()?;
-    skip_fixed(&mut r, 1, 12)?; // RotOrigin
+    let scale = r.read_fvector()?;
+    let origin = r.read_fvector()?;
+    let rotation = r.read_frotator()?;
     let cpt = r.read_array_count()?;
     skip_fixed(&mut r, cpt, 2)?;
     let fl = r.read_array_count()?;
@@ -264,24 +301,20 @@ fn parse_early_ue2_skeletal_mesh(
     let mut points = Vec::with_capacity(safe_vec_capacity(points_count, r.remaining(), 12));
     for _ in 0..points_count {
         let mut p = r.read_fvector()?;
-        p.x = -p.x;
+        p.y = -p.y;
         points.push(p);
     }
     let bones = read_ref_skeleton(&mut r, pkg)?;
     let skeleton = build_skeleton(bones)?;
 
     let (animation_ref, influences) = if pkg.header.version == 83 {
-        let bone_weight_idx = read_bone_inf_index_array(&mut r)?;
-        let bone_weights = read_bone_influence_array(&mut r)?;
+        let influences = read_point_influences(&mut r, points.len(), skinned)?;
         let anim_ref = if r.remaining() > 0 {
             read_object_ref(&mut r)?
         } else {
             0
         };
-        (
-            anim_ref,
-            build_influences(&bone_weight_idx, &bone_weights, points.len())?,
-        )
+        (anim_ref, influences)
     } else {
         let anim_ref = read_object_ref(&mut r)?;
         let _skeletal_depth = r.read_i32()?;
@@ -289,7 +322,11 @@ fn parse_early_ue2_skeletal_mesh(
         let bone_influences = read_vbone_influences(&mut r)?;
         (
             anim_ref,
-            build_upgrade_influences(&weight_indices, &bone_influences, points.len())?,
+            if skinned {
+                build_upgrade_influences(&weight_indices, &bone_influences, points.len())?
+            } else {
+                Vec::new()
+            },
         )
     };
 
@@ -304,7 +341,7 @@ fn parse_early_ue2_skeletal_mesh(
         .map(|(v, u, v_coord)| (v as usize, [u * uv_scale, v_coord * uv_scale]))
         .collect();
 
-    let mesh = assemble_skeletal_mesh(
+    let mut mesh = assemble_skeletal_mesh(
         &export.object_name,
         skeleton,
         &points,
@@ -313,7 +350,12 @@ fn parse_early_ue2_skeletal_mesh(
         &influences,
         &materials,
         &textures,
-    );
+    )?;
+    mesh.legacy_placement = Some(LegacyMeshPlacement {
+        origin: [origin.x, origin.y, origin.z],
+        rotation: [rotation.pitch, rotation.yaw, rotation.roll],
+        scale: [scale.x, scale.y, scale.z],
+    });
     Ok((mesh, animation_ref))
 }
 
@@ -956,9 +998,9 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>
         let _num_children = r.read_i32()?;
         let parent_index = r.read_i32()?;
 
-        // X-mirror (UEViewer: Position.X, Orientation.X and W are negated).
-        position.x = -position.x;
-        orientation.x = -orientation.x;
+        // The same Y flip as the points.
+        position.y = -position.y;
+        orientation.y = -orientation.y;
         orientation.w = -orientation.w;
 
         // UE1 root bone is index 0 with ParentIndex == 0 (self-reference).
@@ -975,6 +1017,36 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>
         bones.push(bone);
     }
     Ok(bones)
+}
+
+fn read_point_influences(
+    r: &mut PkgReader<'_>,
+    points: usize,
+    skinned: bool,
+) -> Result<Vec<Vec<(usize, f32)>>> {
+    if !skinned {
+        // Static actors need neither bone groups nor their weights.
+        for stride in [8, 4] {
+            let count = r.read_array_count()?;
+            skip_fixed(r, count, stride)?;
+        }
+        return Ok(Vec::new());
+    }
+    let groups = read_bone_inf_index_array(r)?;
+    let weights = read_bone_influence_array(r)?;
+    build_influences(&groups, &weights, points)
+}
+
+// Both repeated weight ranges and repeated wedges can multiply a small input.
+fn check_expansion(count: u64) -> Result<()> {
+    const LIMIT: u64 = 4_000_000;
+    if count > LIMIT {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("too many expanded influences ({count}, limit {LIMIT})"),
+        });
+    }
+    Ok(())
 }
 
 fn read_bone_inf_index_array(r: &mut PkgReader<'_>) -> Result<Vec<RawBoneInfIndex>> {
@@ -1018,6 +1090,7 @@ fn build_influences(
     weights: &[RawBoneInfluence],
     point_count: usize,
 ) -> Result<Vec<Vec<(usize, f32)>>> {
+    check_expansion(idx.iter().map(|bi| u64::from(bi.number)).sum())?;
     let mut out = vec![Vec::new(); point_count];
     for (bone, bi) in idx.iter().enumerate() {
         if bi.number == 0 {
@@ -1090,6 +1163,13 @@ fn build_upgrade_influences(
     bone_influences: &[(u16, u16)],
     point_count: usize,
 ) -> Result<Vec<Vec<(usize, f32)>>> {
+    check_expansion(
+        weight_indices
+            .iter()
+            .enumerate()
+            .map(|(i, (points, _))| (i as u64 + 1) * points.len() as u64)
+            .sum(),
+    )?;
     let mut out = vec![Vec::new(); point_count];
     for (i, (point_indices, start_inf)) in weight_indices.iter().enumerate() {
         let mut idx = (*start_inf).max(0) as usize;
@@ -1368,6 +1448,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excessive_wedge_influence_expansion() {
+        let weights = vec![vec![(0, 1.0); 2048]];
+        let wedges = vec![(0, [0.; 2]); 2049];
+        let result = assemble_skeletal_mesh(
+            "Repeated",
+            IrSkeleton::new(),
+            &[Default::default()],
+            &wedges,
+            &[],
+            &weights,
+            &[],
+            &[],
+        );
+        assert!(result
+            .err()
+            .is_some_and(|e| e.to_string().contains("expanded influences")));
+    }
+
+    #[test]
     fn build_influences_preserves_multi_bone_weights_per_vertex() {
         let idx = vec![
             RawBoneInfIndex {
@@ -1527,7 +1626,7 @@ mod tests {
             p
         };
 
-        let build_mesh_bytes = |ver: i32| {
+        let build_mesh_bytes = |ver: i32, last_wedge: u16| {
             let mut buf = Vec::new();
             buf.push(0); // None prop
             buf.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere (v > 61 = 16B)
@@ -1536,13 +1635,15 @@ mod tests {
             buf.push(0); // FMeshTri2
             buf.extend(pack_compact_idx(1)); // Textures len = 1
             buf.extend(pack_compact_idx(-1));
-            for _ in 0..3 {
-                write_vec3(&mut buf, [1.0, 1.0, 1.0]); // Scale, Origin, RotOrigin
+            write_vec3(&mut buf, [0.5, 0.5, 0.5]); // Scale
+            write_vec3(&mut buf, [0.0, 0.0, 7.0]); // Origin
+            for angle in [0i32, -16384, 0] {
+                buf.extend_from_slice(&angle.to_le_bytes()); // RotOrigin
             }
             buf.push(0); // CollapsePointThus
             buf.push(0); // FaceLevel
             buf.extend(pack_compact_idx(1)); // 1 Face
-            for w in [0u16, 1, 2, 0] {
+            for w in [0u16, 1, last_wedge, 0] {
                 buf.extend_from_slice(&w.to_le_bytes());
             }
             buf.push(0); // CollapseWedgeThus
@@ -1603,7 +1704,7 @@ mod tests {
 
         for (ver, lic) in [(83, 763), (94, 14)] {
             let pkg = build_pkg(ver, lic);
-            let bytes = build_mesh_bytes(ver);
+            let bytes = build_mesh_bytes(ver, 2);
             let exp = ExportEntry {
                 class: crate::package::ObjectRef::Null,
                 super_field: crate::package::ObjectRef::Null,
@@ -1614,14 +1715,32 @@ mod tests {
                 serial_size: bytes.len() as i64,
                 serial_offset: 0,
             };
-            let (mesh, anim_ref) = parse_skeletal_mesh(&pkg, &exp, &bytes).unwrap();
+            let (mesh, anim_ref) = parse_skeletal_mesh(&pkg, &exp, &bytes, true).unwrap();
             assert_eq!(anim_ref, 5);
             assert_eq!(mesh.vertices.len(), 3);
-            assert_eq!(mesh.vertices[0].position, [-1.0, 2.0, 3.0]);
+            assert_eq!(mesh.vertices[0].position, [1.0, -2.0, 3.0]);
+            assert_eq!(
+                mesh.legacy_placement,
+                Some(LegacyMeshPlacement {
+                    origin: [0.0, 0.0, 7.0],
+                    rotation: [0, -16384, 0],
+                    scale: [0.5; 3],
+                })
+            );
             assert!((mesh.vertices[0].uv[0] - 1.0).abs() < 1e-6);
             assert_eq!(mesh.vertices[0].influences[0].bone, 0);
             assert!((mesh.vertices[0].influences[0].weight - 1.0).abs() < 1e-5);
             assert_eq!(mesh.indices, vec![1, 0, 2]);
+            let selected = super::super::read_skeletal_mesh_export(&pkg, &exp, &bytes).unwrap();
+            assert_eq!(selected, mesh);
+            assert!(matches!(
+                parse_skeletal_mesh(&pkg, &exp, &build_mesh_bytes(ver, 3), true),
+                Err(ParseError::IndexOutOfRange {
+                    index: 3,
+                    len: 3,
+                    ..
+                })
+            ));
         }
     }
 }

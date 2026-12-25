@@ -789,15 +789,9 @@ fn alias_uc2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usize {
             let mut seq = src.clone();
             seq.name = slot.to_string();
             if (rate_scale - 1.0).abs() > 1e-4 {
-                // `tr.times` are stored in seconds and sampled at `frame / seq.rate`.
-                // Scaling `rate` by `k` and dividing `times` by `k` keeps the exact
-                // same frame count while playing at `k`x cadence (no freeze/clip).
-                seq.rate = (seq.rate * rate_scale).max(1.0);
-                for tr in &mut seq.tracks {
-                    for t in &mut tr.times {
-                        *t /= rate_scale;
-                    }
-                }
+                let k = rate_scale.max(1.0 / src.rate);
+                super::motion::retime_sequence(&mut seq, k);
+                seq.rate = seq.rate.max(1.0);
             }
             to_add.push(seq);
             added += 1;
@@ -912,7 +906,7 @@ pub(super) fn load_golem_source(
             // The body variant names its own head (`AttachBlueprint` on
             // `Merc Head`, e.g. `MarineLight_HawkDefault` ->
             // `zMarineLightHeadDefaultHawk`); without one, the head file's first.
-            let own_head = asset_name.and_then(|n| u2_attached_head(&data, n, head_pref));
+            let own_head = u2_attached_head(&data, asset_name, &closure.character.name, head_pref);
             // That head may live in a sibling helmet file (`*Helm.gem`).
             let has_bp = |p: &Path, h: &str| {
                 std::fs::read(p).is_ok_and(|b| {
@@ -1281,7 +1275,13 @@ fn split_u2_energy_faces(source_path: &Path, closure: &mut CharacterClosure) -> 
 
 /// The head blueprint an Unreal II body blueprint attaches on its head bone
 /// (`AttachBlueprint` with `AttachNode` `Merc Head`), by name.
-fn u2_attached_head(data: &[u8], blueprint: &str, prefer: Option<&str>) -> Option<String> {
+fn u2_attached_head(
+    data: &[u8],
+    requested: Option<&str>,
+    resolved: &str,
+    prefer: Option<&str>,
+) -> Option<String> {
+    let blueprint = requested.unwrap_or(resolved);
     use crate::assets::golem::{GolemFile, GolemObject, GolemRef};
     let f = GolemFile::parse(data).ok()?;
     let bp = f
@@ -2049,6 +2049,14 @@ pub fn load_ut3_source_with_head(
         .filter(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
         .map(|e| e.object_name.clone())
         .collect();
+    if let Some(head) = head_name {
+        if !available_ut3_meshes
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(head))
+        {
+            return Err(ParseError::MissingExport { name: head.into() });
+        }
+    }
     let chosen_mesh: Option<String> = if let Some(m) = mesh_name {
         Some(m.to_string())
     } else if !available_ut3_meshes.is_empty() {
@@ -2144,10 +2152,18 @@ pub fn load_ut3_source_with_head(
             let mut same_prefix = Vec::new();
             let mut imported_pkgs = Vec::new();
             let mut other_ch = Vec::new();
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
             if let Ok(entries) = std::fs::read_dir(parent) {
                 for ent in entries.flatten() {
                     let p = ent.path();
-                    if p == source_path || !p.is_file() || tex_pkg_paths.contains(&p) {
+                    if p.file_name() == source_path.file_name()
+                        || !p.is_file()
+                        || tex_pkg_paths.contains(&p)
+                    {
                         continue;
                     }
                     let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -2769,7 +2785,7 @@ pub fn load_port_source(
         return load_unreal2_source(source_path, body_mesh, extra_paths);
     }
     if ext == "upk" || ext == "xxx" {
-        return load_ut3_source(source_path, body_mesh, extra_paths);
+        return load_ut3_source_with_head(source_path, body_mesh, head_mesh, extra_paths);
     }
     if ext == "umd" || ext == "umod" {
         return load_uc1_source(source_path, package_in_umod, body_mesh, extra_paths);
@@ -2781,7 +2797,7 @@ pub fn load_port_source(
         return load_ut99_source(source_path, body_mesh, extra_paths, ut2004_root);
     }
     if pkg.header.generation == EngineGeneration::Ue3 {
-        return load_ut3_source(source_path, body_mesh, extra_paths);
+        return load_ut3_source_with_head(source_path, body_mesh, head_mesh, extra_paths);
     }
     match detect_ue2_source_game(&pkg) {
         SourceGame::Uc2 => {
@@ -2797,7 +2813,9 @@ pub fn load_port_source(
         }
         SourceGame::Ut99 => load_ut99_source(source_path, body_mesh, extra_paths, ut2004_root),
         SourceGame::Unreal2 => load_unreal2_source(source_path, body_mesh, extra_paths),
-        SourceGame::Ut3 => load_ut3_source(source_path, body_mesh, extra_paths),
+        SourceGame::Ut3 => {
+            load_ut3_source_with_head(source_path, body_mesh, head_mesh, extra_paths)
+        }
     }
 }
 
@@ -2920,6 +2938,76 @@ mod tests {
     use super::*;
     use crate::ir::IrCharacter;
     use crate::ut2004_port::pose::Q_IDENTITY;
+
+    #[test]
+    fn auto_ut3_honors_the_requested_head() {
+        let dir = super::super::test_dir("ut3-head");
+        for name in ["Body.upk", "Body.xxx", "Body.u"] {
+            let file = dir.join(name);
+            std::fs::write(
+                &file,
+                crate::package::fixtures::minimal_ue3_package(500, "SkeletalMesh", "Body"),
+            )
+            .unwrap();
+            let result = load_port_source(
+                &file,
+                None,
+                Some("Body"),
+                Some("MissingHead"),
+                false,
+                &[],
+                None,
+            );
+            assert!(
+                matches!(result, Err(ParseError::MissingExport { name }) if name == "MissingHead")
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_body_uses_its_resolved_head() {
+        let names = b"GemBlueprint\0Body\0HeadA\0HeadB\0AttachBlueprint\0AttachNode\0Merc Head\0";
+        let mut words = vec![0u32; 88];
+        words[0] = u32::from_le_bytes(*b"LGEM");
+        words[3..8].copy_from_slice(&[names.len() as u32, 7, 352, 3, 128]);
+        words[12..14].copy_from_slice(&[2, 320]);
+        words[32] = 1;
+        words[40] = 2;
+        words[48] = 2;
+        words[64] = 3;
+        words[80..88].copy_from_slice(&[4, 3, 4, 0, 5, 6, 3, 0]);
+        let mut bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        bytes.extend_from_slice(names);
+        for requested in [None, Some("Body")] {
+            assert_eq!(
+                u2_attached_head(&bytes, requested, "Body", None).as_deref(),
+                Some("HeadB")
+            );
+        }
+    }
+
+    #[test]
+    fn slowed_uc2_aliases_keep_the_notify_frame() {
+        let mut clips = ["Run_Fwd_Rif", "Crouch_Run_Fwd_Rif"]
+            .map(|name| crate::ir::IrAnimSequence {
+                name: name.into(),
+                rate: 20.,
+                num_frames: 20,
+                curves: vec![],
+                tracks: vec![],
+                notifies: vec![crate::ir::IrAnimNotify {
+                    time: 0.5,
+                    function: "PlayFootStepLeft".into(),
+                }],
+            })
+            .to_vec();
+        alias_uc2_ut2004_slots(&mut clips);
+        for slot in ["RunF", "WalkF", "CrouchF"] {
+            let seq = clips.iter().find(|s| s.name == slot).unwrap();
+            assert!((seq.notifies[0].time * seq.rate - 10.).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn crouch_slots_have_no_standing_or_running_fallbacks() {

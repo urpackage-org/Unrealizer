@@ -277,7 +277,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Weapons, Partial, "unpack the .UMD, then convert as UT99"),
             s(Maps, Works, "world BSP in .lin linear-load streams converts to glTF (54/54 maps verified; pass --search <UT99 Textures> for skins, placed actors omitted)"),
             s(StaticMeshes, No, "UE1 has no static meshes"),
-            s(Textures, Partial, "standalone packages work after unpack; textures embedded inside .lin streams are not extracted directly yet"),
+            s(Textures, Partial, "unpack standalone packages or use export-texture on embedded P8 textures in .lin streams. Keep common.lin beside the map for shared tables and palettes"),
             s(Sounds, Partial, "unpack the .UMD first"),
         ],
         quirks: &[
@@ -307,7 +307,7 @@ pub static CATALOG: &[TitleInfo] = &[
         year: 2003,
         platform: "PC",
         engine: "UE2",
-        versions: "110, licensee 2481/2609",
+        versions: "110, licensee 1331/1585/2481/2609",
         extensions: &["u", "un2", "utx", "usx", "uax", "gem"],
         layout: "Maps/*.un2, Textures/*.utx, characters in Golem .gem files",
         support: &[
@@ -353,7 +353,7 @@ pub static CATALOG: &[TitleInfo] = &[
         year: 2002,
         platform: "Xbox",
         engine: "UE2",
-        versions: "119, licensee 28/30",
+        versions: "119, licensee 28/29/30",
         extensions: &["umd", "lin", "ukx", "utx"],
         layout: "System/XBoxGame.umd holds 139 whole packages (all characters); System/*.lin are only the load cache",
         support: &[
@@ -362,7 +362,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Maps, Partial, "world BSP in chunked-zlib .lin linear-load streams converts to glTF (32/32 playable maps verified); placed StaticMeshActors in .lin not yet"),
             s(StaticMeshes, Partial, "open and list"),
             s(Textures, Works, "the top mip is often empty; the first mip with data is exported"),
-            s(Sounds, No, "audio is in XACT .xwb/.xsb banks"),
+            s(Sounds, Partial, "export-sound converts XACT .xwb wave banks to WAV. Companion .xsb banks supply cue names. Package audio is unsupported"),
         ],
         quirks: &[
             q("container", "Ignore the .lin streams for characters: System/XBoxGame.umd is a plain UMOD with whole, uncompressed v119 packages.", UC1_FINDINGS),
@@ -387,7 +387,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Maps, Partial, "BSP and actors; static meshes draw when their packages are found (--search) and store geometry in the package"),
             s(StaticMeshes, Partial, "licensee 0 packages convert (indices are triangle strips); licensee 1 keeps geometry in Xbox .xpr files"),
             s(Textures, Works, "every texture in T_CharacterSkins.utx converts"),
-            s(Sounds, No, "packages open and list only"),
+            s(Sounds, Partial, "export-sound converts XACT .xwb wave banks to WAV. Companion .xsb banks supply cue names. Package audio is unsupported"),
         ],
         quirks: &[
             q("packages", "From version 145 there is no compact index: FName indices, FString lengths and array counts are int32. From 150 the import/export PackageIndex is int16.", UEVIEWER),
@@ -576,9 +576,9 @@ pub fn identify_package(h: &PackageHeader, path: &Path) -> Vec<Title> {
             }
         }
         EngineGeneration::Ue2 => {
-            if v == 110 && matches!(lic, 2481 | 2609) {
+            if h.is_unreal2() {
                 vec![Title::Unreal2]
-            } else if v == 119 && matches!(lic, 28 | 30) {
+            } else if h.uses_uc1_names() {
                 vec![Title::Uc1]
             } else if (140..=151).contains(&v) && lic <= 1 {
                 vec![Title::Uc2]
@@ -717,6 +717,15 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
         .unwrap_or("")
         .to_ascii_lowercase();
     let le32 = |b: &[u8]| -> Option<u32> { Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?)) };
+    if ext == "dat"
+        && (le32(head) == Some(UMOD_MAGIC) || le32(head) == Some(crate::package::PACKAGE_FILE_TAG))
+    {
+        return FileKind::LinearLoad;
+    }
+    // A UMOD starts with the first embedded file's signature.
+    if tail.len() >= 20 && le32(&tail[tail.len() - 20..]) == Some(UMOD_MAGIC) {
+        return FileKind::Umod;
+    }
     if head.starts_with(b"ACTRHEAD") {
         return FileKind::Psk;
     }
@@ -743,15 +752,6 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     }
     if head.len() >= 4 && head[0] == 0x80 && head[1] == 0x00 && ext == "adx" {
         return FileKind::Adx;
-    }
-    if ext == "dat"
-        && (le32(head) == Some(UMOD_MAGIC) || le32(head) == Some(crate::package::PACKAGE_FILE_TAG))
-    {
-        return FileKind::LinearLoad;
-    }
-    // Before the package tag: a UMOD's first file is often a package.
-    if tail.len() >= 20 && le32(&tail[tail.len() - 20..]) == Some(UMOD_MAGIC) {
-        return FileKind::Umod;
     }
     if let Some(tag) = le32(head) {
         if tag == crate::package::PACKAGE_FILE_TAG
@@ -814,6 +814,62 @@ mod tests {
             }
             assert_eq!(find(t.id).unwrap().title, t.title);
         }
+    }
+
+    #[test]
+    fn recognizes_all_unreal2_and_uc1_licensees() {
+        for (v, licenses, title) in [
+            (110, &[1331, 1585, 2481, 2609][..], Title::Unreal2),
+            (119, &[28, 29, 30][..], Title::Uc1),
+        ] {
+            let data = crate::package::fixtures::minimal_compact_package(v, false, "Class", "Hero");
+            let mut h = PackageHeader::parse(&mut crate::binary::BinaryReader::new(&data)).unwrap();
+            for &lic in licenses {
+                h.licensee_version = lic;
+                assert_eq!(
+                    identify_package(&h, Path::new("Game.u")).first(),
+                    Some(&title)
+                );
+                assert!(info(title).versions.contains(&lic.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn umod_trailer_precedes_actorx_headers() {
+        use crate::archive::umod::{read_umod, tests::build_umod};
+        for head in [b"ACTRHEAD", b"ANIMHEAD"] {
+            let data = build_umod(&[("Model", head), ("Other", b"other")]);
+            assert_eq!(read_umod(&data).unwrap().entries.len(), 2);
+            assert_eq!(
+                sniff_bytes(&data, &data, Path::new("mod.umod")),
+                FileKind::Umod
+            );
+        }
+    }
+
+    #[test]
+    fn xbox_support_lists_wave_bank_export() {
+        for title in [Title::Uc1, Title::Uc2] {
+            let audio = info(title)
+                .support
+                .iter()
+                .find(|s| s.kind == Sounds)
+                .unwrap();
+            assert_eq!(audio.level, Partial);
+            assert!(audio.note.contains("XACT .xwb") && audio.note.contains("export-sound"));
+        }
+    }
+
+    #[test]
+    fn ps2_support_explains_embedded_textures() {
+        let textures = info(Title::Ut99Ps2)
+            .support
+            .iter()
+            .find(|s| s.kind == Textures)
+            .unwrap();
+        assert_eq!(textures.level, Partial);
+        assert!(textures.note.contains("P8") && textures.note.contains("common.lin"));
     }
 
     #[test]

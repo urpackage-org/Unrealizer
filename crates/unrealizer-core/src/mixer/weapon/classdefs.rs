@@ -54,6 +54,23 @@ pub struct ClassDefaults {
     pub objects: BTreeMap<String, ObjectPath>,
 }
 
+// An explicit null in a child clears the inherited object.
+#[derive(Default)]
+struct Layer {
+    class: String,
+    numbers: BTreeMap<String, f32>,
+    bools: BTreeMap<String, bool>,
+    objects: BTreeMap<String, Option<ObjectPath>>,
+}
+
+impl Layer {
+    fn qualify(&mut self, package: &str) {
+        for object in self.objects.values_mut().flatten() {
+            object.package.get_or_insert_with(|| package.to_string());
+        }
+    }
+}
+
 impl ClassDefaults {
     /// A number by property name, any letter case (`Speed` vs `speed`).
     pub fn number(&self, name: &str) -> Option<f32> {
@@ -77,10 +94,20 @@ impl ClassDefaults {
             .map(|(_, v)| *v)
     }
 
-    fn absorb(&mut self, other: ClassDefaults) {
+    fn absorb(&mut self, other: Layer) {
+        fn clear_overrides<T, U>(parent: &mut BTreeMap<String, T>, child: &BTreeMap<String, U>) {
+            let keys: std::collections::HashSet<_> =
+                child.keys().map(|k| k.to_ascii_lowercase()).collect();
+            parent.retain(|k, _| !keys.contains(&k.to_ascii_lowercase()));
+        }
+
+        clear_overrides(&mut self.numbers, &other.numbers);
+        clear_overrides(&mut self.bools, &other.bools);
+        clear_overrides(&mut self.objects, &other.objects);
         self.numbers.extend(other.numbers);
         self.bools.extend(other.bools);
-        self.objects.extend(other.objects);
+        self.objects
+            .extend(other.objects.into_iter().filter_map(|(k, v)| Some((k, v?))));
     }
 }
 
@@ -164,7 +191,10 @@ pub fn class_defaults(
                 .package(p)
                 .and_then(|(pp, pd)| read_layer(pp, pd, &parent.name).ok()),
         };
-        let Some((layer, up)) = layer else { break };
+        let Some((mut layer, up)) = layer else { break };
+        if let Some(package) = &parent.package {
+            layer.qualify(package);
+        }
         // A parent's own parent import names its package relative to the
         // parent's package; keep resolving by package name.
         next = up.map(|mut u| {
@@ -183,11 +213,7 @@ pub fn class_defaults(
 }
 
 /// One class's own defaults and its parent.
-fn read_layer(
-    pkg: &Package,
-    data: &[u8],
-    class: &str,
-) -> Result<(ClassDefaults, Option<ObjectPath>)> {
+fn read_layer(pkg: &Package, data: &[u8], class: &str) -> Result<(Layer, Option<ObjectPath>)> {
     match pkg.header.generation {
         EngineGeneration::Ue1 | EngineGeneration::Ue2 => read_layer_ue12(pkg, data, class),
         EngineGeneration::Ue3 => read_layer_ue3(pkg, data, class),
@@ -197,11 +223,7 @@ fn read_layer(
     }
 }
 
-fn read_layer_ue12(
-    pkg: &Package,
-    data: &[u8],
-    class: &str,
-) -> Result<(ClassDefaults, Option<ObjectPath>)> {
+fn read_layer_ue12(pkg: &Package, data: &[u8], class: &str) -> Result<(Layer, Option<ObjectPath>)> {
     let export = pkg
         .exports
         .iter()
@@ -210,7 +232,7 @@ fn read_layer_ue12(
     let props = crate::assets::level::read_class_defaults(pkg, export, data).ok_or_else(|| {
         ParseError::Unsupported(format!("could not read the defaults of class {class}"))
     })?;
-    let mut layer = ClassDefaults {
+    let mut layer = Layer {
         class: export.object_name.clone(),
         ..Default::default()
     };
@@ -228,7 +250,7 @@ fn key(name: &str, index: u32) -> String {
     }
 }
 
-fn add_ue12(layer: &mut ClassDefaults, pkg: &Package, p: &Ue12Property) {
+fn add_ue12(layer: &mut Layer, pkg: &Package, p: &Ue12Property) {
     let k = key(&p.name, p.array_index);
     match p.type_id {
         1 if p.value.len() == 1 => {
@@ -249,8 +271,8 @@ fn add_ue12(layer: &mut ClassDefaults, pkg: &Package, p: &Ue12Property) {
         }
         // ObjectProperty, ClassProperty.
         5 | 8 => {
-            if let Some(o) = p.as_object().and_then(|r| object_path(pkg, r)) {
-                layer.objects.insert(k, o);
+            if let Some(r) = p.as_object() {
+                layer.objects.insert(k, object_path(pkg, r));
             }
         }
         _ => {}
@@ -261,11 +283,7 @@ fn add_ue12(layer: &mut ClassDefaults, pkg: &Package, p: &Ue12Property) {
 /// object lists (`WeaponProjectiles`).
 const UE3_FLOAT_ARRAYS: [&str; 6] = ["Interval", "Spread", "Damage", "Momentum", "Rate", "Speed"];
 
-fn read_layer_ue3(
-    pkg: &Package,
-    data: &[u8],
-    class: &str,
-) -> Result<(ClassDefaults, Option<ObjectPath>)> {
+fn read_layer_ue3(pkg: &Package, data: &[u8], class: &str) -> Result<(Layer, Option<ObjectPath>)> {
     let default_name = format!("Default__{class}");
     let export = pkg
         .exports
@@ -274,7 +292,7 @@ fn read_layer_ue3(
         .ok_or_else(|| ParseError::MissingExport {
             name: default_name.clone(),
         })?;
-    let mut layer = ClassDefaults {
+    let mut layer = Layer {
         class: class.to_string(),
         ..Default::default()
     };
@@ -296,9 +314,9 @@ fn read_layer_ue3(
         } else if tag.is_type("ByteProperty") && tag.size == 1 {
             layer.numbers.insert(k, r.read_u8()? as f32);
         } else if (tag.is_type("ObjectProperty") || tag.is_type("ClassProperty")) && tag.size == 4 {
-            if let Some(o) = object_path(pkg, ObjectRef::from_raw(r.read_i32()?)) {
-                layer.objects.insert(k, o);
-            }
+            layer
+                .objects
+                .insert(k, object_path(pkg, ObjectRef::from_raw(r.read_i32()?)));
         } else if tag.is_type("ArrayProperty") && tag.size >= 4 {
             let count = r.read_i32()?;
             if count > 0 && (tag.size - 4) == count * 4 {
@@ -307,8 +325,10 @@ fn read_layer_ue3(
                     let k = key(&tag.name, i);
                     if floats {
                         layer.numbers.insert(k, r.read_f32()?);
-                    } else if let Some(o) = object_path(pkg, ObjectRef::from_raw(r.read_i32()?)) {
-                        layer.objects.insert(k, o);
+                    } else {
+                        layer
+                            .objects
+                            .insert(k, object_path(pkg, ObjectRef::from_raw(r.read_i32()?)));
                     }
                 }
             }
@@ -334,6 +354,65 @@ fn read_layer_ue3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local(name: &str) -> ObjectPath {
+        ObjectPath {
+            package: None,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn external_parent_keeps_its_local_mesh_and_sound() {
+        let mut parent = Layer::default();
+        parent.objects.insert("Mesh".into(), Some(local("Gun")));
+        parent.objects.insert("Sound".into(), Some(local("Shot")));
+        parent.qualify("B");
+        let mut child = ClassDefaults::default();
+        child.absorb(parent);
+        assert_eq!(child.object("Mesh").unwrap().to_string(), "B.Gun");
+        assert_eq!(child.object("Sound").unwrap().to_string(), "B.Shot");
+    }
+
+    #[test]
+    fn explicit_null_clears_inherited_projectile() {
+        let pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let mut d = ClassDefaults::default();
+        d.objects.insert("ProjectileClass".into(), local("Rocket"));
+        let mut layer = Layer::default();
+        add_ue12(
+            &mut layer,
+            &pkg,
+            &Ue12Property {
+                name: "ProjectileClass".into(),
+                type_id: 5,
+                struct_name: None,
+                array_index: 0,
+                value: vec![0],
+                bool_value: false,
+                int32_indices: false,
+            },
+        );
+        d.absorb(layer);
+        assert!(d.object("ProjectileClass").is_none());
+    }
+
+    #[test]
+    fn child_overrides_ignore_property_case() {
+        let mut d = ClassDefaults::default();
+        d.numbers.insert("Damage".into(), 10.0);
+        d.bools.insert("Instant".into(), false);
+        d.objects.insert("Mesh".into(), local("Old"));
+        let mut child = Layer::default();
+        child.numbers.insert("damage".into(), 20.0);
+        child.bools.insert("instant".into(), true);
+        child.objects.insert("mesh".into(), Some(local("New")));
+        d.absorb(child);
+        assert_eq!(d.number("Damage"), Some(20.0));
+        assert_eq!(d.flag("Instant"), Some(true));
+        assert_eq!(d.object("Mesh"), Some(&local("New")));
+        assert_eq!((d.numbers.len(), d.bools.len(), d.objects.len()), (1, 1, 1));
+    }
 
     fn upak() -> Option<(Package, Vec<u8>, PathBuf)> {
         let path = crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")?;

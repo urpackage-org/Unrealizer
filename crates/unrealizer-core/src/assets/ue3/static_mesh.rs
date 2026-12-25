@@ -234,10 +234,16 @@ pub fn parse_static_mesh(
             ..Default::default()
         });
         let start = first.max(0) as usize;
-        let end = (start + faces.max(0) as usize * 3).min(indices.len());
+        let end = start
+            .saturating_add((faces.max(0) as usize).saturating_mul(3))
+            .min(indices.len());
+        let lo = start.min(end);
+        let len = (end - lo) / 3 * 3;
+        if mesh.indices.len().saturating_add(len) > indices.len().saturating_mul(4) {
+            return Err(bad(&r, "excessive static mesh section overlap".into()));
+        }
         let first_index = mesh.indices.len() as u32;
-        mesh.indices
-            .extend_from_slice(&indices[start.min(end)..end]);
+        mesh.indices.extend_from_slice(&indices[lo..lo + len]);
         if mesh.indices.len() as u32 == first_index {
             continue; // an empty section (NumFaces 0) keeps only its slot
         }
@@ -392,6 +398,8 @@ fn box_hull(tags: &Tagged<'_>, big_endian: bool) -> Option<ConvexHull> {
                 }
             });
             std::array::from_fn(|c| {
+                // Tagged TM rows store W before X, Y and Z.
+                let c = c + 1;
                 local[0] * m[c] + local[1] * m[4 + c] + local[2] * m[8 + c] + m[12 + c]
             })
         })
@@ -749,6 +757,24 @@ mod tests {
         ps3_section_flag: u8,
         index_elem_size: i32,
     ) -> (Package, Vec<u8>) {
+        build_with_sections(
+            version,
+            unk_flag,
+            ps3_section_flag,
+            index_elem_size,
+            &[1],
+            &[0, 1, 2],
+        )
+    }
+
+    fn build_with_sections(
+        version: i32,
+        unk_flag: i32,
+        ps3_section_flag: u8,
+        index_elem_size: i32,
+        sections: &[i32],
+        indices: &[u32],
+    ) -> (Package, Vec<u8>) {
         let mut w = BinaryWriter::new();
         w.write_i32(0); // NetIndex
         w.write_i32(0); // Property tag None (index 0)
@@ -785,26 +811,27 @@ mod tests {
         w.write_i32(0);
         w.write_i32(0);
 
-        // Sections: count = 1
-        w.write_i32(1);
-        w.write_i32(0);
-        w.write_i32(0);
-        w.write_i32(0);
-        if version >= 473 {
-            w.write_i32(1);
-        }
-        w.write_i32(0);
-        w.write_i32(1);
-        w.write_i32(0);
-        w.write_i32(2);
-        if version >= 492 {
+        w.write_i32(sections.len() as i32);
+        for &faces in sections {
             w.write_i32(0);
-        }
-        if version >= 514 {
-            w.write_i32(0); // f30 count
-        }
-        if version >= 618 {
-            w.write_u8(ps3_section_flag);
+            w.write_i32(0);
+            w.write_i32(0);
+            if version >= 473 {
+                w.write_i32(1);
+            }
+            w.write_i32(0);
+            w.write_i32(faces);
+            w.write_i32(0);
+            w.write_i32(2);
+            if version >= 492 {
+                w.write_i32(0);
+            }
+            if version >= 514 {
+                w.write_i32(0); // f30 count
+            }
+            if version >= 618 {
+                w.write_u8(ps3_section_flag);
+            }
         }
 
         // Vertices: 3 FVectors
@@ -845,8 +872,8 @@ mod tests {
 
         w.write_i32(3);
         w.write_i32(index_elem_size);
-        w.write_i32(3);
-        for idx in [0u32, 1, 2] {
+        w.write_i32(indices.len() as i32);
+        for &idx in indices {
             if index_elem_size == 4 {
                 w.write_u32(idx);
             } else {
@@ -904,6 +931,59 @@ mod tests {
             source_dir: None,
         };
         (pkg, data)
+    }
+
+    #[test]
+    fn static_sections_only_keep_complete_triangles() {
+        let (pkg, data) = build_with_sections(618, 0, 0, 2, &[2], &[0, 1, 2, 0]);
+        let parsed = parse_static_mesh(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(parsed.mesh.indices, [0, 1, 2]);
+        assert_eq!(parsed.mesh.sections[0].index_count, 3);
+    }
+
+    #[test]
+    fn overlapping_static_sections_have_a_copy_limit() {
+        let (pkg, data) = build_with_sections(618, 0, 0, 2, &[1; 5], &[0, 1, 2]);
+        assert!(matches!(
+            parse_static_mesh(&pkg, &pkg.exports[0], &data),
+            Err(ParseError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn box_hull_reads_w_first_and_applies_translation() {
+        let matrix = [
+            0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 10.0, 20.0, 30.0,
+        ];
+        let values = [
+            matrix
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            2.0f32.to_le_bytes().to_vec(),
+            4.0f32.to_le_bytes().to_vec(),
+            6.0f32.to_le_bytes().to_vec(),
+        ];
+        let tags = ["TM", "X", "Y", "Z"]
+            .into_iter()
+            .zip(&values)
+            .map(|(name, bytes)| {
+                (
+                    props::PropTag {
+                        name: name.into(),
+                        type_name: String::new(),
+                        size: bytes.len() as i32,
+                        array_index: 0,
+                        bool_value: false,
+                        struct_name: None,
+                    },
+                    bytes.as_slice(),
+                )
+            })
+            .collect();
+        let hull = box_hull(&tags, false).unwrap();
+        assert_eq!(hull.vertices[0], [9.0, 18.0, 27.0]);
+        assert_eq!(hull.vertices[7], [11.0, 22.0, 33.0]);
     }
 
     #[test]

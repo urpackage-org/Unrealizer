@@ -8,11 +8,14 @@ The conversion tests run when a built CLI is found (UNREALIZER_BIN, then
 target/release, then target/debug) and skip otherwise.
 """
 
+import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "blender", "unrealizer_import"))
@@ -34,6 +37,34 @@ def sample(*parts):
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_uppercase_animation_keeps_selected_path(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "_run") as run:
+            animation = Path(tmp) / "TEST_A.3D"
+            animation.touch()
+            animation.with_name("TEST_D.3D").touch()
+            output = cli.convert("cli", str(animation), tmp)
+            self.assertEqual(Path(output).name, "TEST_d.gltf")
+            self.assertEqual(run.call_args.args[1], ["export-mesh3d", str(animation), "-o", output])
+
+    def test_cache_distinguishes_same_named_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = (Path(tmp) / folder / "P.ukx" for folder in ("a", "b"))
+            for asset in (None, "Hero"):
+                first = cli.output_dir_for(tmp, a, asset)
+                self.assertNotEqual(first, cli.output_dir_for(tmp, b, asset))
+                self.assertEqual(first, cli.output_dir_for(tmp, os.path.relpath(a), asset))
+
+    def test_static_convert_forwards_texture_paths(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "_run") as run:
+            out = Path(tmp) / "Rock.gltf"
+            out.touch()
+            run.return_value = json.dumps({"output": str(out)})
+            for pkg in ("P.usx", "P.upk"):
+                result = cli.convert("cli", pkg, tmp, "static", skins=["T.utx"], search=["Textures"], game="unused")
+                self.assertEqual(run.call_args.args[1], ["--json", "convert", pkg, "--to", "gltf", "-o", tmp,
+                                                         "--skins", "T.utx", "--search", "Textures"])
+                self.assertEqual(result, str(out))
+
     def test_map_wins_over_meshes(self):
         exports = [(0, "Level", "MyLevel"), (1, "StaticMesh", "Rock"), (2, "SkeletalMesh", "Guy")]
         self.assertEqual(cli.importable_assets(exports), ("map", []))
@@ -108,7 +139,7 @@ class ConvertTests(unittest.TestCase):
         package = sample("ue2", "GeneralStatic.usx")
         kind, _ = self._route(package)
         self.assertEqual(kind, "static")
-        # Even with game_dir preference populated, UE2 .usx must keep export-mesh routing.
+        # A UE4/5 game_dir preference must not affect UE2 static mesh conversion.
         self.assertTrue(
             os.path.isfile(cli.convert(self.bin, package, os.path.join(self.tmp, "s"), kind, game="/nonexistent"))
         )

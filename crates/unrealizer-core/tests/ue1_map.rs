@@ -6,6 +6,7 @@
 use unrealizer_core::assets::level::read_level;
 use unrealizer_core::convert::map::{load_map, PackageSearch};
 use unrealizer_core::export::gltf::export_level;
+use unrealizer_core::ir::METERS_PER_UU_UE1_UE2;
 use unrealizer_core::package::Package;
 
 fn logo_map() -> Option<(Package, Vec<u8>)> {
@@ -102,10 +103,11 @@ fn exports_level_scene_with_actor_nodes() {
         .unwrap();
     assert_eq!(start["extras"]["class"], "PlayerStart");
     let t = start["translation"].as_array().unwrap();
-    // Unreal (183.1, -987.3, 34.0) cm -> glTF (x, z, y) m.
-    assert!((t[0].as_f64().unwrap() - 1.831).abs() < 1e-3);
-    assert!((t[1].as_f64().unwrap() - 0.340).abs() < 1e-3);
-    assert!((t[2].as_f64().unwrap() + 9.873).abs() < 1e-3);
+    // Unreal (183.1, -987.3, 34.0) units -> glTF (x, z, y) m, at UE1's scale.
+    for (axis, units) in [183.1, 34.0, -987.3].into_iter().enumerate() {
+        let want = units * f64::from(METERS_PER_UU_UE1_UE2);
+        assert!((t[axis].as_f64().unwrap() - want).abs() < 2e-3);
+    }
 }
 
 /// Pickups take their mesh from class defaults; the defaults list sits at

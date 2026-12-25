@@ -13,8 +13,8 @@ use crate::ir::{IrAnimSequence, IrSkeletalMesh};
 
 use super::collapse::{classify_body_side, BodySide};
 use super::convention::{
-    eval_world_bind_transforms, eval_world_frame_transforms, quat_angle_deg, vec3_cross, vec3_dist,
-    vec3_dot, vec3_len, vec3_normalize, vec3_sub, SkeletonConvention,
+    eval_world_bind_transforms, eval_world_frame_transforms, quat_angle_deg, safe_topo_order,
+    vec3_cross, vec3_dist, vec3_dot, vec3_len, vec3_normalize, vec3_sub, SkeletonConvention,
 };
 use super::rebind::build_bind_weld_groups;
 
@@ -180,6 +180,7 @@ pub fn evaluate_precision_port_with_options(
         ));
     }
 
+    let (_, safe_parents) = safe_topo_order(&mesh.skeleton);
     for (bi, bone) in mesh.skeleton.bones.iter().enumerate() {
         if !bone.bind_translation.iter().all(|x| x.is_finite())
             || !bone.bind_rotation.iter().all(|x| x.is_finite())
@@ -204,6 +205,11 @@ pub fn evaluate_precision_port_with_options(
         if bone.parent < -1 || bone.parent >= n_bones as i32 {
             record_invalid(format!(
                 "bone {bi} (`{}`) has out-of-bounds parent {}",
+                bone.name, bone.parent
+            ));
+        } else if bone.parent >= 0 && safe_parents[bi].is_none() {
+            record_invalid(format!(
+                "bone {bi} (`{}`) forms a cycle with parent {}",
                 bone.name, bone.parent
             ));
         }

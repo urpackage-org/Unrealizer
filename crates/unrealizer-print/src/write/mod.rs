@@ -11,6 +11,7 @@ mod zip;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
+use unrealizer_core::files::{write_atomic, OutputGuard};
 
 use crate::color::ColorMode;
 use crate::{Part, PrintJob};
@@ -55,6 +56,20 @@ impl Format {
 /// Write `job` to `path` (format from the extension). Returns every file
 /// written. Multi-part STL output gets one file per part.
 pub fn write(job: &PrintJob, path: &Path, color: ColorMode) -> anyhow::Result<Vec<PathBuf>> {
+    write_guarded(job, path, color, &mut OutputGuard::default())
+}
+
+/// [`write`], refusing any file that `guard` protects. Running again replaces
+/// the files of the earlier run.
+pub fn write_guarded(
+    job: &PrintJob,
+    path: &Path,
+    color: ColorMode,
+    guard: &mut OutputGuard,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if job.parts.is_empty() {
+        bail!("no printable parts to write");
+    }
     let Some(format) = Format::from_path(path) else {
         bail!(
             "unknown print format for {}; use .3mf, .stl or .obj",
@@ -69,29 +84,36 @@ pub fn write(job: &PrintJob, path: &Path, color: ColorMode) -> anyhow::Result<Ve
     match format {
         Format::Stl => {
             if job.parts.len() == 1 {
-                std::fs::write(path, stl::encode(&job.parts[0].mesh))?;
+                guard.export(path)?;
+                save(path, &stl::encode(&job.parts[0].mesh))?;
                 written.push(path.to_path_buf());
             } else {
                 let stem = file_stem(path);
                 for (i, part) in job.parts.iter().enumerate() {
                     let p = path.with_file_name(format!("{stem}_{:02}_{}.stl", i + 1, slug(part)));
-                    std::fs::write(&p, stl::encode(&part.mesh))
-                        .with_context(|| format!("failed to write {}", p.display()))?;
+                    // Check every name before writing the first part.
+                    guard.export(&p)?;
                     written.push(p);
+                }
+                for (part, p) in job.parts.iter().zip(&written) {
+                    save(p, &stl::encode(&part.mesh))?;
                 }
             }
         }
         Format::ThreeMf => {
-            let bytes = threemf::encode(job, color)?;
-            std::fs::write(path, bytes)
-                .with_context(|| format!("failed to write {}", path.display()))?;
+            guard.export(path)?;
+            save(path, &threemf::encode(job, color)?)?;
             written.push(path.to_path_buf());
         }
         Format::Obj => {
-            written.extend(obj::write(job, path, color)?);
+            written.extend(obj::write(job, path, color, guard)?);
         }
     }
     Ok(written)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    write_atomic(path, bytes).with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn file_stem(path: &Path) -> String {

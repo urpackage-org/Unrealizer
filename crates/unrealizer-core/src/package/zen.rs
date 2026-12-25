@@ -21,7 +21,8 @@
 //! so every UE4/5 asset reader works on zen packages unchanged:
 //! `serial_offset` is an offset into the zen bytes.
 
-use super::header::{EngineGeneration, PackageHeader, PKG_UNVERSIONED_PROPERTIES};
+use super::header::{CustomVersion, EngineGeneration, PackageHeader};
+use super::primitives::FGuid;
 use super::{ExportEntry, ImportEntry, NameTableEntry, ObjectRef, Package};
 use crate::archive::source::Cursor;
 use crate::error::{ParseError, Result};
@@ -45,7 +46,7 @@ fn index_kind(v: u64) -> IndexKind {
         return IndexKind::Null;
     }
     match v >> 62 {
-        0 => IndexKind::Export(v as u32),
+        0 => IndexKind::Export(u32::try_from(v).unwrap_or(u32::MAX)),
         1 => IndexKind::Script(v),
         2 => IndexKind::Package(v),
         _ => IndexKind::Null,
@@ -78,7 +79,8 @@ pub(crate) fn read_name_batch(c: &mut Cursor) -> Result<Vec<String>> {
     for h in headers.as_chunks::<2>().0 {
         let utf16 = h[0] & 0x80 != 0;
         let len = (((h[0] & 0x7F) as usize) << 8) | h[1] as usize;
-        if utf16 {
+        let offset = c.pos;
+        let name = if utf16 {
             let b = c.bytes(len * 2)?;
             let units: Vec<u16> = b
                 .as_chunks::<2>()
@@ -86,24 +88,28 @@ pub(crate) fn read_name_batch(c: &mut Cursor) -> Result<Vec<String>> {
                 .iter()
                 .map(|x| u16::from_le_bytes([x[0], x[1]]))
                 .collect();
-            names.push(String::from_utf16_lossy(&units));
+            String::from_utf16_lossy(&units)
         } else {
-            names.push(String::from_utf8_lossy(c.bytes(len)?).into_owned());
-        }
+            String::from_utf8_lossy(c.bytes(len)?).into_owned()
+        };
+        super::name_table::check_name_len(name.chars().count(), offset as u64)?;
+        names.push(name);
     }
     Ok(names)
 }
 
-fn mapped_name(names: &[String], index: u32, number: u32) -> String {
-    let base = names
-        .get((index & 0x3FFF_FFFF) as usize)
-        .map(String::as_str)
-        .unwrap_or("None");
-    if number == 0 {
-        base.to_string()
+fn mapped_name(names: &[String], index: u32, number: u32, offset: usize) -> Result<String> {
+    let index = (index & 0x3FFF_FFFF) as usize;
+    let base = names.get(index).ok_or(ParseError::IndexOutOfRange {
+        offset: offset as u64,
+        index: index as i64,
+        len: names.len(),
+    })?;
+    Ok(if number == 0 {
+        base.clone()
     } else {
         format!("{base}_{}", number - 1)
-    }
+    })
 }
 
 /// The global script-object table (`global.utoc`, chunk type
@@ -121,12 +127,14 @@ impl ScriptObjects {
         let count = c.count(32)?;
         let mut objects = HashMap::with_capacity(count);
         for _ in 0..count {
+            let offset = c.pos;
             let name_index = c.u32()?;
             let number = c.u32()?;
             let global = c.u64()?;
             let outer = c.u64()?;
             let _cdo_class = c.u64()?;
-            objects.insert(global, (mapped_name(&names, name_index, number), outer));
+            let name = mapped_name(&names, name_index, number, offset)?;
+            objects.insert(global, (name, outer));
         }
         Ok(Self { objects })
     }
@@ -162,8 +170,8 @@ pub struct ZenPackage {
     /// in the legacy `.uasset`+`.uexp` (for bulk data that records absolute
     /// offsets).
     pub legacy_offset_delta: i64,
-    /// True when the package carries no versioning info (cooked games): its
-    /// properties are unversioned and need a `.usmap` to decode.
+    /// True when the package carries no versioning info. Package flags
+    /// separately determine how properties are encoded.
     pub unversioned: bool,
     /// Public export hashes (`PublicExportHash`) matching `package.exports` 1:1.
     pub public_export_hashes: Vec<u64>,
@@ -276,26 +284,40 @@ fn try_parse(
     let mut file_version_ue4 = 0;
     let mut file_version_ue5 = 0;
     let mut licensee = 0;
+    let mut custom_versions = Vec::new();
     if s.has_versioning {
         let _zen_version = c.u32()?;
         file_version_ue4 = c.i32()?;
         file_version_ue5 = c.i32()?;
         licensee = c.i32()?;
         let n = c.count(20)?;
-        c.bytes(n * 20)?;
+        let mut versions = crate::binary::BinaryReader::new(c.bytes(n * 20)?);
+        for _ in 0..n {
+            custom_versions.push(CustomVersion {
+                key: FGuid::read(&mut versions)?,
+                version: versions.read_i32()?,
+            });
+        }
     }
     // UE5.5+ (VERSE_CELLS) adds two cell-map offsets before the names. The
     // name batch always starts with a count then the hash algorithm id, so
     // try both positions.
     let start = c.pos;
-    let names = match read_name_batch(&mut c) {
-        Ok(n) => n,
-        Err(_) => {
+    let (names, cell_maps) = match read_name_batch(&mut c) {
+        Ok(n) => (n, false),
+        Err(_) if extra == 3 => {
             c.pos = start + 8;
-            read_name_batch(&mut c)?
+            (read_name_batch(&mut c)?, true)
         }
+        Err(err) => return Err(err),
     };
-    let pkg_name = mapped_name(&names, s.name.0, s.name.1);
+    if c.pos > s.imported_public_export_hashes {
+        return Err(ParseError::InvalidData {
+            offset: start as u64,
+            message: "zen name batch overlaps imported export hashes".into(),
+        });
+    }
+    let pkg_name = mapped_name(&names, s.name.0, s.name.1, 8)?;
 
     let imported_hash_count = (s.import_map - s.imported_public_export_hashes) / 8;
     let mut hc = Cursor::new(data);
@@ -327,7 +349,14 @@ fn try_parse(
     let mut ic = Cursor::new(data);
     ic.pos = s.import_map;
     let raw_imports: Vec<u64> = (0..import_count).map(|_| ic.u64()).collect::<Result<_>>()?;
-    let export_count = (s.export_bundle_entries - s.export_map) / EXPORT_ENTRY_SIZE;
+    let export_bytes = s.export_bundle_entries - s.export_map;
+    if !cell_maps && !export_bytes.is_multiple_of(EXPORT_ENTRY_SIZE) {
+        return Err(ParseError::InvalidData {
+            offset: s.export_map as u64,
+            message: "incomplete zen export map entry".into(),
+        });
+    }
+    let export_count = export_bytes / EXPORT_ENTRY_SIZE;
 
     struct RawExport {
         offset: u64,
@@ -346,6 +375,7 @@ fn try_parse(
         e.pos = s.export_map + i * EXPORT_ENTRY_SIZE;
         let offset = e.u64()?;
         let size = e.u64()?;
+        let name_offset = e.pos;
         let (ni, nn) = (e.u32()?, e.u32()?);
         let outer = e.u64()?;
         let class = e.u64()?;
@@ -356,7 +386,7 @@ fn try_parse(
         raw_exports.push(RawExport {
             offset,
             size,
-            name: mapped_name(&names, ni, nn),
+            name: mapped_name(&names, ni, nn, name_offset)?,
             outer,
             class,
             super_,
@@ -403,6 +433,12 @@ fn try_parse(
         }
     }
     for (i, e) in raw_exports.iter().enumerate() {
+        if e.size != 0 && positions[i] == 0 {
+            return Err(ParseError::InvalidData {
+                offset: s.export_bundle_entries as u64,
+                message: format!("zen export `{}` has no Serialize command", e.name),
+            });
+        }
         if positions[i].saturating_add(e.size) > data.len() as u64 {
             return Err(ParseError::InvalidData {
                 offset: s.export_map as u64,
@@ -628,10 +664,6 @@ fn try_parse(
         file_version_ue4 = v.file_version_ue4();
         file_version_ue5 = v.file_version_ue5();
     }
-    let mut flags = s.flags;
-    if unversioned {
-        flags |= PKG_UNVERSIONED_PROPERTIES;
-    }
     let header = PackageHeader {
         tag: super::PACKAGE_FILE_TAG,
         generation: EngineGeneration::Ue5,
@@ -645,9 +677,9 @@ fn try_parse(
         file_version_ue4,
         file_version_ue5,
         total_header_size: s.header_size as i32,
-        custom_versions: Vec::new(),
+        custom_versions,
         folder_name: pkg_name.clone(),
-        package_flags: flags,
+        package_flags: s.flags,
         name_count: names.len() as i32,
         name_offset: 0,
         export_count: exports.len() as i32,
@@ -772,6 +804,122 @@ pub(crate) mod tests {
         assert_eq!(d.len(), header_size);
         d.extend(payload);
         (d, script)
+    }
+
+    #[test]
+    fn rejects_long_script_names_before_import_lookup() {
+        let mut batch = [1u32, 1024].map(u32::to_le_bytes).concat();
+        batch.extend(NAME_HASH_ALGORITHM.to_le_bytes());
+        batch.extend(0u64.to_le_bytes());
+        batch.extend(1024u16.to_be_bytes());
+        batch.extend([b'A'; 1024]);
+        batch.extend(0u32.to_le_bytes());
+        assert!(ScriptObjects::parse(&batch).is_err());
+    }
+
+    fn shift_sections(data: &mut [u8], delta: i32, last: usize) {
+        for at in (4..=last).step_by(4).filter(|&i| i == 4 || i >= 20) {
+            let value = i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            data[at..at + 4].copy_from_slice(&(value + delta).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn preserves_zen_custom_versions() {
+        let (mut data, _) = sample();
+        data[0] = 1;
+        let version = [
+            1u32, 522, 1009, 0, 1, 0x697DD581, 0xE64F41AB, 0xAA4A51EC, 0xBEB7B628, 89,
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        data.splice(52..52, version);
+        shift_sections(&mut data, 40, 48);
+        let z = parse_zen(&data, None).unwrap();
+        let ctx = crate::assets::ue45::props::Ctx::new(&z.package).unwrap();
+        assert_eq!(
+            ctx.custom_version(0x697DD581, 0xE64F41AB, 0xAA4A51EC, 0xBEB7B628),
+            Some(89)
+        );
+    }
+
+    #[test]
+    fn versionless_zen_respects_property_flag() {
+        let (mut data, _) = sample();
+        for flags in [0, super::super::header::PKG_UNVERSIONED_PROPERTIES] {
+            data[16..20].copy_from_slice(&flags.to_le_bytes());
+            let z = parse_zen(&data, None).unwrap();
+            assert!(z.unversioned);
+            let ctx = crate::assets::ue45::props::Ctx::new(&z.package).unwrap();
+            assert_eq!(ctx.unversioned_props, flags != 0);
+        }
+    }
+
+    #[test]
+    fn nonempty_exports_need_payload_or_serialize_command() {
+        let (mut data, _) = sample();
+        assert!(parse_zen(&data[..data.len() - 1], None).is_err());
+        data.drain(44..52); // UE5.0-5.2 summary
+        shift_sections(&mut data, -8, 40);
+        assert!(parse_zen(&data, None).is_err());
+        let bundles = u32::from_le_bytes(data[36..40].try_into().unwrap()) as usize;
+        data[bundles + 12] = 1;
+        let z = parse_zen(&data, None).unwrap();
+        assert_eq!(
+            &data[z.package.exports[0].serial_offset as usize..],
+            b"MESHDATA"
+        );
+    }
+
+    #[test]
+    fn rejects_partial_export_rows_except_with_cell_maps() {
+        let (mut data, _) = sample();
+        let bundles = u32::from_le_bytes(data[36..40].try_into().unwrap());
+        for end in [bundles - 1, bundles + 1] {
+            data[36..40].copy_from_slice(&end.to_le_bytes());
+            assert!(parse_zen(&data, None).is_err());
+        }
+        data.splice(
+            52..52,
+            [bundles + 8, bundles + 8].map(u32::to_le_bytes).concat(),
+        );
+        shift_sections(&mut data, 8, 48);
+        assert_eq!(parse_zen(&data, None).unwrap().package.exports.len(), 1);
+    }
+
+    #[test]
+    fn names_cannot_extend_into_imports() {
+        let (mut data, _) = sample();
+        data[86..88].copy_from_slice(&14u16.to_be_bytes());
+        assert!(parse_zen(&data, None).is_err());
+
+        data[86..88].copy_from_slice(&0x8003u16.to_be_bytes());
+        data[107..113].copy_from_slice(b"B\0o\0x\0");
+        assert_eq!(
+            parse_zen(&data, None).unwrap().package.exports[0].object_name,
+            "Box"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_package_and_export_names() {
+        let (data, _) = sample();
+        let map = u32::from_le_bytes(data[32..36].try_into().unwrap()) as usize;
+        for at in [8, map + 16] {
+            let mut bad = data.clone();
+            bad[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+            assert!(parse_zen(&bad, None).is_err());
+        }
+        let mut numbered = data;
+        numbered[map + 20] = 2;
+        let z = parse_zen(&numbered, None).unwrap();
+        assert_eq!(z.package.exports[0].object_name, "SM_Box_1");
+    }
+
+    #[test]
+    fn oversized_export_index_cannot_alias_export_zero() {
+        assert_eq!(index_kind(0), IndexKind::Export(0));
+        assert_eq!(index_kind(1u64 << 32), IndexKind::Export(u32::MAX));
     }
 
     #[test]

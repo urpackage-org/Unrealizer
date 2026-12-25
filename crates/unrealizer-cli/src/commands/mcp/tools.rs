@@ -10,6 +10,7 @@ use super::runner::{
     encode_png_content, next_seq, resolve_output_path, run_unrealizer, write_temp_json, RunOutput,
     UeGlobalOpts,
 };
+use super::viewer_tools::strict_opt_bool;
 use super::McpConfig;
 
 #[derive(Debug)]
@@ -209,7 +210,7 @@ pub fn list_tools() -> Value {
                 ("include_image".into(), json!({ "type": "boolean", "description": "Return inline base64 PNG content block (default true)." })),
             ])),
             &["input"],
-            ro_annotations(),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_movie_import_matinee",
@@ -236,7 +237,7 @@ pub fn list_tools() -> Value {
                 "include_image": { "type": "boolean", "description": "Return inline base64 PNG content block (default true)." }
             }),
             &[],
-            ro_annotations(),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_movie_render",
@@ -255,7 +256,7 @@ pub fn list_tools() -> Value {
                 "style": { "type": "string", "enum": ["showcase", "cinematic", "neon", "sunset", "noir", "comic", "vapor", "retro"] }
             }),
             &[],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_export_texture",
@@ -269,7 +270,7 @@ pub fn list_tools() -> Value {
                 ("include_image".into(), json!({ "type": "boolean", "description": "Include inline PNG image for single-file PNG exports (default true)." })),
             ])),
             &["package"],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_export_mesh",
@@ -298,7 +299,7 @@ pub fn list_tools() -> Value {
                 ("max_bones".into(), json!({ "type": "integer", "minimum": 1, "maximum": 256, "description": "Optional bone count cap (1-256) for `bake_skeletal`." })),
             ])),
             &["source"],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_export_sound",
@@ -311,7 +312,7 @@ pub fn list_tools() -> Value {
                 ("wav".into(), json!({ "type": "boolean", "description": "Decode Ogg/Opus/Binka/ADPCM/tracker audio to WAV." })),
             ])),
             &["package"],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_mix",
@@ -329,7 +330,7 @@ pub fn list_tools() -> Value {
                 "compile": { "type": "boolean", "description": "Run ucc make for UT2004 installs (requires `--allow-install`)." }
             }),
             &[],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_recipe_check",
@@ -352,7 +353,7 @@ pub fn list_tools() -> Value {
                 "output": { "type": "string", "description": "Optional output directory inside `--output-dir`." }
             }),
             &[],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_print",
@@ -384,7 +385,7 @@ pub fn list_tools() -> Value {
                 ("color".into(), json!({ "type": "string" })),
             ])),
             &[],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_batch",
@@ -398,7 +399,7 @@ pub fn list_tools() -> Value {
                 ("timeout".into(), json!({ "type": "integer", "minimum": 1 })),
             ])),
             &["dir"],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_script_extract",
@@ -408,7 +409,7 @@ pub fn list_tools() -> Value {
                 "output": { "type": "string", "description": "Optional output folder inside `--output-dir`." }
             }),
             &["package"],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_unpack",
@@ -419,7 +420,7 @@ pub fn list_tools() -> Value {
                 ("filter".into(), json!({ "type": "string", "description": "Optional substring filter for .pak/.utoc entries." })),
             ])),
             &["container"],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_verify_ut2004",
@@ -458,7 +459,7 @@ pub fn list_tools() -> Value {
                 ("strict".into(), json!({ "type": "boolean", "description": "Fail the call if any mathematical check fails." })),
             ])),
             &["source"],
-            write_annotations(true),
+            write_annotations(false),
         ),
     ];
     tools.extend(super::viewer_tools::list_viewer_tools());
@@ -485,8 +486,8 @@ fn opt_json<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
     args.get(key).filter(|v| !v.is_null())
 }
 
-fn opt_bool(args: &Value, key: &str) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+fn opt_bool(args: &Value, key: &str) -> Result<bool, ToolDispatchError> {
+    Ok(strict_opt_bool(args, key)?.unwrap_or(false))
 }
 
 fn str_array(args: &Value, key: &str) -> Vec<String> {
@@ -547,6 +548,102 @@ fn file_stem_or(path: &str, fallback: &str) -> String {
         .to_string()
 }
 
+// An exporter can add an extension or write sidecars such as _face1.png.
+pub(super) fn fresh_output(
+    cfg: &McpConfig,
+    requested: Option<&str>,
+    first: u64,
+    has_extension: bool,
+    name: impl Fn(u64) -> String,
+) -> anyhow::Result<PathBuf> {
+    if requested.is_some() {
+        return resolve_output_path(cfg, requested, "");
+    }
+    let first_name = name(first);
+    let parent = Path::new(&first_name)
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| anyhow::anyhow!("missing output folder"))?;
+    let entries = match std::fs::read_dir(resolve_output_path(cfg, None, parent)?) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return resolve_output_path(cfg, None, &first_name)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let normalize = |s: &std::ffi::OsStr| {
+        if cfg!(any(windows, target_os = "macos")) {
+            s.to_string_lossy().to_lowercase()
+        } else {
+            s.to_string_lossy().into_owned()
+        }
+    };
+    let mut used = std::collections::BTreeSet::new();
+    for entry in entries {
+        used.insert(normalize(&entry?.file_name()));
+    }
+    let mut n = first;
+    loop {
+        let candidate = name(n);
+        let path = Path::new(&candidate);
+        let stem = if has_extension {
+            path.file_stem()
+        } else {
+            path.file_name()
+        };
+        let stem = normalize(stem.ok_or_else(|| anyhow::anyhow!("missing output name"))?);
+        let has_prefix = |prefix: String| {
+            used.range(prefix.clone()..)
+                .next()
+                .is_some_and(|s| s.starts_with(&prefix))
+        };
+        if !used.contains(&stem)
+            && !has_prefix(format!("{stem}."))
+            && !has_prefix(format!("{stem}_"))
+        {
+            return resolve_output_path(cfg, None, &candidate);
+        }
+        n += 1;
+    }
+}
+
+fn fresh_folder(cfg: &McpConfig, requested: Option<&str>, base: &str) -> anyhow::Result<PathBuf> {
+    fresh_dir(cfg, requested, 1, |n| {
+        if n == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}-{n}")
+        }
+    })
+}
+
+// Only the exact name counts for a folder: `Content_DLC` does not take `Content`.
+// An empty folder, such as one a failed call left behind, is used again.
+pub(super) fn fresh_dir(
+    cfg: &McpConfig,
+    requested: Option<&str>,
+    first: u64,
+    name: impl Fn(u64) -> String,
+) -> anyhow::Result<PathBuf> {
+    if requested.is_some() {
+        return resolve_output_path(cfg, requested, "");
+    }
+    let mut n = first;
+    loop {
+        let candidate = name(n);
+        let path = cfg.output_dir.join(&candidate);
+        let taken = match std::fs::symlink_metadata(&path) {
+            Ok(m) => !m.is_dir() || std::fs::read_dir(&path)?.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if !taken {
+            return resolve_output_path(cfg, None, &candidate);
+        }
+        n += 1;
+    }
+}
+
 pub(super) fn ok_text(text: impl Into<String>) -> Value {
     json!({
         "content": [{ "type": "text", "text": text.into() }],
@@ -576,7 +673,20 @@ fn format_run(out: RunOutput) -> Value {
         format!("exit code {}", out.status_code)
     };
     if out.status_code == 0 {
-        ok_text(body)
+        let mut content = vec![json!({"type":"text", "text":body})];
+        if !out.stdout.trim().is_empty() {
+            let warnings = out
+                .stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("warning:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !warnings.is_empty() {
+                content.push(json!({"type": "text", "text": warnings}));
+            }
+        }
+        json!({"content":content, "isError":false})
     } else if !out.stderr.trim().is_empty() && !out.stdout.trim().is_empty() {
         err_text(format!("{}\n{}", out.stdout.trim(), out.stderr.trim()))
     } else {
@@ -586,7 +696,7 @@ fn format_run(out: RunOutput) -> Value {
 
 pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError> {
     let no_ue = UeGlobalOpts::default();
-    let ue = UeGlobalOpts::from_args(&args);
+    let ue = cfg.ue.with_overrides(&args);
 
     match name {
         "unrealizer_games" => {
@@ -692,7 +802,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
         "unrealizer_script_extract" => {
             let pkg = req_str(&args, "package")?;
             let stem = file_stem_or(pkg, "scripts");
-            let out_path = match resolve_output_path(
+            let out_path = match fresh_folder(
                 cfg,
                 opt_str(&args, "output").as_deref(),
                 &format!("scripts/{stem}"),
@@ -712,7 +822,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
         "unrealizer_unpack" => {
             let container = req_str(&args, "container")?;
             let stem = file_stem_or(container, "unpacked");
-            let out_path = match resolve_output_path(
+            let out_path = match fresh_folder(
                 cfg,
                 opt_str(&args, "output").as_deref(),
                 &format!("unpacked/{stem}"),
@@ -736,7 +846,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
             for s in str_array(&args, "search") {
                 cmd.push(format!("--search={s}"));
             }
-            if opt_bool(&args, "strict") {
+            if opt_bool(&args, "strict")? {
                 cmd.push("--strict".into());
             }
             cmd.push("--".into());
@@ -745,7 +855,10 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
         }
         "unrealizer_port_ut2004" => {
             let source = req_str(&args, "source")?;
-            let compile = opt_bool(&args, "compile");
+            let compile = opt_bool(&args, "compile")?;
+            let strict = opt_bool(&args, "strict")?;
+            let no_auto_head = opt_bool(&args, "no_auto_head")?;
+            let precision = opt_bool(&args, "precision")?;
             if compile && !cfg.allow_install {
                 return Ok(err_text(
                     "compiling into a UT2004 install is disabled by default; start `unrealizer mcp --allow-install` to permit it",
@@ -754,14 +867,13 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
             let stem = opt_str(&args, "name")
                 .or_else(|| opt_str(&args, "asset"))
                 .unwrap_or_else(|| file_stem_or(source, "port"));
-            let out_path = match resolve_output_path(
-                cfg,
-                opt_str(&args, "output").as_deref(),
-                &format!("ut2004-ports/{stem}_{}", next_seq()),
-            ) {
-                Ok(p) => p,
-                Err(e) => return Ok(err_text(format!("{e:#}"))),
-            };
+            let out_path =
+                match fresh_dir(cfg, opt_str(&args, "output").as_deref(), next_seq(), |n| {
+                    format!("ut2004-ports/{stem}_{n}")
+                }) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(err_text(format!("{e:#}"))),
+                };
             let mut cmd = vec![
                 "--json".into(),
                 "port-ut2004".into(),
@@ -771,7 +883,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
             push_flag_str(&mut cmd, &args, "package", "--package");
             push_flag_str(&mut cmd, &args, "asset", "--asset");
             push_flag_str(&mut cmd, &args, "head", "--head");
-            if opt_bool(&args, "no_auto_head") {
+            if no_auto_head {
                 cmd.push("--no-auto-head".into());
             }
             push_flag_str(&mut cmd, &args, "name", "--name");
@@ -782,7 +894,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
                 cmd.push(format!("--anim-pkg={a}"));
             }
             push_flag_str(&mut cmd, &args, "ut2004", "--ut2004");
-            if opt_bool(&args, "precision") {
+            if precision {
                 cmd.push("--precision".into());
             }
             push_flag_str(&mut cmd, &args, "retarget_mode", "--retarget-mode");
@@ -800,7 +912,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
             if compile {
                 cmd.push("--compile".into());
             }
-            if opt_bool(&args, "strict") {
+            if strict {
                 cmd.push("--strict".into());
             }
             cmd.push("--".into());
@@ -830,18 +942,19 @@ fn handle_render(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
+    let transparent = opt_bool(args, "transparent")?;
+    let no_dof = opt_bool(args, "no_dof")?;
+    let cinematic_materials = strict_opt_bool(args, "cinematic_materials")?;
     let input = req_str(args, "input")?;
-    let include_image = args
-        .get("include_image")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let default_name = format!(
-        "renders/render-{}-{}.png",
-        file_stem_or(input, "mesh"),
-        next_seq()
-    );
-    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
-    {
+    let include_image = strict_opt_bool(args, "include_image")?.unwrap_or(true);
+    let stem = file_stem_or(input, "mesh");
+    let out_path = match fresh_output(
+        cfg,
+        opt_str(args, "output").as_deref(),
+        next_seq(),
+        true,
+        |n| format!("renders/render-{stem}-{n}.png"),
+    ) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -866,7 +979,7 @@ fn handle_render(
     push_flag_num(&mut cmd, args, "orbit", "--orbit");
     push_flag_num(&mut cmd, args, "focal", "--focal");
     push_flag_num(&mut cmd, args, "fstop", "--fstop");
-    if opt_bool(args, "no_dof") {
+    if no_dof {
         cmd.push("--no-dof".into());
     }
     push_flag_str(&mut cmd, args, "anim", "--anim");
@@ -877,14 +990,14 @@ fn handle_render(
     push_flag_str(&mut cmd, args, "look", "--look");
     push_flag_str(&mut cmd, args, "tonemap", "--tonemap");
     push_flag_num(&mut cmd, args, "bloom_threshold", "--bloom-threshold");
-    if let Some(enabled) = args.get("cinematic_materials").and_then(Value::as_bool) {
+    if let Some(enabled) = cinematic_materials {
         cmd.push(if enabled {
             "--cinematic-materials".into()
         } else {
             "--no-cinematic-materials".into()
         });
     }
-    if opt_bool(args, "transparent") {
+    if transparent {
         cmd.push("--transparent".into());
     }
     push_flag_str(&mut cmd, args, "title", "--title");
@@ -900,22 +1013,36 @@ fn handle_render(
         return Ok(format_run(out));
     }
 
-    let mut content = Vec::new();
-    if include_image {
-        match encode_png_content(&out_path) {
-            Ok(img) => content.push(img),
-            Err(e) => {
-                return Ok(err_text(format!(
-                    "render succeeded but PNG encode failed: {e:#}"
-                )))
-            }
-        }
+    let kind = if is_png(&out_path) { "PNG" } else { "image" };
+    Ok(render_reply(
+        &out_path,
+        include_image,
+        format!(
+            "Rendered {kind} to {}\n{}",
+            out_path.display(),
+            out.stderr.trim()
+        ),
+    ))
+}
+
+fn is_png(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+fn render_reply(path: &Path, include_image: bool, text: String) -> Value {
+    if !include_image {
+        return ok_text(text);
     }
-    content.push(json!({
-        "type": "text",
-        "text": format!("Rendered PNG to {}\n{}", out_path.display(), out.stderr.trim())
-    }));
-    Ok(json!({ "content": content, "isError": false }))
+    if !is_png(path) {
+        return ok_text(format!(
+            "{text}\nInline image omitted because the output is not a PNG."
+        ));
+    }
+    match encode_png_content(path) {
+        Ok(img) => json!({"content": [img, {"type":"text", "text":text}], "isError":false}),
+        Err(e) => err_text(format!("render succeeded but PNG encode failed: {e:#}")),
+    }
 }
 
 /// The shot file a movie tool works on: a path, or inline JSON written to a
@@ -960,21 +1087,19 @@ fn handle_movie_frame(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
+    let include_image = strict_opt_bool(args, "include_image")?.unwrap_or(true);
     let movie = match movie_input(args, cfg) {
         Ok(m) => m,
         Err(e) => return Ok(err_text(e)),
     };
-    let include_image = args
-        .get("include_image")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let default_name = format!(
-        "movies/frame-{}-{}.png",
-        file_stem_or(&movie, "movie"),
-        next_seq()
-    );
-    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
-    {
+    let stem = file_stem_or(&movie, "movie");
+    let out_path = match fresh_output(
+        cfg,
+        opt_str(args, "output").as_deref(),
+        next_seq(),
+        true,
+        |n| format!("movies/frame-{stem}-{n}.png"),
+    ) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -995,22 +1120,16 @@ fn handle_movie_frame(
     if out.timed_out || out.status_code != 0 {
         return Ok(format_run(out));
     }
-    let mut content = Vec::new();
-    if include_image {
-        match encode_png_content(&out_path) {
-            Ok(img) => content.push(img),
-            Err(e) => {
-                return Ok(err_text(format!(
-                    "frame rendered but PNG encode failed: {e:#}"
-                )))
-            }
-        }
-    }
-    content.push(json!({
-        "type": "text",
-        "text": format!("Rendered frame to {}\n{}\n{}", out_path.display(), out.stdout.trim(), out.stderr.trim())
-    }));
-    Ok(json!({ "content": content, "isError": false }))
+    Ok(render_reply(
+        &out_path,
+        include_image,
+        format!(
+            "Rendered frame to {}\n{}\n{}",
+            out_path.display(),
+            out.stdout.trim(),
+            out.stderr.trim()
+        ),
+    ))
 }
 
 fn handle_movie_render(
@@ -1018,17 +1137,19 @@ fn handle_movie_render(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
+    let draft = opt_bool(args, "draft")?;
     let movie = match movie_input(args, cfg) {
         Ok(m) => m,
         Err(e) => return Ok(err_text(e)),
     };
-    let default_name = format!(
-        "movies/{}-{}.mp4",
-        file_stem_or(&movie, "movie"),
-        next_seq()
-    );
-    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
-    {
+    let stem = file_stem_or(&movie, "movie");
+    let out_path = match fresh_output(
+        cfg,
+        opt_str(args, "output").as_deref(),
+        next_seq(),
+        true,
+        |n| format!("movies/{stem}-{n}.mp4"),
+    ) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -1037,7 +1158,7 @@ fn handle_movie_render(
         "render".into(),
         format!("--output={}", out_path.display()),
     ];
-    if opt_bool(args, "draft") {
+    if draft {
         cmd.push("--draft".into());
     }
     push_flag_num(&mut cmd, args, "width", "--width");
@@ -1059,19 +1180,17 @@ fn texture_output(
     all: bool,
 ) -> anyhow::Result<PathBuf> {
     let stem = file_stem_or(pkg, "texture");
-    let path = if requested.is_some() || all {
-        let default_name = format!("textures/{stem}");
-        resolve_output_path(cfg, requested, &default_name)?
+    let path = if all {
+        fresh_folder(cfg, requested, &format!("textures/{stem}"))?
     } else {
-        let mut n = next_seq();
-        loop {
-            let candidate = resolve_output_path(cfg, None, &format!("textures/{stem}-{n}.png"))?;
-            if !candidate.exists() {
-                break candidate;
-            }
-            n = next_seq().max(n + 1);
-        }
+        fresh_output(cfg, requested, next_seq(), true, |n| {
+            format!("textures/{stem}-{n}.png")
+        })?
     };
+    create_output_parent(path)
+}
+
+fn create_output_parent(path: PathBuf) -> anyhow::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1084,11 +1203,8 @@ fn handle_export_texture(
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
     let pkg = req_str(args, "package")?;
-    let all = opt_bool(args, "all");
-    let include_image = args
-        .get("include_image")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let all = opt_bool(args, "all")?;
+    let include_image = strict_opt_bool(args, "include_image")?.unwrap_or(true);
     let out_path = match texture_output(cfg, opt_str(args, "output").as_deref(), pkg, all) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
@@ -1114,20 +1230,24 @@ fn handle_export_texture(
     if out.timed_out || out.status_code != 0 {
         return Ok(format_run(out));
     }
+    Ok(texture_reply(
+        &out_path,
+        !all && include_image,
+        out.stdout.trim(),
+    ))
+}
+
+fn texture_reply(path: &Path, include_image: bool, report: &str) -> Value {
     let mut content = Vec::new();
-    let is_png = out_path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if !all && include_image && is_png && out_path.is_file() {
-        if let Ok(img) = encode_png_content(&out_path) {
-            content.push(img);
+    let mut text = format!("Exported texture output to {}\n{report}", path.display());
+    if include_image && is_png(path) {
+        match encode_png_content(path) {
+            Ok(img) => content.push(img),
+            Err(e) => text.push_str(&format!("\nInline image omitted: {e:#}")),
         }
     }
-    content.push(json!({
-        "type": "text",
-        "text": format!("Exported texture output to {}\n{}", out_path.display(), out.stdout.trim())
-    }));
-    Ok(json!({ "content": content, "isError": false }))
+    content.push(json!({"type":"text", "text":text}));
+    json!({ "content": content, "isError": false })
 }
 
 fn handle_export_mesh(
@@ -1194,6 +1314,18 @@ fn prepare_mesh_output(cfg: &McpConfig, output: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn convert_output(
+    cfg: &McpConfig,
+    requested: Option<&str>,
+    stem: &str,
+    to: &str,
+) -> anyhow::Result<PathBuf> {
+    let path = fresh_dir(cfg, requested, next_seq(), |n| {
+        format!("converted/{stem}_{to}_{n}")
+    })?;
+    create_output_parent(path)
+}
+
 fn handle_convert(
     args: &Value,
     ue: &UeGlobalOpts,
@@ -1207,9 +1339,7 @@ fn handle_convert(
         )));
     }
     let stem = file_stem_or(source, "asset");
-    let default_name = format!("converted/{stem}_{to}_{}", next_seq());
-    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
-    {
+    let out_path = match convert_output(cfg, opt_str(args, "output").as_deref(), &stem, &to) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -1273,11 +1403,16 @@ fn handle_export_sound(
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
     let pkg = req_str(args, "package")?;
-    let all = opt_bool(args, "all");
-    let wav = opt_bool(args, "wav");
-    let default_name = default_sound_output_name(pkg, all, wav, next_seq());
-    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
-    {
+    let all = opt_bool(args, "all")?;
+    let wav = opt_bool(args, "wav")?;
+    let requested = opt_str(args, "output");
+    let name = |n| default_sound_output_name(pkg, all, wav, n);
+    // `all` writes a folder; one sound is a file, with or without its extension.
+    let out_path = match if all {
+        fresh_dir(cfg, requested.as_deref(), next_seq(), name)
+    } else {
+        fresh_output(cfg, requested.as_deref(), next_seq(), wav, name)
+    } {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -1342,9 +1477,10 @@ fn handle_mix(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
+    let render_preview = opt_bool(args, "render_preview")?;
     let install = opt_str(args, "install");
-    let overwrite = opt_bool(args, "overwrite");
-    let compile = opt_bool(args, "compile");
+    let overwrite = opt_bool(args, "overwrite")?;
+    let compile = opt_bool(args, "compile")?;
     if (install.is_some() || overwrite || compile) && !cfg.allow_install {
         return Ok(err_text(
             "installing or compiling mixes into game/UE5 folders is disabled by default; start `unrealizer mcp --allow-install` to permit it",
@@ -1390,51 +1526,74 @@ fn handle_mix(
     cmd.push("--".into());
     cmd.push(recipe_path.display().to_string());
 
-    let out = match run_unrealizer(&cmd, ue, cfg) {
+    let out = run_unrealizer(&cmd, ue, cfg);
+    let failed = out
+        .as_ref()
+        .map_or(true, |o| o.timed_out || o.status_code != 0);
+    // `remove_dir` only removes a reserved folder that nothing was written to.
+    if failed && opt_str(args, "output").is_none() {
+        let _ = std::fs::remove_dir(&out_path);
+    }
+    let out = match out {
+        Ok(o) if failed => return Ok(format_run(o)),
         Ok(o) => o,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
-    if out.timed_out || out.status_code != 0 {
-        return Ok(format_run(out));
-    }
 
-    let mut content = Vec::new();
-    if opt_bool(args, "render_preview") {
-        if let Some(gltf) = find_first_gltf(&out_path) {
-            let preview_png = out_path.join("preview.png");
-            let mut rcmd = vec![
-                "render".into(),
-                format!("--output={}", preview_png.display()),
-            ];
-            push_flag_str(&mut rcmd, args, "preview_shot", "--shot");
-            push_flag_str(&mut rcmd, args, "preview_style", "--style");
-            rcmd.push("--".into());
-            rcmd.push(gltf.display().to_string());
-            if let Ok(rout) = run_unrealizer(&rcmd, ue, cfg) {
-                if rout.status_code == 0 && !rout.timed_out {
-                    if let Ok(img) = encode_png_content(&preview_png) {
-                        content.push(img);
-                    }
-                }
-            }
-        }
-    }
-    content.push(json!({
-        "type": "text",
-        "text": out.stdout.trim()
-    }));
-    Ok(json!({ "content": content, "isError": false }))
+    let preview = render_preview.then(|| {
+        let gltf = newest_gltf(&out_path).ok_or_else(|| anyhow::anyhow!("no glTF file found"))?;
+        let preview_png = out_path.join("preview.png");
+        let mut rcmd = vec![
+            "render".into(),
+            format!("--output={}", preview_png.display()),
+        ];
+        push_flag_str(&mut rcmd, args, "preview_shot", "--shot");
+        push_flag_str(&mut rcmd, args, "preview_style", "--style");
+        rcmd.push("--".into());
+        rcmd.push(gltf.display().to_string());
+        preview_image(run_unrealizer(&rcmd, ue, cfg)?, &preview_png)
+    });
+    Ok(mix_reply(out.stdout.trim(), preview))
 }
 
-fn find_first_gltf(dir: &Path) -> Option<PathBuf> {
+fn preview_image(out: RunOutput, path: &Path) -> anyhow::Result<Value> {
+    if out.timed_out {
+        anyhow::bail!("render timed out");
+    }
+    if out.status_code != 0 {
+        anyhow::bail!(
+            "render exited with code {}: {} {}",
+            out.status_code,
+            out.stderr.trim(),
+            out.stdout.trim()
+        );
+    }
+    encode_png_content(path)
+}
+
+fn mix_reply(report: &str, preview: Option<anyhow::Result<Value>>) -> Value {
+    let mut content = vec![json!({"type":"text", "text":report})];
+    match preview {
+        Some(Ok(image)) => content.insert(0, image),
+        Some(Err(e)) => {
+            content.push(json!({"type":"text", "text":format!("Mix preview failed: {e:#}")}))
+        }
+        None => {}
+    }
+    json!({ "content": content, "isError": false })
+}
+
+fn newest_gltf(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| {
+        .filter(|p| {
             p.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
+                && p.is_file()
         })
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
 fn handle_recipe_check(
@@ -1470,16 +1629,25 @@ fn handle_build_map(
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
     let starter = opt_str(args, "starter");
+    let project_json = opt_json(args, "project_json");
+    let project_path = opt_str(args, "project_path");
+    let sources = [
+        starter.is_some(),
+        project_json.is_some(),
+        project_path.is_some(),
+    ];
+    if sources.into_iter().filter(|&set| set).count() != 1 {
+        return Err(ToolDispatchError::InvalidParams(
+            "provide exactly one of `starter`, `project_path`, or `project_json`".into(),
+        ));
+    }
     if let Some(s) = &starter {
         if let Err(msg) = validate_safe_map_name(s) {
             return Ok(err_text(msg));
         }
     }
     let mut validated_name: Option<String> = starter.clone();
-    let project_path: Option<PathBuf> = match (
-        opt_json(args, "project_json"),
-        opt_str(args, "project_path"),
-    ) {
+    let project_path: Option<PathBuf> = match (project_json, project_path) {
         (Some(val), _) => {
             if let Some(name) = val.get("name").and_then(Value::as_str) {
                 if let Err(msg) = validate_safe_map_name(name) {
@@ -1507,18 +1675,11 @@ fn handle_build_map(
         }
         (None, None) => None,
     };
-    if starter.is_none() && project_path.is_none() {
-        return Err(ToolDispatchError::InvalidParams(
-            "provide `starter`, `project_path`, or `project_json`".into(),
-        ));
-    }
 
     let default_stem = validated_name.as_deref().unwrap_or("map");
-    let out_path = match resolve_output_path(
-        cfg,
-        opt_str(args, "output").as_deref(),
-        &format!("maps/{default_stem}-{}", next_seq()),
-    ) {
+    let out_path = match fresh_dir(cfg, opt_str(args, "output").as_deref(), next_seq(), |n| {
+        format!("maps/{default_stem}-{n}")
+    }) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -1548,6 +1709,7 @@ fn handle_print(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
+    let list_anims = opt_bool(args, "list_anims")?;
     let input: PathBuf = match (opt_json(args, "recipe_json"), opt_str(args, "input")) {
         (Some(val), _) => match write_temp_json(cfg, "print-recipe", val) {
             Ok(p) => p,
@@ -1561,7 +1723,6 @@ fn handle_print(
         }
     };
 
-    let list_anims = opt_bool(args, "list_anims");
     let mut cmd = vec!["--json".into(), "print".into()];
     push_flag_str(&mut cmd, args, "asset", "--asset");
     for skin in str_array(args, "skins") {
@@ -1624,13 +1785,12 @@ fn handle_batch(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
+    let check = opt_bool(args, "check")?;
     let dir = req_str(args, "dir")?;
     let stem = file_stem_or(dir, "batch");
-    let out_path = match resolve_output_path(
-        cfg,
-        opt_str(args, "output").as_deref(),
-        &format!("batch/{stem}-{}", next_seq()),
-    ) {
+    let out_path = match fresh_dir(cfg, opt_str(args, "output").as_deref(), next_seq(), |n| {
+        format!("batch/{stem}-{n}")
+    }) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -1639,7 +1799,7 @@ fn handle_batch(
         "batch".into(),
         format!("--output={}", out_path.display()),
     ];
-    if opt_bool(args, "check") {
+    if check {
         cmd.push("--check".into());
     }
     for s in str_array(args, "search") {
@@ -1661,11 +1821,171 @@ mod tests {
             std::env::temp_dir().join(format!("unrealizer-mcp-{label}-{}", std::process::id()));
         std::fs::create_dir(&output_dir).unwrap();
         McpConfig {
+            ue: Default::default(),
             output_dir,
             allow_write_anywhere: false,
             allow_install: false,
             timeout: std::time::Duration::from_secs(5),
         }
+    }
+
+    #[test]
+    fn texture_folders_keep_same_stem_exports_separate() {
+        let cfg = output_config("texture-all");
+        let first = texture_output(&cfg, None, "A/Shared.utx", true).unwrap();
+        assert_eq!(first, cfg.output_dir.join("textures/Shared"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::write(first.join("Logo.png"), b"first").unwrap();
+        let second = texture_output(&cfg, None, "B/Shared.utx", true).unwrap();
+        assert_eq!(second, cfg.output_dir.join("textures/Shared-2"));
+        assert_eq!(std::fs::read(first.join("Logo.png")).unwrap(), b"first");
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn texture_defaults_skip_orphaned_faces_and_layers() {
+        let cfg = output_config("faces");
+        let dir = cfg.output_dir.join("textures");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Sky-1_face1.png"), b"face").unwrap();
+        std::fs::write(dir.join("Sky-2_layer1.png"), b"layer").unwrap();
+        let path = fresh_output(&cfg, None, 1, true, |n| format!("textures/Sky-{n}.png")).unwrap();
+        assert_eq!(path, dir.join("Sky-3.png"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+            let next =
+                fresh_output(&cfg, None, 3, true, |n| format!("textures/Sky-{n}.png")).unwrap();
+            assert_eq!(next, dir.join("Sky-4.png"));
+        }
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn mix_preview_uses_newest_gltf() {
+        let cfg = output_config("preview");
+        let dir = &cfg.output_dir;
+        for name in ["First.gltf", "Second.gltf"] {
+            std::fs::write(dir.join(name), b"mesh").unwrap();
+        }
+        let mut files = std::fs::read_dir(dir).unwrap();
+        let old = files.next().unwrap().unwrap().path();
+        let new = files.next().unwrap().unwrap().path();
+        std::fs::File::options()
+            .write(true)
+            .open(old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        assert_eq!(newest_gltf(dir), Some(new));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn render_movie_and_sound_defaults_skip_old_files() {
+        let cfg = output_config("media");
+        for (base, ext, saved) in [
+            ("renders/render-Hero-", ".png", ".png"),
+            ("movies/frame-Test.movie-", ".png", ".png"),
+            ("movies/Test.movie-", ".mp4", ".mp4"),
+            ("sounds/Track_", ".wav", ".wav"),
+            ("sounds/Raw_", "", ".opus"),
+        ] {
+            let old = cfg.output_dir.join(format!("{base}1{saved}"));
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::fs::write(&old, b"keep").unwrap();
+            let path = fresh_output(&cfg, None, 1, !ext.is_empty(), |n| {
+                format!("{base}{n}{ext}")
+            })
+            .unwrap();
+            assert_eq!(path, cfg.output_dir.join(format!("{base}2{ext}")));
+            assert_eq!(std::fs::read(old).unwrap(), b"keep");
+        }
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn default_folders_keep_the_plain_name_until_it_is_used() {
+        let cfg = output_config("plain-folder");
+        let base = "unpacked/Content";
+        let plain = cfg.output_dir.join(base);
+        for other in ["Content_DLC", "Content.v2", "Content-old"] {
+            std::fs::create_dir_all(cfg.output_dir.join("unpacked").join(other)).unwrap();
+        }
+        assert_eq!(fresh_folder(&cfg, None, base).unwrap(), plain);
+        // A failed call can leave an empty folder; it must not use up the name.
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(fresh_folder(&cfg, None, base).unwrap(), plain);
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn default_build_folders_skip_previous_sessions() {
+        let cfg = output_config("builds");
+        for base in [
+            "maps/DM-Arena-",
+            "converted/A_gltf_",
+            "ut2004-ports/A_",
+            "viewer-export-",
+        ] {
+            let old = cfg.output_dir.join(format!("{base}1"));
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("old.txt"), b"old").unwrap();
+            let path = fresh_dir(&cfg, None, 1, |n| format!("{base}{n}")).unwrap();
+            assert_eq!(path, cfg.output_dir.join(format!("{base}2")));
+        }
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn script_defaults_keep_existing_classes() {
+        let cfg = output_config("scripts");
+        let old = cfg.output_dir.join("scripts/Engine/Engine/Classes");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Actor.uc"), b"original").unwrap();
+        let path = fresh_folder(&cfg, None, "scripts/Engine").unwrap();
+        assert_eq!(path, cfg.output_dir.join("scripts/Engine-2"));
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn batch_defaults_exclude_stale_outputs() {
+        let cfg = output_config("batch-exports");
+        let old = cfg.output_dir.join("batch/Game-1");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("removed.png"), b"old").unwrap();
+        let path = fresh_dir(&cfg, None, 1, |n| format!("batch/Game-{n}")).unwrap();
+        assert_eq!(path, cfg.output_dir.join("batch/Game-2"));
+        assert!(!path.join("removed.png").exists());
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn unpack_defaults_skip_existing_folders_but_allow_explicit_reuse() {
+        let cfg = output_config("unpack");
+        let base = "unpacked/Content";
+        let old = cfg.output_dir.join(base);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Logo.uasset"), b"old").unwrap();
+        assert_eq!(
+            fresh_folder(&cfg, None, base).unwrap(),
+            cfg.output_dir.join("unpacked/Content-2")
+        );
+        assert_eq!(fresh_folder(&cfg, Some(base), base).unwrap(), old);
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn ue45_conversion_creates_output_parent() {
+        let cfg = output_config("ue45");
+        let mut pkg = unrealizer_core::convert::write::ConvertedPackage::new("ue45", "A.utx");
+        pkg.body_bytes = b"test".to_vec();
+        for output in [None, Some("nested/A.uasset")] {
+            let path = convert_output(&cfg, output, "A", "ue45").unwrap();
+            pkg.write_to(&path).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"test");
+        }
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
     }
 
     #[test]
@@ -1689,10 +2009,160 @@ mod tests {
 
         let mix = numbered_output(&cfg, None, NumberedOutput::Mix).unwrap();
         assert_eq!(mix, cfg.output_dir.join("mixes/mix-2"));
-        assert!(find_first_gltf(&mix).is_none());
+        assert!(newest_gltf(&mix).is_none());
         let model = numbered_output(&cfg, None, NumberedOutput::Print).unwrap();
         assert_eq!(model, cfg.output_dir.join("print/model-2.3mf"));
         assert_eq!(std::fs::read(old_print).unwrap(), b"old");
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn render_tools_advertise_writes() {
+        // Each writes a new file or folder per call when `output` is omitted.
+        let tools = list_tools();
+        for name in [
+            "render",
+            "movie_frame",
+            "movie_render",
+            "export_texture",
+            "convert",
+            "export_sound",
+            "mix",
+            "build_map",
+            "print",
+            "batch",
+            "script_extract",
+            "unpack",
+            "port_ut2004",
+        ] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == format!("unrealizer_{name}"))
+                .unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{name}");
+            assert_eq!(tool["annotations"]["idempotentHint"], false, "{name}");
+        }
+    }
+
+    #[test]
+    fn invalid_flags_are_rejected_before_writing() {
+        let cfg = output_config("bad-bool");
+        for bad in [json!("true"), json!(1), json!([])] {
+            for (name, args) in [
+                ("unrealizer_batch", json!({"dir":"Game","check":bad})),
+                (
+                    "unrealizer_verify_ut2004",
+                    json!({"package":"A.u","strict":bad}),
+                ),
+                (
+                    "unrealizer_print",
+                    json!({"recipe_json":{},"list_anims":bad}),
+                ),
+            ] {
+                assert!(matches!(
+                    call_tool(name, args, &cfg),
+                    Err(ToolDispatchError::InvalidParams(_))
+                ));
+            }
+        }
+        assert!(opt_bool(&json!({"check":true}), "check").unwrap());
+        assert!(!opt_bool(&json!({}), "check").unwrap());
+        assert!(!opt_bool(&json!({"check":null}), "check").unwrap());
+        assert!(cfg.output_dir.read_dir().unwrap().next().is_none());
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn conflicting_map_inputs_are_rejected_before_staging() {
+        let cfg = output_config("conflicts");
+        for args in [
+            json!({"starter":"A", "project_path":"B.json"}),
+            json!({"starter":"A", "project_json":{}}),
+            json!({"project_path":"B.json", "project_json":{}}),
+            json!({"starter":"A", "project_path":"B.json", "project_json":{}}),
+        ] {
+            assert!(matches!(
+                call_tool("unrealizer_build_map", args, &cfg),
+                Err(ToolDispatchError::InvalidParams(_))
+            ));
+        }
+        assert!(cfg.output_dir.read_dir().unwrap().next().is_none());
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn successful_json_keeps_warnings_separate() {
+        let reply = format_run(RunOutput {
+            status_code: 0,
+            timed_out: false,
+            stdout: r#"{"ok":true}"#.into(),
+            stderr: "progress\nwarning: --anim ignored\n".into(),
+        });
+        assert_eq!(reply["isError"], false);
+        assert_eq!(reply["content"][0]["text"], r#"{"ok":true}"#);
+        assert_eq!(reply["content"][1]["text"], "warning: --anim ignored");
+    }
+
+    #[test]
+    fn preview_failures_keep_mix_report_and_reason() {
+        let cfg = output_config("failed-preview");
+        let render = |status_code, timed_out| {
+            preview_image(
+                RunOutput {
+                    status_code,
+                    timed_out,
+                    stdout: String::new(),
+                    stderr: "bad destination".into(),
+                },
+                &cfg.output_dir.join("missing.png"),
+            )
+        };
+        for (result, reason) in [
+            (Err(anyhow::anyhow!("spawn failed")), "spawn failed"),
+            (render(1, false), "bad destination"),
+            (render(-1, true), "timed out"),
+            (render(0, false), "missing.png"),
+        ] {
+            let reply = mix_reply("report", Some(result));
+            assert_eq!(reply["isError"], false);
+            assert_eq!(reply["content"][0]["text"], "report");
+            let note = reply["content"][1]["text"].as_str().unwrap();
+            assert!(note.contains("preview failed") && note.contains(reason));
+        }
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_texture_reports_saved_path_and_cap() {
+        let cfg = output_config("large-png");
+        let path = cfg.output_dir.join("large.png");
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        let reply = texture_reply(&path, true, "saved");
+        assert_eq!(reply["isError"], false);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("large.png") && text.contains("byte cap"));
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn non_png_render_omits_inline_image() {
+        let cfg = output_config("tga");
+        let path = cfg.output_dir.join("shot.tga");
+        std::fs::write(&path, [0u8; 18]).unwrap();
+        let reply = render_reply(&path, true, "saved".into());
+        assert_eq!(reply["isError"], false);
+        assert_eq!(reply["content"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["content"][0]["type"], "text");
+        assert!(reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("omitted"));
+        assert_eq!(std::fs::read(path).unwrap(), [0; 18]);
         std::fs::remove_dir_all(cfg.output_dir).unwrap();
     }
 
@@ -1741,6 +2211,7 @@ mod tests {
         assert!(props.contains_key("max_bones"));
 
         let cfg = McpConfig {
+            ue: Default::default(),
             output_dir: std::env::temp_dir().join("unrealizer-mcp-convert-test"),
             allow_write_anywhere: false,
             allow_install: false,

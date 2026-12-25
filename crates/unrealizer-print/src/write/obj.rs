@@ -4,33 +4,75 @@
 //! expect.
 
 use std::fmt::Write as _;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use unrealizer_core::files::OutputGuard;
 
 use crate::color::{palette, ColorMode};
 use crate::PrintJob;
 
-use super::file_stem;
+use super::{file_stem, save};
 
-pub fn write(job: &PrintJob, path: &Path, color: ColorMode) -> anyhow::Result<Vec<PathBuf>> {
+/// First line of our `.mtl`: only files with it are replaced.
+const HEADER: &str = "# Unrealizer 3D print export";
+
+/// Name for the `.mtl` and the texture folder: the OBJ's own, unless files
+/// under that name are not from an earlier export.
+fn sidecar_stem(path: &Path, textures: &[String]) -> anyhow::Result<String> {
     let stem = file_stem(path);
+    for name in [stem.clone(), format!("{stem}_print")] {
+        let free = match std::fs::read(path.with_file_name(format!("{name}.mtl"))) {
+            Ok(old) => old.starts_with(HEADER.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => textures
+                .iter()
+                .all(|t| !path.with_file_name(format!("{name}_textures/{t}")).exists()),
+            Err(_) => false,
+        };
+        if free {
+            return Ok(name);
+        }
+    }
+    anyhow::bail!("refusing to overwrite {stem}_print.mtl and its textures; choose another name")
+}
+
+pub fn write(
+    job: &PrintJob,
+    path: &Path,
+    color: ColorMode,
+    guard: &mut OutputGuard,
+) -> anyhow::Result<Vec<PathBuf>> {
+    // Remeshed solids carry baked colours, not UVs: keep 16 shades.
+    let use_palette = match color {
+        ColorMode::Palette(n) => Some(n),
+        ColorMode::Texture if job.parts.iter().any(|p| p.mesh.has_colors()) => Some(16),
+        _ => None,
+    };
+    let textured_materials = job
+        .materials
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.texture.is_some())
+        .map(|(i, _)| format!("mat_{i}.png"));
+    let textures: Vec<String> = match (color, use_palette) {
+        (ColorMode::Texture, None) => textured_materials.collect(),
+        _ => Vec::new(),
+    };
+    let stem = if color == ColorMode::None {
+        file_stem(path)
+    } else {
+        sidecar_stem(path, &textures)?
+    };
     let mtl_name = format!("{stem}.mtl");
-    let mut written = Vec::new();
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut obj = String::new();
-    let mut mtl = String::new();
+    let mut mtl = format!("{HEADER}\n");
     let _ = writeln!(obj, "# Unrealizer 3D print export (mm, Z up)");
     if color != ColorMode::None {
         let _ = writeln!(obj, "mtllib {mtl_name}");
     }
 
     // Decide each triangle's material name.
-    let use_palette = match color {
-        ColorMode::Palette(n) => Some(n),
-        // Remeshed solids carry baked colours, not UVs: keep 16 shades.
-        ColorMode::Texture if job.parts.iter().any(|p| p.mesh.has_colors()) => Some(16),
-        _ => None,
-    };
     let mut pal_idx: Vec<Vec<u8>> = Vec::new();
     if let Some(n) = use_palette {
         let mut all = crate::model::Mesh::default();
@@ -61,15 +103,11 @@ pub fn write(job: &PrintJob, path: &Path, color: ColorMode) -> anyhow::Result<Ve
             let _ = writeln!(mtl, "newmtl mat_{i}\nKd {} {} {}", c[0], c[1], c[2]);
             if let Some(img) = &m.texture {
                 let rel = format!("{tex_dir}/mat_{i}.png");
-                let dest = path.with_file_name(&rel);
-                if let Some(d) = dest.parent() {
-                    std::fs::create_dir_all(d)?;
-                }
+                let mut png = Vec::new();
                 image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
                     .ok_or_else(|| anyhow::anyhow!("bad texture size for {}", m.name))?
-                    .save(&dest)
-                    .with_context(|| format!("failed to write {}", dest.display()))?;
-                written.push(dest);
+                    .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+                files.push((path.with_file_name(&rel), png));
                 let _ = writeln!(mtl, "map_Kd {rel}");
             }
             mtl.push('\n');
@@ -139,12 +177,24 @@ pub fn write(job: &PrintJob, path: &Path, color: ColorMode) -> anyhow::Result<Ve
             vt_base += mesh.uvs.len() * 3;
         }
     }
-    std::fs::write(path, obj).with_context(|| format!("failed to write {}", path.display()))?;
-    written.insert(0, path.to_path_buf());
     if color != ColorMode::None {
-        let mtl_path = path.with_file_name(&mtl_name);
-        std::fs::write(&mtl_path, mtl)?;
-        written.insert(1, mtl_path);
+        files.push((path.with_file_name(&mtl_name), mtl.into_bytes()));
     }
+    files.push((path.to_path_buf(), obj.into_bytes()));
+    for (file, _) in &files {
+        guard.export(file)?;
+    }
+    // The OBJ goes last, so a failure leaves the old one.
+    for (file, bytes) in &files {
+        if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        save(file, bytes)?;
+    }
+    // Report the OBJ first, then its materials, then the textures.
+    let mut written: Vec<PathBuf> = files.into_iter().map(|(file, _)| file).collect();
+    let tail = if color == ColorMode::None { 1 } else { 2 };
+    written.rotate_right(tail);
+    written[..tail].reverse();
     Ok(written)
 }

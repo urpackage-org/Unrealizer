@@ -416,19 +416,12 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         let object_name = &entry.object_name;
 
         let class_import_idx = class_index(class_name).unwrap_or(0);
-        let super_name = match class_name.as_str() {
-            "Texture2D" => "Texture",
-            "Material" => "MaterialInterface",
-            other => other,
-        };
-        let super_import_idx = class_index(super_name).unwrap_or(class_import_idx);
-
         let class_raw = -class_import_idx - 1;
-        let super_raw = -super_import_idx - 1;
+        let super_raw = 0; // Instances have no SuperIndex.
         let archetype_raw = 0;
         let outer_raw = 0;
         let object_name_idx = name_to_idx.get(object_name).copied().unwrap_or(0);
-        let flags: u64 = 0x40;
+        let flags: u64 = 0x3; // RF_Public | RF_Standalone
         let serial_size = payloads[i].len() as i64;
 
         serial_offset_positions.push(write_export_entry(
@@ -496,6 +489,11 @@ pub fn materialize_texture(
     source_path: impl Into<String>,
     texture: &IrTexture,
 ) -> Result<ConvertedPackage> {
+    if texture.kind != crate::ir::texture::TextureKind::Tex2D || texture.layer_count() > 1 {
+        return Err(crate::error::ParseError::Unsupported(
+            "the cooked Texture2D writer cannot preserve cube faces or array layers".into(),
+        ));
+    }
     let source_path: String = source_path.into();
     let mut pkg = ConvertedPackage::new("ue45", &source_path);
     pkg.note(
@@ -611,6 +609,31 @@ mod tests {
             parsed.exports[0].class,
             crate::package::ObjectRef::Import(0)
         );
+    }
+
+    #[test]
+    fn saved_texture_is_a_public_standalone_instance() {
+        let mut t = IrTexture::new("Pixel");
+        t.push_mip(crate::ir::texture::IrTextureMip::new(1, 1, vec![255; 4]).unwrap())
+            .unwrap();
+        let pkg = write_texture("src.utx", &t).unwrap();
+        let parsed = crate::package::Package::parse(&pkg.body_bytes).unwrap();
+        assert!(parsed.exports[0].super_field.is_null());
+        assert_eq!(parsed.exports[0].flags, 3);
+    }
+
+    #[test]
+    fn layered_textures_are_not_flattened() {
+        use crate::ir::texture::{IrTextureMip, TextureKind};
+        for kind in [TextureKind::Array2D, TextureKind::Cube] {
+            let mut t = IrTexture::new("Layers");
+            t.kind = kind;
+            for i in 0..6 {
+                t.push_layer(vec![IrTextureMip::new(1, 1, vec![i; 4]).unwrap()])
+                    .unwrap();
+            }
+            assert!(write_texture("src.uasset", &t).is_err());
+        }
     }
 
     #[test]

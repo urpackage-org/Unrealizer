@@ -9,9 +9,9 @@ use crate::error::{ParseError, Result};
 use crate::ir::{IrBone, IrSkeletalMesh, IrSkeleton};
 
 use super::procrustes::{
-    closest_pt_3d_tri, closest_pt_uv_tri, detect_legacy_unreal_convention, eval_fk_with_convention,
-    fit_rigid_horn_opt, fit_rotation_horn_pinned, fit_similarity_horn_opt, mat3_mul, mat3_mul_vec,
-    mat3_transpose, skin_deltas, Mat3, Transform3, MAT3_IDENTITY,
+    closest_pt_3d_tri, closest_pt_uv_tri, eval_fk, fit_rigid_horn_opt, fit_rotation_horn_pinned,
+    fit_similarity_horn_opt, mat3_mul, mat3_mul_vec, mat3_transpose, skin_deltas, Mat3, Transform3,
+    MAT3_IDENTITY,
 };
 use super::weld::{bounds, dist3, ranked_canonical_frames, WeldedMesh};
 use super::VertexToSkeletalOptions;
@@ -26,7 +26,7 @@ pub struct RefOracleData {
     pub oracle_joints_pc: Vec<[f32; 3]>,
     /// Initial transferred weights per welded vertex (before SSDR refinement).
     pub oracle_weights: Vec<Vec<(usize, f32)>>,
-    /// True when PC and reference share the UV texture atlas (`median_uv_distance < 0.035`).
+    /// True when the reference has UV area and `median_uv_distance < 0.035`.
     pub shared_uv_atlas: bool,
     /// Median nearest-UV distance across welded vertices.
     pub median_uv_distance: f32,
@@ -85,10 +85,31 @@ pub(crate) fn transfer_oracle_correspondence(
         });
     }
     validate_skeleton_acyclic(&ref_rig.skeleton)?;
+    for bone in &ref_rig.skeleton.bones {
+        if !bone.bind_translation.into_iter().all(f32::is_finite)
+            || !bone.bind_rotation.into_iter().all(f32::is_finite)
+        {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!(
+                    "reference bone {} has a non-finite bind transform",
+                    bone.name
+                ),
+            });
+        }
+    }
+    let mut ref_pts = Vec::with_capacity(n_ref);
+    for (i, v) in ref_rig.vertices.iter().enumerate() {
+        if !v.position.into_iter().all(f32::is_finite) {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!("reference vertex {i} has a non-finite position"),
+            });
+        }
+        ref_pts.push(v.position);
+    }
 
-    let legacy_unreal = detect_legacy_unreal_convention(ref_rig);
-    let ref_bind = eval_fk_with_convention(&ref_rig.skeleton, None, legacy_unreal);
-    let ref_pts: Vec<[f32; 3]> = ref_rig.vertices.iter().map(|v| v.position).collect();
+    let ref_bind = eval_fk(&ref_rig.skeleton, None);
     let (ref_lo, ref_hi) = bounds(&ref_pts);
     let ref_h = (ref_hi[2] - ref_lo[2]).max(1e-4);
 
@@ -168,7 +189,13 @@ pub(crate) fn transfer_oracle_correspondence(
         .get(coarse_duvs.len() / 2)
         .copied()
         .unwrap_or(1.0);
-    let direct_uv_ok = coarse_med_duv < 0.035 && !all_ref_tris.is_empty();
+    // Blank UVs can match perfectly without identifying a point on the surface.
+    let has_uv_area = all_ref_tris.iter().any(|tri| {
+        let [a, b, c] = tri.map(|i| ref_rig.vertices[i].uv.map(f64::from));
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        area.is_finite() && area != 0.0
+    });
+    let direct_uv_ok = coarse_med_duv < 0.035 && has_uv_area;
 
     // Candidate upright frames from `welded`.
     let ranked = ranked_canonical_frames(welded);
@@ -327,7 +354,7 @@ pub(crate) fn transfer_oracle_correspondence(
         .get(mapped_duvs.len() / 2)
         .copied()
         .unwrap_or(1.0);
-    let shared_uv_atlas = median_uv_distance < 0.035 && !all_ref_tris.is_empty();
+    let shared_uv_atlas = median_uv_distance < 0.035 && has_uv_area;
 
     // Refine global similarity alignment (s, R, t) via trimmed similarity Horn Procrustes.
     for _ in 0..3 {
@@ -541,7 +568,7 @@ pub(crate) fn transfer_oracle_correspondence(
         }
         let raw_dom = raw_bone_w
             .into_iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
             .map(|(b, _)| b)
             .unwrap_or(0);
 
@@ -1348,12 +1375,14 @@ pub(crate) fn classify_bone_sides(skeleton: &IrSkeleton) -> Vec<i8> {
             if nl.contains(" l ")
                 || nl.contains("_l_")
                 || nl.starts_with("l_")
+                || nl.ends_with("_l")
                 || nl.contains("left")
             {
                 -1
             } else if nl.contains(" r ")
                 || nl.contains("_r_")
                 || nl.starts_with("r_")
+                || nl.ends_with("_r")
                 || nl.contains("right")
             {
                 1

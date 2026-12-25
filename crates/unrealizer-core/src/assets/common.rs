@@ -538,6 +538,12 @@ pub struct Ue12Property {
 }
 
 impl Ue12Property {
+    /// Native Color properties store BGRA bytes.
+    pub(crate) fn as_color(&self) -> Option<[u8; 4]> {
+        let b = self.value.get(..4)?;
+        Some([b[2], b[1], b[0], b[3]])
+    }
+
     pub fn as_f32(&self) -> Option<f32> {
         Some(f32::from_le_bytes(self.value.get(..4)?.try_into().ok()?))
     }
@@ -590,6 +596,18 @@ pub(crate) fn is_ut2003_prerelease(pkg: &Package) -> bool {
     pkg.header.version < 120 && pkg.header.licensee_version == 25
 }
 
+fn tagged_structs(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue2
+        && pkg.header.version >= 118
+        && !is_ut2003_prerelease(pkg)
+        && !pkg.header.uses_int32_indices()
+}
+
+pub(crate) fn tagged_struct_arrays(pkg: &Package) -> bool {
+    // UC1 Xbox stores array elements natively but standalone structs as tagged lists.
+    tagged_structs(pkg) && !pkg.header.uses_uc1_names()
+}
+
 /// [`read_property_list_ue12`], but the `ArrayProperty`s named in
 /// `struct_arrays` (arrays of tagged-list structs, e.g. StaticMesh
 /// `Materials`) are read by walking their elements, as are UE2 struct values
@@ -611,14 +629,18 @@ pub fn read_property_list_ue12_struct_arrays(
     pkg: &Package,
     struct_arrays: &[&str],
 ) -> Result<Vec<Ue12Property>> {
+    read_properties(r, pkg, struct_arrays, 0)
+}
+
+fn read_properties(
+    r: &mut PkgReader<'_>,
+    pkg: &Package,
+    struct_arrays: &[&str],
+    depth: usize,
+) -> Result<Vec<Ue12Property>> {
     let int32_indices = pkg.header.uses_int32_indices();
-    let tagged_structs = pkg.header.generation == EngineGeneration::Ue2
-        && pkg.header.version >= 118
-        && !is_ut2003_prerelease(pkg)
-        && !int32_indices;
-    // UC1 Xbox (v119/lic=28..=30) stores struct-array elements natively
-    // (`u8 flag + CompactIndex`), while standalone structs stay tagged lists.
-    let tagged_struct_arrays = tagged_structs && !pkg.header.uses_uc1_names();
+    let tagged_structs = tagged_structs(pkg);
+    let tagged_struct_arrays = tagged_struct_arrays(pkg);
     let legacy_uobj = is_ue1_legacy_uobject(pkg);
     let post_none_pg = has_ue1_post_none_parent_group(pkg);
     let mut props = Vec::new();
@@ -681,8 +703,9 @@ pub fn read_property_list_ue12_struct_arrays(
         } else {
             let size = ensure_count(data_size, "property size")?;
             let start = r.pos();
-            let walked = if tagged_struct || struct_array {
-                walk_tagged_value(r, pkg, struct_array).ok()
+            // Fall back to DataSize before a deep chain can exhaust the stack.
+            let walked = if depth < 32 && (tagged_struct || struct_array) {
+                walk_tagged_value(r, pkg, struct_array, depth + 1).ok()
             } else {
                 None
             };
@@ -707,14 +730,19 @@ pub fn read_property_list_ue12_struct_arrays(
 
 /// Walk one tagged-list struct value (or, for `array`, a count followed by
 /// that many tagged lists) and return the end position.
-fn walk_tagged_value(r: &mut PkgReader<'_>, pkg: &Package, array: bool) -> Result<u64> {
+fn walk_tagged_value(
+    r: &mut PkgReader<'_>,
+    pkg: &Package,
+    array: bool,
+    depth: usize,
+) -> Result<u64> {
     let count = if array {
         ensure_count(r.read_compact_index()?, "struct array")?
     } else {
         1
     };
     for _ in 0..count {
-        read_property_list_ue12(r, pkg)?;
+        read_properties(r, pkg, &[], depth)?;
     }
     Ok(r.pos())
 }
@@ -820,6 +848,25 @@ mod tests {
             reverse_bytes: false,
             source_dir: None,
         }
+    }
+
+    #[test]
+    fn deeply_nested_struct_uses_declared_size() {
+        let mut p = pkg(EngineGeneration::Ue2, 128);
+        for name in ["None", "Nested"] {
+            p.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut bytes = [1, 0x0a, 1].repeat(32);
+        // At the limit use exactly three bytes, leaving the next None for the parent.
+        bytes.extend([1, 0x5a, 1, 3, 1, 1, 42]);
+        bytes.extend([0; 34]);
+        let mut r = PkgReader::new(&bytes, &p);
+        let props = read_property_list_ue12(&mut r, &p).unwrap();
+        assert_eq!(props[0].value.len(), bytes.len() - 5);
+        assert_eq!(r.remaining(), 1);
     }
 
     #[test]

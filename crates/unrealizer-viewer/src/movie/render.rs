@@ -189,10 +189,11 @@ impl MovieStage {
                 }
             }
             let bone_names: Vec<String> = mesh.bones.iter().map(|b| b.name.clone()).collect();
-            let upper = mesh
-                .skin
-                .as_ref()
-                .and_then(|s| s.bone_mask(&bone_names, "spine"));
+            let upper = mesh.skin.as_ref().and_then(|s| {
+                ["spine", "torso", "chest"]
+                    .into_iter()
+                    .find_map(|root| s.bone_mask(&bone_names, root))
+            });
             let model = scene.add_shared(mesh.clone(), xf);
             let weapon = match &a.weapon {
                 Some(w) => {
@@ -353,6 +354,8 @@ impl MovieStage {
                         skin.pose_layers(&layers, &staged.mesh.positions, &staged.mesh.normals);
                     self.scene.set_pose(staged.model, Some(pose));
                     frames = f;
+                } else {
+                    self.scene.set_pose(staged.model, None);
                 }
             }
             if let Some(w) = &staged.weapon {
@@ -482,6 +485,19 @@ fn finish_frame(
     layers: &mut TitleLayers,
 ) -> anyhow::Result<()> {
     let (w, h) = img.dimensions();
+    // Video has no alpha: put transparent backgrounds on black.
+    for px in img.pixels_mut() {
+        if px.0[3] < 255 {
+            let a = px.0[3] as f32 / 255.0;
+            for c in &mut px.0[..3] {
+                *c = (*c as f32 * a).round() as u8;
+            }
+            px.0[3] = 255;
+        }
+    }
+    layers
+        .layers
+        .retain(|i, _| titles.iter().any(|(active, _)| active == i));
     for &(i, opacity) in titles {
         if !layers.layers.contains_key(&i) {
             let title = &movie.titles[i];
@@ -532,17 +548,28 @@ fn finish_frame(
             px.0[3] = 255;
         }
     }
-    // Video has no alpha: put transparent backgrounds on black.
-    for px in img.pixels_mut() {
-        if px.0[3] < 255 {
-            let a = px.0[3] as f32 / 255.0;
-            for c in &mut px.0[..3] {
-                *c = (*c as f32 * a).round() as u8;
-            }
-            px.0[3] = 255;
-        }
-    }
     Ok(())
+}
+
+/// The sound failed: keep the film rather than lose the render, but never put
+/// it over an older video.
+fn keep_silent_film(film: &TempOutput, path: &Path, e: anyhow::Error) -> anyhow::Result<()> {
+    if !path.exists() {
+        tracing::warn!("sound track skipped: {e:#}");
+        return film.publish();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    let kept = (1..)
+        .map(|n| path.with_file_name(format!("{stem}.no-sound-{n}.{ext}")))
+        .find(|p| !p.exists())
+        .expect("free video name");
+    std::fs::rename(&film.tmp, &kept).with_context(|| format!("saving {}", kept.display()))?;
+    Err(e.context(format!(
+        "{} is unchanged; the film without sound is {}",
+        path.display(),
+        kept.display()
+    )))
 }
 
 /// Where frames go.
@@ -554,7 +581,68 @@ pub enum Output {
     Frames(PathBuf),
 }
 
+fn frame_number(name: &str) -> Option<u64> {
+    name.strip_prefix("frame_")?
+        .strip_suffix(".png")?
+        .parse()
+        .ok()
+}
+
 impl Output {
+    /// Check the interval and existing destinations before loading the set.
+    pub fn check(
+        &self,
+        movie: &Movie,
+        opts: &RenderOptions,
+        shot: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let (first, last) = opts.frame_range(movie)?;
+        let mut guard = movie.output_guard();
+        if let Some(path) = shot {
+            guard.protect(path);
+        }
+        match self {
+            Output::Video(path) => {
+                guard.export(path)?;
+                if path.is_dir() {
+                    bail!("{} is a directory, choose a video file", path.display());
+                }
+            }
+            Output::Frames(dir) => {
+                // A preset can write its shot file here before rendering starts.
+                if let Some(path) = shot {
+                    if let Some(name) = path.file_name() {
+                        let lower = name.to_string_lossy().to_ascii_lowercase();
+                        if (frame_number(&lower).is_some() || lower == "audio.wav")
+                            && unrealizer_core::files::same_destination(path, &dir.join(name))
+                        {
+                            bail!("{} conflicts with the shot file", path.display());
+                        }
+                    }
+                }
+                if !dir.try_exists()? {
+                    return Ok(());
+                }
+                let with_audio = super::audio::has_audio(movie);
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    let frame = frame_number(&name);
+                    if frame.is_some_and(|n| n > u64::from(last - first))
+                        || (name == "audio.wav" && !with_audio)
+                    {
+                        bail!("{} would leave old frames or sound in the export; choose another folder", entry.path().display());
+                    }
+                    if frame.is_some() || name == "audio.wav" {
+                        // Distinct frame names need only be checked against inputs.
+                        guard.clone().export(&entry.path())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A path with a video extension is a video; anything else a folder.
     pub fn from_path(path: &Path) -> Self {
         let ext = path
@@ -597,6 +685,55 @@ pub fn encoder_args(path: &Path, fps: f32) -> Vec<String> {
     };
     args.push(path.display().to_string());
     args
+}
+
+/// A unique sibling, with the extension ffmpeg needs, that replaces the
+/// target only when published.
+struct TempOutput {
+    tmp: PathBuf,
+    target: PathBuf,
+}
+
+impl TempOutput {
+    fn beside(path: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        // Follow a link, and keep a read-only file: a rename would replace both.
+        let target = if path.is_symlink() {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        if target.is_file() {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .with_context(|| format!("writing {}", target.display()))?;
+        }
+        loop {
+            let tmp =
+                target.with_file_name(format!(".unrealizer-{:016x}.{ext}", getrandom::u64()?));
+            match std::fs::File::create_new(&tmp) {
+                Ok(_) => return Ok(Self { tmp, target }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn publish(&self) -> anyhow::Result<()> {
+        std::fs::rename(&self.tmp, &self.target)
+            .with_context(|| format!("saving {}", self.target.display()))
+    }
+}
+
+impl Drop for TempOutput {
+    fn drop(&mut self) {
+        // Gone already once published.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
 }
 
 struct Encoder {
@@ -671,6 +808,27 @@ pub struct RenderOptions {
     pub draft: bool,
 }
 
+impl RenderOptions {
+    fn frame_range(&self, movie: &Movie) -> anyhow::Result<(u32, u32)> {
+        let start = self.start.unwrap_or(0.0);
+        let duration = movie.duration();
+        let end = self.end.unwrap_or(duration);
+        let first = (start.max(0.0) * movie.fps).round() as u32;
+        let count = movie.frame_count();
+        if !start.is_finite()
+            || !end.is_finite()
+            || first >= count
+            // A movie of no length still renders its one frame.
+            || (self.start.is_some() || self.end.is_some())
+                && end.min(duration) <= start.max(0.0)
+        {
+            bail!("invalid render range {start}..{end} for a {duration} second movie");
+        }
+        let last = ((end * movie.fps).round() as u32).min(count).max(first + 1);
+        Ok((first, last))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Progress {
     pub done: u32,
@@ -703,10 +861,8 @@ pub fn render_movie(
     progress: &mut dyn FnMut(Progress),
 ) -> anyhow::Result<Progress> {
     let fps = movie.fps;
-    let first = (opts.start.unwrap_or(0.0).max(0.0) * fps).round() as u32;
-    let last = ((opts.end.unwrap_or_else(|| movie.duration()) * fps).round() as u32)
-        .min(movie.frame_count())
-        .max(first + 1);
+    output.check(movie, opts, None)?;
+    let (first, last) = opts.frame_range(movie)?;
     let total = last - first;
     if opts.draft {
         stage.settings.supersample = 1;
@@ -742,18 +898,12 @@ pub fn render_movie(
             Output::Video(p) => super::audio::audio_codec(p).is_some(),
             Output::Frames(_) => true,
         };
-    let silent_path = match output {
-        Output::Video(p) if with_audio => {
-            let ext = p
-                .extension()
-                .map(|e| e.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "mp4".into());
-            Some(p.with_extension(format!("silent.{ext}")))
-        }
-        _ => None,
+    let video = match output {
+        Output::Video(p) => Some(TempOutput::beside(p)?),
+        Output::Frames(_) => None,
     };
-    let output_bg = match &silent_path {
-        Some(p) => Output::Video(p.clone()),
+    let output_bg = match &video {
+        Some(tmp) => Output::Video(tmp.tmp.clone()),
         None => output.clone(),
     };
     let writer = std::thread::spawn(move || -> anyhow::Result<()> {
@@ -785,9 +935,7 @@ pub fn render_movie(
                     (Some(enc), _) => enc.write(&f.image),
                     (None, Output::Frames(dir)) => {
                         let path = dir.join(format!("frame_{:05}.png", f.index + 1));
-                        f.image
-                            .save(&path)
-                            .with_context(|| format!("writing {}", path.display()))
+                        crate::photo::save_picture(&f.image, &path)
                     }
                     _ => Ok(()),
                 }
@@ -849,37 +997,43 @@ pub fn render_movie(
         return Err(e);
     }
     written?;
-    if with_audio && !cancel.load(Ordering::Relaxed) {
+    if done == 0 {
+        bail!("movie export stopped before the first frame");
+    }
+    // Cancelled: the frames done so far are kept, but never over an older video.
+    let cancelled = done < total;
+    if let Output::Video(path) = output {
+        if cancelled && path.exists() {
+            bail!("movie export cancelled; {} is unchanged", path.display());
+        }
+    }
+    let sound = if with_audio && !cancelled {
         let t0 = first as f32 / fps;
         let length = total as f32 / fps;
-        // Next to the output: big temp files stay off a small /tmp.
-        let raw = match output {
-            Output::Video(path) => path.with_extension("track.f32"),
-            Output::Frames(dir) => dir.join("track.f32"),
-        };
-        let result = (|| -> anyhow::Result<()> {
-            let pcm = sound_track(movie, stage, t0, length);
-            super::audio::write_raw(&raw, &pcm)?;
-            match output {
-                Output::Video(path) => {
-                    let silent = silent_path.as_ref().expect("silent file for audio");
-                    super::audio::mux(silent, &raw, path)?;
-                    let _ = std::fs::remove_file(silent);
-                }
-                Output::Frames(dir) => super::audio::write_wav(&raw, &dir.join("audio.wav"))?,
+        (|| -> anyhow::Result<()> {
+            let target = match output {
+                Output::Video(path) => path.clone(),
+                Output::Frames(dir) => dir.join("audio.wav"),
+            };
+            let raw = TempOutput::beside(&target.with_extension("f32"))?;
+            super::audio::write_raw(&raw.tmp, &sound_track(movie, stage, t0, length))?;
+            let mixed = TempOutput::beside(&target)?;
+            match &video {
+                Some(silent) => super::audio::mux(&silent.tmp, &raw.tmp, &mixed.tmp)?,
+                None => super::audio::write_wav(&raw.tmp, &mixed.tmp)?,
             }
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&raw);
-        if let Err(e) = result {
-            // Keep the silent film rather than lose the render.
-            if let (Output::Video(path), Some(silent)) = (output, &silent_path) {
-                let _ = std::fs::rename(silent, path);
-            }
-            tracing::warn!("sound track skipped: {e:#}");
-        }
-    } else if let (Output::Video(path), Some(silent)) = (output, &silent_path) {
-        let _ = std::fs::rename(silent, path);
+            mixed.publish()
+        })()
+    } else {
+        Ok(())
+    };
+    match (sound, output, &video) {
+        (Ok(()), _, Some(film)) if !with_audio || cancelled => film.publish()?,
+        (Ok(()), ..) => {}
+        (Err(e), Output::Video(path), Some(film)) => keep_silent_film(film, path, e)?,
+        // An older sound track would not belong to these frames.
+        (Err(e), Output::Frames(dir), _) if dir.join("audio.wav").exists() => return Err(e),
+        (Err(e), ..) => tracing::warn!("sound track skipped: {e:#}"),
     }
     Ok(Progress {
         done,
@@ -906,10 +1060,7 @@ fn listener_at(movie: &Movie, t: f32) -> (Vec3, Vec3) {
 /// The mixed sound track for `length` seconds from `t0`.
 pub fn sound_track(movie: &Movie, stage: &MovieStage, t0: f32, length: f32) -> Vec<f32> {
     let mut events = super::audio::events(movie, &stage.blocking, &|i, n| stage.anim_len(i, n));
-    events.retain(|e| e.t >= t0 - 0.01);
-    for e in &mut events {
-        e.t -= t0;
-    }
+    super::audio::trim_events(&mut events, t0, length);
     let mut music_movie = movie.clone();
     if let Some(m) = music_movie.music.as_mut() {
         // Shift the music with the render window.
@@ -977,5 +1128,267 @@ mod tests {
         let mut img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 0]));
         finish_frame(&movie, &mut img, (0.0, [0.0; 3]), &[], &mut layers).unwrap();
         assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn only_active_title_layers_are_cached() {
+        let mut m = Movie::default();
+        for i in 0..17 {
+            m.titles.push(crate::movie::Title {
+                text: format!("Title {i}"),
+                start: i as f32,
+                end: i as f32 + 1.0,
+                ..Default::default()
+            });
+        }
+        let mut img = image::RgbaImage::new(80, 48);
+        let mut layers = TitleLayers::default();
+        for i in 0..17 {
+            let at = titles_at(&m, i as f32 + 0.5);
+            finish_frame(&m, &mut img, (0.0, [0.0; 3]), &at, &mut layers).unwrap();
+            assert_eq!(layers.layers.len(), 1);
+            assert!(layers.layers.contains_key(&i));
+        }
+    }
+
+    #[test]
+    fn title_is_visible_on_transparent_background() {
+        let movie = Movie {
+            titles: vec![crate::movie::Title {
+                text: "Title".into(),
+                size: 0.3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut img = image::RgbaImage::new(160, 90);
+        finish_frame(
+            &movie,
+            &mut img,
+            (0.0, [0.0; 3]),
+            &[(0, 1.0)],
+            &mut TitleLayers::default(),
+        )
+        .unwrap();
+        assert!(img.pixels().any(|p| p[0] > 200 && p[3] == 255));
+    }
+
+    #[test]
+    fn render_range_rejects_empty_windows() {
+        let range = |start, end| {
+            RenderOptions {
+                start: Some(start),
+                end: Some(end),
+                draft: false,
+            }
+            .frame_range(&Movie::default())
+        };
+        for (a, b) in [
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (5.0, 6.0),
+            (f32::NAN, 2.0),
+            (0.0, f32::INFINITY),
+        ] {
+            assert!(range(a, b).is_err());
+        }
+        assert_eq!(range(1.0, 1.001).unwrap(), (30, 31));
+        assert_eq!(range(2.0, 7.0).unwrap(), (60, 150));
+        let still = Movie {
+            duration: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            RenderOptions::default().frame_range(&still).unwrap(),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn frame_folder_rejects_stale_frames_and_audio() {
+        let dir = crate::movie::test_dir("frames");
+        let out = Output::Frames(dir.clone());
+        let mut m = Movie {
+            duration: Some(1.0),
+            ..Default::default()
+        };
+        let opts = RenderOptions::default();
+        let last = dir.join("frame_00031.png");
+        std::fs::write(&last, "old").unwrap();
+        assert!(out.check(&m, &opts, None).is_err());
+        m.duration = Some(2.0);
+        out.check(&m, &opts, None).unwrap();
+        let audio = dir.join("audio.wav");
+        std::fs::write(&audio, "audio").unwrap();
+        assert!(out.check(&m, &opts, None).is_err());
+        m.sounds.push(crate::movie::SoundCue::default());
+        out.check(&m, &opts, None).unwrap();
+        assert_eq!(std::fs::read(last).unwrap(), b"old");
+        assert_eq!(std::fs::read(audio).unwrap(), b"audio");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn render_preserves_source_files() {
+        let dir = crate::movie::test_dir("guard");
+        let video = dir.join("voice.mp4");
+        let frame = dir.join("frame_00001.png");
+        std::fs::write(&video, "voice").unwrap();
+        std::fs::write(&frame, "shot").unwrap();
+        let mut m = Movie::default();
+        m.sounds.push(crate::movie::SoundCue {
+            sound: crate::movie::SoundRef {
+                file: video.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let opts = RenderOptions::default();
+        assert!(Output::Video(video).check(&m, &opts, None).is_err());
+        assert!(Output::Frames(dir.clone())
+            .check(&m, &opts, Some(&frame))
+            .is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn frame_is_encoded_before_replacing_the_file() {
+        let dir = crate::movie::test_dir("png");
+        let path = dir.join("frame.png");
+        let old = dir.join("old.png");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, &old).unwrap();
+        let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([9, 7, 2, 255]));
+        crate::photo::save_picture(&img, &path).unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        assert_eq!(image::open(path).unwrap().into_rgba8(), img);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn temporary_tracks_do_not_touch_siblings() {
+        let dir = crate::movie::test_dir("siblings");
+        for name in ["film.track.f32", "film.silent.mp4", "track.f32"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "mine").unwrap();
+            let a = TempOutput::beside(&path).unwrap();
+            let b = TempOutput::beside(&path).unwrap();
+            assert_ne!(a.tmp, b.tmp);
+            assert_eq!(a.tmp.extension(), path.extension());
+            drop((a, b));
+            assert_eq!(std::fs::read(path).unwrap(), b"mine");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unfinished_video_preserves_previous_render() {
+        let dir = crate::movie::test_dir("unfinished");
+        let path = dir.join("movie.mp4");
+        std::fs::write(&path, "original").unwrap();
+        let tmp = TempOutput::beside(&path).unwrap();
+        std::fs::write(&tmp.tmp, "partial").unwrap();
+        drop(tmp);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let tmp = TempOutput::beside(&path).unwrap();
+        std::fs::write(&tmp.tmp, "finished").unwrap();
+        tmp.publish().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"finished");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_video_rename_is_an_error() {
+        let dir = crate::movie::test_dir("rename");
+        let path = dir.join("film.mp4");
+        std::fs::create_dir(&path).unwrap();
+        let tmp = TempOutput::beside(&path).unwrap();
+        assert!(tmp.publish().is_err());
+        drop(tmp);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_sound_keeps_the_film_and_the_old_video() {
+        let dir = crate::movie::test_dir("no-sound");
+        let path = dir.join("film.mp4");
+        let film = TempOutput::beside(&path).unwrap();
+        std::fs::write(&film.tmp, "silent").unwrap();
+        keep_silent_film(&film, &path, anyhow!("no encoder")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"silent");
+        let film = TempOutput::beside(&path).unwrap();
+        std::fs::write(&film.tmp, "newer").unwrap();
+        assert!(keep_silent_film(&film, &path, anyhow!("no encoder")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"silent");
+        let kept = dir.join("film.no-sound-1.mp4");
+        assert_eq!(std::fs::read(kept).unwrap(), b"newer");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_video_stays_a_link() {
+        let dir = crate::movie::test_dir("link");
+        let real = dir.join("real.mp4");
+        let link = dir.join("latest.mp4");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let tmp = TempOutput::beside(&link).unwrap();
+        std::fs::write(&tmp.tmp, "new").unwrap();
+        tmp.publish().unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(real).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn gesture_stage() -> (Movie, MovieStage) {
+        use crate::anim::{Skin, ViewAnimation};
+        let mut mesh = crate::movie::scenario::tests::room();
+        mesh.bones = ["Root", "Torso", "Leg"]
+            .map(|name| crate::scene::ViewBone {
+                name: name.into(),
+                parent: (name != "Root").then_some(0),
+                position: Vec3::ZERO,
+            })
+            .to_vec();
+        let mut gesture = ViewAnimation::from_raw_tracks("gesture".into(), vec![None; 3]);
+        gesture.duration = 1.0;
+        mesh.skin = Skin::from_gltf(
+            vec![None, Some(0), Some(0)],
+            vec![(Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE); 3],
+            vec![Mat4::IDENTITY; 3],
+            vec![vec![(0, 1.0)]; mesh.positions.len()],
+            vec![gesture],
+        )
+        .map(Arc::new);
+        let mut movie = Movie::default();
+        movie.actors.push(crate::movie::Actor {
+            anims: vec![crate::movie::AnimClip {
+                name: "gesture".into(),
+                upper: true,
+                looping: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let stage = MovieStage::load(&movie, &|_, _| Ok(mesh.clone())).unwrap();
+        (movie, stage)
+    }
+
+    #[test]
+    fn torso_mask_excludes_legs() {
+        let (_, stage) = gesture_stage();
+        assert_eq!(stage.actors[0].upper, Some(vec![false, true, false]));
+    }
+
+    #[test]
+    fn ending_last_layer_restores_bind_pose() {
+        let (m, mut stage) = gesture_stage();
+        stage.pose(&m, 0.5);
+        assert!(stage.scene.models()[0].pose.is_some());
+        stage.pose(&m, 1.5);
+        assert!(stage.scene.models()[0].pose.is_none());
     }
 }

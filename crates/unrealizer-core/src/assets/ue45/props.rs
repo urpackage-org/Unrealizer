@@ -529,7 +529,15 @@ fn zero_value(ty: &PropType) -> Prop {
         },
         PropType::Set(_) => Prop::Array(Vec::new()),
         PropType::Map(..) => Prop::Map(Vec::new()),
-        PropType::Struct(s) => Prop::Struct(s.clone(), Props::default()),
+        PropType::Struct(s) => {
+            let count = match native(s) {
+                Some(Native::Reals(n) | Native::F32(n) | Native::I32(n)) => n,
+                Some(Native::BoxReal(n)) => n * 2,
+                Some(Native::Bytes(n)) if s == "Color" => n,
+                _ => return Prop::Struct(s.clone(), Props::default()),
+            };
+            Prop::Native(s.clone(), vec![0.0; count])
+        }
         _ => Prop::Int(0),
     }
 }
@@ -1134,6 +1142,23 @@ mod tests {
     use crate::package::{
         EngineGeneration, NameTableEntry, Package, PackageHeader, PACKAGE_FILE_TAG,
     };
+
+    #[test]
+    fn zero_masked_numeric_structs_match_explicit_zeroes() {
+        let pkg = test_pkg(&["None"], 522);
+        let ctx = Ctx::new(&pkg).unwrap();
+        for name in ["Vector", "LinearColor", "Color", "Box", "IntPoint"] {
+            let mut r = BinaryReader::new(&[0; 64]);
+            let explicit = read_struct(&mut r, &ctx, name, Mode::Unversioned, 0).unwrap();
+            assert_eq!(zero_value(&PropType::Struct(name.into())), explicit);
+        }
+        for name in ["Guid", "CustomStruct"] {
+            assert_eq!(
+                zero_value(&PropType::Struct(name.into())),
+                Prop::Struct(name.into(), Props::default())
+            );
+        }
+    }
 
     #[test]
     fn unread_array_keeps_its_length() {

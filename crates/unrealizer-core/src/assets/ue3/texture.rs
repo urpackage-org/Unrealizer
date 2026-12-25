@@ -81,16 +81,17 @@ fn resolve_format(props: &[PropertyTag]) -> Result<TextureFormat> {
         })?;
     // When the ByteProperty payload holds an 8-byte FName, `read_cooked_property_list`
     // has already resolved the enum name from the package name table.
-    if let Some(name) = tag.enum_name.as_deref() {
-        if let Some(fmt) = format_from_name(name) {
-            return Ok(fmt);
+    let format = match (tag.enum_name.as_deref(), tag.value.as_slice()) {
+        (Some(name), _) => format_from_name(name),
+        (None, [ordinal]) => format_from_ordinal(*ordinal),
+        _ => {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: "invalid UE3 Format property".into(),
+            })
         }
-    }
-    let ordinal = tag.as_byte().ok_or_else(|| ParseError::InvalidData {
-        offset: 0,
-        message: "Format property has no value byte".into(),
-    })?;
-    format_from_ordinal(ordinal).ok_or(ParseError::UnsupportedCompression {
+    };
+    format.ok_or(ParseError::UnsupportedCompression {
         codec: "UE3 EPixelFormat (unsupported render-target or platform-specific pixel format)",
     })
 }
@@ -261,13 +262,18 @@ fn resolve_tfc_name(
     let tag = props
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case("TextureFileCacheName"))?;
-    let raw: [u8; 4] = tag.value.get(..4)?.try_into().ok()?;
-    let idx = match endianness {
-        Endianness::Little => i32::from_le_bytes(raw),
-        Endianness::Big => i32::from_be_bytes(raw),
-    };
+    let mut r = BinaryReader::with_endianness(&tag.value, endianness);
+    let idx = r.read_i32().ok()?;
+    let number = r.read_i32().unwrap_or(0);
     let name = names.get(usize::try_from(idx).ok()?)?.name.as_str();
-    (!name.is_empty() && !name.eq_ignore_ascii_case("None")).then(|| name.to_string())
+    if name.is_empty() || name.eq_ignore_ascii_case("None") {
+        return None;
+    }
+    Some(if number > 0 {
+        format!("{name}_{}", number - 1)
+    } else {
+        name.to_string()
+    })
 }
 
 /// Maximum ancestor directory levels to walk upward when searching for UE3
@@ -424,18 +430,26 @@ fn source_package_name(package: &Package, export_index: usize) -> Option<&str> {
 /// `dirs` (UT3 keeps texture packages in nested `Environments/...` folders).
 /// The per-root file index is built once and cached.
 fn find_source_package(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    // Offsets fit one platform's cook only: never go on into another `Cooked*` kind.
+    let mut platform = None;
+    dirs.iter()
+        .flat_map(|d| d.ancestors())
+        .filter(|&a| {
+            a.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("cooked"))
+                    && n.eq_ignore_ascii_case(platform.get_or_insert(n))
+            }) && seen.insert(a)
+        })
+        .find_map(|root| find_source_package_in(root, name))
+}
+
+fn find_source_package_in(root: &Path, name: &str) -> Option<PathBuf> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     type Index = Arc<HashMap<String, PathBuf>>;
     static INDEX: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
 
-    let root = dirs.iter().find_map(|d| {
-        d.ancestors().find(|a| {
-            a.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("cooked")))
-        })
-    })?;
     let index = {
         let mut cache = INDEX.get_or_init(Default::default).lock().ok()?;
         cache
@@ -582,6 +596,24 @@ pub fn read_texture_with_tfc(
         Endianness::Big
     } else {
         Endianness::Little
+    };
+    // Keep absolute offsets but stop inline reads at the export boundary.
+    let data = if export.serial_size > 0 {
+        let end = export
+            .serial_offset
+            .checked_add(export.serial_size)
+            .and_then(|end| usize::try_from(end).ok())
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: 0,
+                message: "invalid texture export range".into(),
+            })?;
+        data.get(..end).ok_or(ParseError::UnexpectedEof {
+            offset: export.serial_offset as u64,
+            needed: export.serial_size as usize,
+            available: data.len().saturating_sub(export.serial_offset as usize),
+        })?
+    } else {
+        data
     };
     let mut r = BinaryReader::with_endianness(data, endianness);
     r.seek(export.serial_offset as u64);
@@ -824,8 +856,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reads_dxt5_texture_with_inline_bulk_data() {
+    fn inline_dxt5() -> (Package, Vec<u8>) {
         // 0=None 1=Format 2=ByteProperty 3=PF_DXT5
         let ns = names(&["None", "Format", "ByteProperty", "PF_DXT5"]);
 
@@ -863,9 +894,64 @@ mod tests {
             source_dir: None,
         };
 
+        (package, data)
+    }
+
+    #[test]
+    fn reads_dxt5_texture_with_inline_bulk_data() {
+        let (package, data) = inline_dxt5();
         let texture = read_texture(&data, &package, 0).unwrap();
         assert_eq!(texture.width, 4);
         assert_eq!(texture.height, 4);
+    }
+
+    #[test]
+    fn inline_mip_cannot_read_the_next_export() {
+        let (mut package, data) = inline_dxt5();
+        let mut bytes = vec![0; 12];
+        bytes.extend_from_slice(&data);
+        package.exports[0].serial_offset = 12;
+        package.exports[0].serial_size = data.len() as i64 - 24;
+        assert!(matches!(
+            read_texture(&bytes, &package, 0),
+            Err(ParseError::UnexpectedEof { .. })
+        ));
+        package.exports[0].serial_size = data.len() as i64;
+        assert_eq!(read_texture(&bytes, &package, 0).unwrap().width, 4);
+    }
+
+    #[test]
+    fn unknown_pixel_format_is_not_a_byte_ordinal() {
+        let (mut package, data) = inline_dxt5();
+        // Name index 3 would decode as PF_G8 if treated as an ordinal.
+        package.names[3].name = "PF_Unknown".into();
+        assert!(matches!(
+            read_texture(&data, &package, 0),
+            Err(ParseError::UnsupportedCompression { .. })
+        ));
+    }
+
+    #[test]
+    fn numbered_texture_cache_names_use_the_instance_suffix() {
+        let ns = names(&["None", "Textures"]);
+        for endian in [Endianness::Little, Endianness::Big] {
+            let mut w = BinaryWriter::with_endianness(endian);
+            w.write_i32(1);
+            w.write_i32(3);
+            let tag = PropertyTag {
+                name: "TextureFileCacheName".into(),
+                prop_type: "NameProperty".into(),
+                value: w.into_bytes(),
+                enum_name: None,
+                struct_name: None,
+                array_index: 0,
+                bool_value: false,
+            };
+            assert_eq!(
+                resolve_tfc_name(&[tag], &ns, endian).as_deref(),
+                Some("Textures_2")
+            );
+        }
     }
 
     #[test]
@@ -976,10 +1062,22 @@ mod tests {
             source_dir: Some(maps),
         };
 
-        let result = read_texture(&w.into_bytes(), &package, 0);
+        let data = w.into_bytes();
+        let result = read_texture(&data, &package, 0);
+        let other = tmp.join("Other").join("CookedPC");
+        std::fs::create_dir_all(&other).unwrap();
+        let with_extra = read_texture_with_tfc(&data, &package, 0, &[&other]);
+        // A console cook's same-named package holds other bytes at that offset.
+        let console = tmp.join("UTGame").join("CookedXenon");
+        std::fs::create_dir_all(&console).unwrap();
+        std::fs::rename(env.join("SrcPkg.upk"), console.join("SrcPkg.upk")).unwrap();
+        let other_platform = find_source_package(&[other, console], "SrcPkg");
         let _ = std::fs::remove_dir_all(&tmp);
         let texture = result.unwrap();
         assert_eq!((texture.width, texture.height), (8, 8));
+        let texture = with_extra.unwrap();
+        assert_eq!((texture.width, texture.height), (8, 8));
+        assert_eq!(other_platform, None);
     }
 
     #[test]

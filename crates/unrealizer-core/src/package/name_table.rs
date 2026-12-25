@@ -26,22 +26,47 @@ pub struct NameTableEntry {
 /// 322. Best-effort threshold — see the module doc comment in `header.rs`.
 const VERSION_64BIT_OBJECT_FLAGS: i32 = 322;
 
-/// UEViewer caps name strings at `MAX_FNAME_LEN` (1024). Enforced here so a
-/// corrupt package can't drive an unbounded allocation on the pre-64
-/// null-terminated path.
+/// Includes the terminator. Names can be copied into many import and export rows.
 const MAX_NAME_LEN: usize = 1024;
+
+pub(super) fn check_name_len(len: usize, offset: u64) -> Result<()> {
+    if len >= MAX_NAME_LEN {
+        return Err(crate::error::ParseError::InvalidStringLength {
+            offset,
+            length: len as i64,
+        });
+    }
+    Ok(())
+}
 
 /// Resolve a name-table index to its string, erroring on out-of-range.
 /// Shared by the table readers and the property-tag parser.
 pub fn resolve_name(names: &[NameTableEntry], index: i32, offset: u64) -> Result<String> {
-    names
-        .get(index.max(0) as usize)
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| names.get(i))
         .map(|n| n.name.clone())
         .ok_or(crate::error::ParseError::IndexOutOfRange {
             offset,
             index: index as i64,
             len: names.len(),
         })
+}
+
+/// [`resolve_name`] for a UE3+ FName: a stored number `n` reads as the suffix
+/// `_{n-1}`, so `("Foo", 2)` is `Foo_1`.
+pub(super) fn resolve_fname(
+    names: &[NameTableEntry],
+    index: i32,
+    number: i32,
+    offset: u64,
+) -> Result<String> {
+    let base = resolve_name(names, index, offset)?;
+    Ok(if number > 0 {
+        format!("{base}_{}", number - 1)
+    } else {
+        base
+    })
 }
 
 /// Reads a null-terminated name string (UE1 packages below version 64).
@@ -82,10 +107,11 @@ pub fn read_name_table(
 ) -> Result<Vec<NameTableEntry>> {
     r.seek(header.name_offset as u64);
 
-    let count = header.name_count.max(0) as usize;
+    let count = super::table_count(header.name_count, "name", r.position())?;
     let mut names = Vec::with_capacity(count.min(1 << 20));
 
     for _ in 0..count {
+        let offset = r.position();
         let entry = match header.generation {
             EngineGeneration::Ue1 | EngineGeneration::Ue2 => {
                 // UEViewer `LoadNameTable2`: below version 64 names are plain
@@ -136,6 +162,9 @@ pub fn read_name_table(
                 }
             }
         };
+        if entry.name.len() >= MAX_NAME_LEN {
+            check_name_len(entry.name.chars().count(), offset)?;
+        }
         names.push(entry);
     }
 

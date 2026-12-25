@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{bail, Context};
 use unrealizer_core::assets::{sound, xact};
 use unrealizer_core::codecs::audio;
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::ir::{AudioFormat, IrSound};
 use unrealizer_core::package::Package;
 
@@ -25,6 +26,7 @@ pub fn run(
     if !super::ue45::using_game() && is_xact_path(package_path) {
         return export_xact(package_path, object, output, all);
     }
+    let mut guard = super::ue45::output_guard(package_path)?;
     if !super::ue45::using_game()
         && sniff_header(package_path, 64).is_some_and(|h| audio::is_adx(&h))
     {
@@ -41,6 +43,7 @@ pub fn run(
             .unwrap_or("sound");
         let s = IrSound::new(stem, "ADX", wav_bytes);
         let dest = resolve_single_dest(output, "wav");
+        guard.export(&dest)?;
         return write_sound(&s, &dest, true);
     }
     let loaded;
@@ -78,6 +81,9 @@ pub fn run(
                         n += 1;
                     }
                     let dest = output.join(format!("{stem}.{ext}"));
+                    // `used_names` keeps the outputs apart; a fresh copy of the
+                    // guard only checks the inputs, however big the bank is.
+                    guard.clone().export(&dest)?;
                     write_sound(&s, &dest, wav)
                 });
             match result {
@@ -92,7 +98,7 @@ pub fn run(
             "Exported {ok} sound(s) to {} ({failed} failed)",
             output.display()
         );
-        if ok == 0 && failed > 0 {
+        if ok == 0 {
             bail!("no sound could be exported");
         }
         return Ok(());
@@ -107,6 +113,7 @@ pub fn run(
     let to_wav = wav || has_ext(output, "wav");
     let ext = if to_wav { "wav" } else { s.format.extension() };
     let dest = resolve_single_dest(output, ext);
+    guard.export(&dest)?;
     write_sound(&s, &dest, to_wav)
 }
 
@@ -115,6 +122,18 @@ pub(super) fn is_xact_path(path: &Path) -> bool {
 }
 
 pub(super) fn xact_track_names(path: &Path, bank: &xact::WaveBank<'_>) -> Vec<Vec<String>> {
+    guarded_track_names(
+        path,
+        bank,
+        &mut unrealizer_core::files::OutputGuard::default(),
+    )
+}
+
+fn guarded_track_names(
+    path: &Path,
+    bank: &xact::WaveBank<'_>,
+    guard: &mut unrealizer_core::files::OutputGuard,
+) -> Vec<Vec<String>> {
     let mut names: Vec<_> = bank
         .tracks
         .iter()
@@ -147,6 +166,7 @@ pub(super) fn xact_track_names(path: &Path, bank: &xact::WaveBank<'_>) -> Vec<Ve
         .collect();
     companions.sort();
     for (_, companion) in companions {
+        guard.protect(&companion);
         let Ok(bytes) = std::fs::read(companion) else {
             continue;
         };
@@ -173,12 +193,13 @@ pub(super) fn export_xact(
         std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     let bank = xact::WaveBank::parse(&bytes)
         .with_context(|| format!("failed to parse XACT wave bank {}", path.display()))?;
-    let names = xact_track_names(path, &bank);
+    let mut guard = unrealizer_core::files::OutputGuard::new([path]);
+    let names = guarded_track_names(path, &bank, &mut guard);
     let write_track = |i: usize, dest: &Path| -> anyhow::Result<()> {
         let wav = bank.tracks[i]
             .to_wav()
             .with_context(|| format!("failed to decode XACT track {} ({})", names[i][0], i))?;
-        std::fs::write(dest, wav).with_context(|| format!("failed to write {}", dest.display()))
+        write_atomic(dest, &wav).with_context(|| format!("failed to write {}", dest.display()))
     };
     if !all {
         let i = match object {
@@ -191,6 +212,7 @@ pub(super) fn export_xact(
             None => 0,
         };
         let dest = resolve_single_dest(output, "wav");
+        guard.export(&dest)?;
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -202,7 +224,8 @@ pub(super) fn export_xact(
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
     let mut used = HashSet::new();
-    for (i, aliases) in names.iter().enumerate() {
+    let mut paths = Vec::new();
+    for aliases in &names {
         let base = safe_sound_stem(&aliases[0]);
         let mut stem = base.clone();
         let mut suffix = 1;
@@ -210,7 +233,12 @@ pub(super) fn export_xact(
             stem = format!("{base}_{suffix}");
             suffix += 1;
         }
-        write_track(i, &output.join(format!("{stem}.wav")))?;
+        let dest = output.join(format!("{stem}.wav"));
+        guard.clone().export(&dest)?;
+        paths.push(dest);
+    }
+    for (i, dest) in paths.iter().enumerate() {
+        write_track(i, dest)?;
     }
     println!(
         "Exported {} XACT track(s) to {}",
@@ -273,7 +301,7 @@ fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::write(dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
+    write_atomic(dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
     let detail = match audio::parse_wav(&bytes) {
         Ok(i) => format!(
             "{} ch, {} Hz, {:.2}s",
@@ -534,6 +562,29 @@ mod tests {
         w.patch_bytes(serial_size_pos, &(serial_size as i64).to_le_bytes());
         w.patch_bytes(serial_offset_pos, &(serial_offset as i64).to_le_bytes());
         w.into_bytes()
+    }
+
+    #[test]
+    fn single_sound_preserves_source_package() {
+        let tmp = TempWorkDir::new("unrealizer-sound-input").unwrap();
+        let source = tmp.path().join("Tone.uasset");
+        let wav = write_pcm_wav(1, 22_050, 16, &[0, 0, 1, 0]);
+        let bytes = build_ue5_soundwave_uasset("Tone", "WAV", &wav);
+        std::fs::write(&source, &bytes).unwrap();
+        let err = run(&source, None, &source, false, false).unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"));
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn all_sounds_fails_for_empty_list() {
+        let tmp = TempWorkDir::new("unrealizer-no-sounds").unwrap();
+        let source = tmp.path().join("T.uasset");
+        let bytes =
+            unrealizer_core::package::fixtures::minimal_ue4_5_package(-7, 522, 0, "Texture2D", "T");
+        std::fs::write(&source, bytes).unwrap();
+        let err = run(&source, None, tmp.path(), true, false).unwrap_err();
+        assert!(err.to_string().contains("no sound could be exported"));
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub fn read_sound_wave(
     let files = BulkFiles {
         data,
         ubulk,
+        uptnl: None,
         start: pkg.header.bulk_data_start_offset,
         ue4: ctx.ue4,
     };
@@ -441,7 +442,16 @@ fn try_read_sound_body<'a>(
                 let _seek_offset_in_audio_frames = r.read_u32()?;
             }
             if let Some(chunk) = bytes {
-                let take = if audio_size > 0 && (audio_size as usize) <= chunk.len() {
+                if audio_size > 0 && audio_size as usize > chunk.len() {
+                    return Err(ParseError::InvalidData {
+                        offset: r.position(),
+                        message: format!(
+                            "AudioDataSize {audio_size} exceeds {} chunk bytes",
+                            chunk.len()
+                        ),
+                    });
+                }
+                let take = if audio_size > 0 {
                     audio_size as usize
                 } else {
                     chunk.len()
@@ -608,7 +618,7 @@ fn pick_best_format(mut formats: Vec<(String, Vec<u8>)>) -> Option<(String, Vec<
 
 /// Read UE5.1+ `FEditorBulkData` and decompress its `FCompressedBuffer`
 /// (either inline at `OffsetInFile` or via `FPackageTrailer` at EOF).
-fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Option<Vec<u8>>> {
     let at = r.position();
     let flags = r.read_u32()?;
     r.skip(16)?; // BulkDataId: FGuid
@@ -631,8 +641,8 @@ fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Option<Vec<u8>>
     }
 
     if (flags & EBD_STORED_IN_PACKAGE_TRAILER) != 0 {
-        if let Some(pos) = find_payload_in_package_trailer(data, &payload_id)? {
-            return decompress_compressed_buffer(data, pos).map(Some);
+        if let Some(payload) = find_payload_in_package_trailer(data, &payload_id)? {
+            return Ok(Some(payload));
         }
         if (flags & EBD_HAS_PAYLOAD_SIDECAR_FILE) != 0 {
             return Err(ParseError::Unsupported(
@@ -766,7 +776,7 @@ fn inflate_legacy_compressed_chunks(data: &[u8], expected_len: usize) -> Result<
     Ok(out)
 }
 
-fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<usize>> {
+fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<Vec<u8>>> {
     if data.len() < 20 {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -850,8 +860,8 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
     for _ in 0..num_payloads {
         let entry_id = tr.read_bytes(20)?;
         let entry_offset = tr.read_i64()?;
-        let _compressed_size = tr.read_u64()?;
-        let _raw_size = tr.read_u64()?;
+        let compressed_size = tr.read_u64()?;
+        let raw_size = tr.read_u64()?;
         if version >= 2 {
             let _flags = tr.read_u16()?;
             let _filter_flags = tr.read_u16()?;
@@ -871,15 +881,22 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
                         return Ok(None);
                     }
                     let abs = payloads_base
-                        .checked_add(entry_offset as usize)
-                        .filter(|&p| p < data.len())
+                        .checked_add(usize::try_from(entry_offset).unwrap_or(usize::MAX))
+                        .filter(|&p| p < payloads_end)
                         .ok_or_else(|| ParseError::InvalidData {
                             offset: trailer_pos as u64,
                             message: format!(
                                 "FPackageTrailer local payload offset {entry_offset} out of bounds"
                             ),
                         })?;
-                    Ok(Some(abs))
+                    super::bulk::decode_trailer_payload(
+                        &data[..payloads_end],
+                        abs,
+                        compressed_size,
+                        raw_size,
+                        decompress_compressed_buffer,
+                    )
+                    .map(Some)
                 }
                 1 => Err(ParseError::Unsupported(
                     "FPackageTrailer payload is referenced in an external workspace domain file"
@@ -1228,6 +1245,13 @@ mod tests {
         let sound = read_sound_wave(&pkg, &pkg.exports[0], &data, Some(ubulk)).unwrap();
         assert_eq!(sound.format, AudioFormat::Ogg);
         assert_eq!(sound.data, b"OggS_part1_part2_tail");
+
+        let size_at = data.len() - 4;
+        data[size_at..].copy_from_slice(&15i32.to_le_bytes());
+        assert!(
+            matches!(read_sound_wave(&pkg, &pkg.exports[0], &data, Some(ubulk)),
+            Err(ParseError::InvalidData {message, ..}) if message.contains("AudioDataSize"))
+        );
     }
 
     #[test]

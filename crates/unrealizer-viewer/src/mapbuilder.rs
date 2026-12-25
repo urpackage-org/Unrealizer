@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
+use crate::builder::{KnownFile, Unsaved};
 use eframe::egui::{self, RichText};
 use glam::{Mat4, Vec3};
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::ir::IrSkeletalMesh;
 use unrealizer_core::mapbuild::geometry::append_polys;
 use unrealizer_core::mapbuild::pieces::export_gltf;
@@ -46,6 +48,9 @@ pub struct MapBuilder {
     /// Preview mesh per item, keyed by everything but the location.
     previews: HashMap<String, Arc<ViewMesh>>,
     project_file: String,
+    confirmed_file: String,
+    unsaved: Unsaved<MapProject>,
+    known_file: KnownFile,
     export_dir: String,
     picker: crate::file_dialog::InlinePicker,
     snap: bool,
@@ -114,12 +119,18 @@ fn find_install(game: TargetGame) -> Option<PathBuf> {
 impl Default for MapBuilder {
     fn default() -> Self {
         let out = crate::prefs::user_output_dir("maps");
+        let project = MapProject::starter("DM-MyFirstMap", TargetGame::Ut2004);
+        let mut unsaved = Unsaved::default();
+        unsaved.saved(project.clone());
         MapBuilder {
-            project: MapProject::starter("DM-MyFirstMap", TargetGame::Ut2004),
+            project,
+            unsaved,
+            known_file: KnownFile::default(),
             selected: None,
             cache: PieceCache::default(),
             previews: HashMap::new(),
             project_file: out.join("DM-MyFirstMap.map.json").display().to_string(),
+            confirmed_file: out.join("DM-MyFirstMap.map.json").display().to_string(),
             export_dir: out.display().to_string(),
             picker: crate::file_dialog::InlinePicker::default(),
             snap: true,
@@ -178,6 +189,18 @@ fn hue_rgb(hue: u8, saturation: u8) -> [f32; 3] {
     unrealizer_core::ir::math::ue_light_hsv_to_rgb(hue, saturation)
 }
 
+fn centered_crop(mut vertices: impl Iterator<Item = [f32; 3]>) -> CropBox {
+    let first = Vec3::from(vertices.next().unwrap_or_default());
+    let (lo, hi) = vertices.fold((first, first), |(lo, hi), v| {
+        (lo.min(v.into()), hi.max(v.into()))
+    });
+    let center = (lo + hi) * 0.5;
+    CropBox {
+        min: (center - Vec3::splat(1024.0)).into(),
+        max: (center + Vec3::splat(1024.0)).into(),
+    }
+}
+
 fn preview_key(item: &MapItem, selected: bool) -> String {
     let mut at_origin = item.clone();
     at_origin.location = [0.0; 3];
@@ -217,6 +240,7 @@ impl MapBuilder {
         }
         let inside_out = g.csg == Some(Csg::Subtract);
         let mut mesh = IrSkeletalMesh::new(item.display_name());
+        mesh.meters_per_uu = unrealizer_core::ir::METERS_PER_UU_UE1_UE2;
         append_polys(
             &mut mesh,
             &g.geometry.polys,
@@ -302,10 +326,18 @@ impl MapBuilder {
         let Some(project) = restored else {
             return false;
         };
+        self.selected = self.selected.and_then(|i| {
+            let item = self.project.items.get(i)?;
+            if project.items.get(i) == Some(item) {
+                return Some(i);
+            }
+            project
+                .items
+                .iter()
+                .position(|other| other == item)
+                .or_else(|| (project.items.len() == self.project.items.len()).then_some(i))
+        });
         self.project = project;
-        if self.selected.is_some_and(|i| i >= self.project.items.len()) {
-            self.selected = None;
-        }
         self.dirty = true;
         true
     }
@@ -319,14 +351,75 @@ impl MapBuilder {
     }
 
     fn open_project_file(&mut self, path: &Path) -> anyhow::Result<String> {
-        let text = std::fs::read_to_string(path)?;
-        let project = MapProject::from_json(&text)?;
+        self.project_file.clone_from(&self.confirmed_file);
+        let path = std::path::absolute(path)?;
+        let text = std::fs::read_to_string(&path)?;
+        let mut project = MapProject::from_json(&text)?;
+        if let Some(dir) = path.parent() {
+            for item in &mut project.items {
+                if let ItemKind::Mesh { package, .. } = &mut item.kind {
+                    if package.is_relative() {
+                        *package = dir.join(&*package);
+                    }
+                }
+            }
+        }
         let note = format!("Opened map {}", project.name);
+        self.confirmed_file = path.display().to_string();
+        self.project_file.clone_from(&self.confirmed_file);
         self.project = project;
+        self.unsaved.saved(self.project.clone());
+        self.known_file.note(&path);
+        self.cache = PieceCache::default();
+        self.previews.clear();
+        self.last_steps = None;
         self.selected = None;
         self.history.clear();
         self.dirty = true;
         Ok(note)
+    }
+
+    fn project_json(&self, path: &Path) -> std::io::Result<String> {
+        let path = std::path::absolute(path)?;
+        let mut project = self.project.clone();
+        if let Some(dir) = path.parent() {
+            for item in &mut project.items {
+                if let ItemKind::Mesh { package, .. } = &mut item.kind {
+                    if let Ok(rel) = package.strip_prefix(dir) {
+                        *package = rel.to_path_buf();
+                    }
+                }
+            }
+        }
+        serde_json::to_string_pretty(&project).map_err(std::io::Error::other)
+    }
+
+    fn save_project_file(&mut self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = crate::prefs::non_empty_parent(path) {
+            std::fs::create_dir_all(dir)?;
+        }
+        write_atomic(path, self.project_json(path)?.as_bytes())?;
+        self.confirmed_file = path.display().to_string();
+        self.unsaved.saved(self.project.clone());
+        self.known_file.note(path);
+        Ok(())
+    }
+
+    /// Save, but ask once before replacing a file not seen here.
+    fn save_or_ask(&mut self, path: &Path) -> std::io::Result<()> {
+        let json = self.project_json(path)?;
+        self.known_file.check(path, json.as_bytes())?;
+        self.save_project_file(path)
+    }
+
+    fn may_replace(&mut self, target: &str, events: &mut Vec<MapEvent>) -> bool {
+        let ok = self.unsaved.may_replace(self.project.clone(), target);
+        if !ok {
+            events.push(MapEvent::Error(
+                "There are unsaved changes. Open again to drop them.".into(),
+            ));
+        }
+        ok
     }
 
     fn add(&mut self, mut item: MapItem) {
@@ -436,12 +529,14 @@ impl MapBuilder {
                     {
                         self.project =
                             MapProject::starter(self.project.name.clone(), self.project.game);
+                        self.last_steps = None;
                         self.selected = None;
                         self.dirty = true;
                     }
                     if ui.button("🗋 Empty").clicked() {
                         self.project =
                             MapProject::new(self.project.name.clone(), self.project.game);
+                        self.last_steps = None;
                         self.selected = None;
                         self.dirty = true;
                     }
@@ -454,17 +549,18 @@ impl MapBuilder {
                 ui.horizontal(|ui| {
                     if ui.button("📂 Open").clicked() {
                         let path = PathBuf::from(self.project_file.trim());
-                        match self.open_project_file(&path) {
-                            Ok(note) => events.push(MapEvent::Info(note)),
-                            Err(e) => events.push(MapEvent::Error(format!("Open failed: {e:#}"))),
+                        if self.may_replace(&crate::builder::path_target_key(&path), events) {
+                            match self.open_project_file(&path) {
+                                Ok(note) => events.push(MapEvent::Info(note)),
+                                Err(e) => {
+                                    events.push(MapEvent::Error(format!("Open failed: {e:#}")))
+                                }
+                            }
                         }
                     }
                     if ui.button("💾 Save").clicked() {
                         let path = PathBuf::from(self.project_file.trim());
-                        let result = crate::prefs::non_empty_parent(&path)
-                            .map_or(Ok(()), std::fs::create_dir_all)
-                            .and_then(|_| std::fs::write(&path, self.project.to_json()));
-                        match result {
+                        match self.save_or_ask(&path) {
                             Ok(()) => events.push(MapEvent::Saved(
                                 crate::saved::Saved::new(
                                     format!("Saved {}", path.display()),
@@ -625,11 +721,13 @@ impl MapBuilder {
                         .clicked()
                 {
                     if let Some((path, _)) = selection {
-                        let crop = CropBox {
-                            min: [-1024.0, -1024.0, -1024.0],
-                            max: [1024.0, 1024.0, 1024.0],
-                        };
-                        self.add_asset(path, None, Some(crop), events);
+                        match self.cache.get(path, None, &None) {
+                            Ok(piece) => {
+                                let crop = centered_crop(piece.geometry.polys.iter().flat_map(|p| p.verts.iter().copied()));
+                                self.add_asset(path, None, Some(crop), events);
+                            }
+                            Err(e) => events.push(MapEvent::Error(format!("Map Builder: {e}"))),
+                        }
                     }
                 }
             });
@@ -974,11 +1072,10 @@ impl MapBuilder {
         std::fs::create_dir_all(&dir)?;
         let out = t3d::write(&self.project, &mut self.cache);
         let t3d_name = format!("{safe_name}.t3d");
-        std::fs::write(dir.join(&t3d_name), &out.text)?;
-        std::fs::write(
-            dir.join(format!("{safe_name}.map.json")),
-            self.project.to_json(),
-        )?;
+        let json_path = dir.join(format!("{safe_name}.map.json"));
+        let json = self.project_json(&json_path)?;
+        write_atomic(&dir.join(&t3d_name), out.text.as_bytes())?;
+        write_atomic(&json_path, json.as_bytes())?;
         export_gltf(&self.project, &mut self.cache, &dir.join("gltf"))?;
         Ok((
             dir,
@@ -1241,10 +1338,12 @@ mod tests {
         let tex = PackageEntry {
             name: "Wal2".into(),
             class: "Texture".into(),
+            export_index: None,
         };
         let mesh = PackageEntry {
             name: "Soldier".into(),
             class: "LodMesh".into(),
+            export_index: None,
         };
         assert_eq!(
             picked_texture(Some((pkg, Some(&tex)))),
@@ -1382,6 +1481,150 @@ mod tests {
     }
 
     #[test]
+    fn undo_tracks_selected_item_through_reorder_and_removal() {
+        let mut b = MapBuilder::default();
+        b.history.record(&b.project);
+        b.project.items.swap(0, 1);
+        b.selected = Some(0);
+        assert!(b.step(Step::Undo));
+        assert_eq!(b.selected, Some(1));
+        assert!(b.step(Step::Redo));
+        assert_eq!(b.selected, Some(0));
+        b.project.items[0].label = "Edited".into();
+        assert!(b.step(Step::Undo));
+        assert_eq!(b.selected, Some(0));
+        b.project.items.insert(
+            0,
+            MapItem::new(ItemKind::PlayerStart { team: None }, [999.0; 3]),
+        );
+        assert!(b.step(Step::Undo));
+        assert_eq!(b.selected, None);
+    }
+
+    #[test]
+    fn crop_uses_uncropped_bounds() {
+        let crop = centered_crop([[4000., -20., -50.], [6000., 60., 50.]].into_iter());
+        assert_eq!(crop.min, [3976., -1004., -1024.]);
+        assert_eq!(crop.max, [6024., 1044., 1024.]);
+    }
+
+    fn map_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("map-{tag}-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_open_restores_last_map_destination() {
+        let dir = map_dir("failed-open");
+        let good = dir.join("A.json");
+        let bad = dir.join("B.json");
+        let mut b = MapBuilder::default();
+        b.save_project_file(&good).unwrap();
+        std::fs::write(&bad, "broken").unwrap();
+        b.project_file = bad.display().to_string();
+        assert!(b.open_project_file(&bad).is_err());
+        let dest = PathBuf::from(&b.project_file);
+        assert_eq!(dest, good);
+        b.save_project_file(&dest).unwrap();
+        assert_eq!(std::fs::read(&bad).unwrap(), b"broken");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_map_replaces_file_without_truncating_previous_copy() {
+        let dir = map_dir("atomic");
+        let path = dir.join("map.json");
+        let old = dir.join("original");
+        std::fs::write(&path, "sentinel").unwrap();
+        std::fs::hard_link(&path, &old).unwrap();
+        MapBuilder::default().save_project_file(&path).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"sentinel");
+        MapProject::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_over_another_map_needs_a_second_save() {
+        let dir = map_dir("other");
+        let path = dir.join("map.json");
+        // The last session's map.
+        MapBuilder::default().save_or_ask(&path).unwrap();
+        let mut b = MapBuilder::default();
+        b.project.name = "DM-Other".into();
+        assert!(b.save_or_ask(&path).is_err());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("DM-Other"));
+        b.save_or_ask(&path).unwrap();
+        // An opened map saves without a question.
+        let mut b = MapBuilder::default();
+        b.open_project_file(&path).unwrap();
+        assert_eq!(b.project.name, "DM-Other");
+        b.project.name = "DM-Third".into();
+        b.save_or_ask(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_map_package_round_trips() {
+        let dir = map_dir("relative");
+        let file = dir.join("map.json");
+        let mut project = MapProject::new("DM-Test", TargetGame::Ut2004);
+        project.items.push(MapItem::new(
+            ItemKind::Mesh {
+                package: "Meshes/A.usx".into(),
+                object: None,
+                crop: None,
+            },
+            [0.; 3],
+        ));
+        std::fs::write(&file, project.to_json()).unwrap();
+        let mut b = MapBuilder::default();
+        b.open_project_file(&file).unwrap();
+        assert!(
+            matches!(&b.project.items[0].kind, ItemKind::Mesh{package,..} if package == &dir.join("Meshes/A.usx"))
+        );
+        b.save_project_file(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), project.to_json());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_map_retries_cached_failures() {
+        let dir = map_dir("cache");
+        let path = dir.join("missing.usx");
+        let mut b = MapBuilder::default();
+        let missing = b.cache.get(&path, None, &None).unwrap_err();
+        b.preview(0).unwrap();
+        assert!(!b.previews.is_empty());
+        std::fs::write(&path, "invalid package").unwrap();
+        let file = dir.join("project.json");
+        b.save_project_file(&file).unwrap();
+        b.open_project_file(&file).unwrap();
+        assert!(b.previews.is_empty());
+        let error = b.cache.get(&path, None, &None).unwrap_err();
+        assert_ne!(error, missing);
+        assert_eq!(
+            error,
+            PieceCache::default().get(&path, None, &None).unwrap_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_map_clears_play_instructions() {
+        let dir = map_dir("steps");
+        let file = dir.join("B.json");
+        std::fs::write(&file, MapProject::new("B", TargetGame::Ut2004).to_json()).unwrap();
+        let mut b = MapBuilder {
+            last_steps: Some("Import A in UT99".into()),
+            ..Default::default()
+        };
+        b.open_project_file(&file).unwrap();
+        assert!(b.last_steps.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn export_sanitizes_traversal_and_illegal_map_names() {
         let root = std::env::temp_dir().join(format!(
             "unrealizer-mapbuilder-export-{}",
@@ -1432,6 +1675,14 @@ mod tests {
         assert_eq!(b.project.name, "DM-Loaded");
         assert!(!b.can_undo());
         assert!(!b.can_redo());
+        // Loaded or saved projects open at once; edited ones ask first per target.
+        assert!(b.may_replace("file:/a.map.json", &mut Vec::new()));
+        b.project.name = "Edited".into();
+        assert!(!b.may_replace("file:/a.map.json", &mut Vec::new()));
+        assert!(!b.may_replace("file:/b.map.json", &mut Vec::new()));
+        assert!(b.may_replace("file:/b.map.json", &mut Vec::new()));
+        b.save_project_file(&file).unwrap();
+        assert!(b.may_replace("file:/c.map.json", &mut Vec::new()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -95,7 +95,7 @@ impl ConvertedPackage {
     pub fn write_to(&self, output: &Path) -> std::io::Result<std::path::PathBuf> {
         let out = output.to_path_buf();
         if self.errors.is_empty() {
-            std::fs::write(&out, &self.body_bytes)?;
+            crate::files::write_atomic(&out, &self.body_bytes)?;
         }
         Ok(out)
     }

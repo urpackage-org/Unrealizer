@@ -234,8 +234,9 @@ pub fn game_for_package_version(version: i32) -> Option<Game> {
 }
 
 /// [`game_for_package_version`] of the package file at `path`, read from its
-/// first 8 bytes (tag, then the version in the low 16 bits). `None` for
-/// anything else, including compressed `.uz2` files.
+/// first 8 bytes (tag, version, licensee). `None` for Unreal II and Unreal
+/// Championship, whose versions overlap UT2004's, and for anything else,
+/// including compressed `.uz2` files.
 pub fn package_game(path: &Path) -> Option<Game> {
     use std::io::Read;
     let mut head = [0u8; 8];
@@ -243,7 +244,20 @@ pub fn package_game(path: &Path) -> Option<Game> {
     if u32::from_le_bytes([head[0], head[1], head[2], head[3]]) != 0x9E2A_83C1 {
         return None;
     }
-    game_for_package_version(i32::from(u16::from_le_bytes([head[4], head[5]])))
+    let word = |i| i32::from(u16::from_le_bytes([head[i], head[i + 1]]));
+    versions_game(word(4), word(6))
+}
+
+/// [`package_game`] of a package that is already open.
+pub fn header_game(header: &crate::package::PackageHeader) -> Option<Game> {
+    versions_game(header.version, header.licensee_version)
+}
+
+fn versions_game(version: i32, licensee: i32) -> Option<Game> {
+    match (version, licensee) {
+        (110, 1331 | 1585 | 2481 | 2609) | (119, 28..=30) => None,
+        _ => game_for_package_version(version),
+    }
 }
 
 /// Package folders of this machine's install of `game` (detected once from
@@ -337,6 +351,16 @@ fn blocked(what: &str) -> FileStatus {
     ))
 }
 
+fn validate_ut2004_plan(name: &str, files: &mut [PlannedFile], root: &Path) -> Vec<String> {
+    if let Err(reason) = check_package_name(name) {
+        for f in files {
+            f.status = FileStatus::Blocked(reason.clone());
+        }
+        return Vec::new();
+    }
+    ut2004::build_steps(root, name)
+}
+
 /// Plan a character install. For UE5 projects the plan's files are the glTF
 /// folder written by `convert --to gltf` / `mix`.
 pub fn plan_character_install(install: &GameInstall, character: &str) -> InstallPlan {
@@ -346,7 +370,7 @@ pub fn plan_character_install(install: &GameInstall, character: &str) -> Install
         description: description.into(),
         status,
     };
-    let (files, playable, notes): (Vec<PlannedFile>, bool, Vec<String>) = match install.game {
+    let (mut files, playable, notes): (Vec<PlannedFile>, bool, Vec<String>) = match install.game {
         Game::Ut99 => (
             vec![
                 file(
@@ -432,7 +456,7 @@ pub fn plan_character_install(install: &GameInstall, character: &str) -> Install
             .unwrap_or_default(),
     };
     let build_steps = match install.game {
-        Game::Ut2004 => ut2004::build_steps(&install.root, &name),
+        Game::Ut2004 => validate_ut2004_plan(&name, &mut files, &install.root),
         _ => Vec::new(),
     };
     InstallPlan {
@@ -455,7 +479,7 @@ pub fn plan_weapon_install(install: &GameInstall, weapon: &str) -> InstallPlan {
         description: description.into(),
         status,
     };
-    let (files, playable, notes): (Vec<PlannedFile>, bool, Vec<String>) = match install.game {
+    let (mut files, playable, notes): (Vec<PlannedFile>, bool, Vec<String>) = match install.game {
         Game::Ut2004 => (
             vec![
                 file(
@@ -549,7 +573,7 @@ pub fn plan_weapon_install(install: &GameInstall, weapon: &str) -> InstallPlan {
     };
     let build_steps = match install.game {
         Game::Ut2004 => {
-            let mut steps = ut2004::build_steps(&install.root, &name);
+            let mut steps = validate_ut2004_plan(&name, &mut files, &install.root);
             // The shared steps end with the character menu, which has no
             // weapons in it.
             if let Some(last) = steps.last_mut() {
@@ -586,8 +610,15 @@ pub fn apply_install(
     if plan.game == Game::Ut2004 {
         check_package_name(&plan.character).map_err(ParseError::Unsupported)?;
         // Both mixers stage the .uc that later identifies a generated package.
-        if !overwrite {
+        if overwrite {
+            crate::script::compile::check_package_conflicts(&plan.root, &plan.character)
+                .map_err(ParseError::Unsupported)?;
+        } else {
             check_package_owner(&plan.root, &plan.character).map_err(ParseError::Unsupported)?;
+        }
+        let upl = PathBuf::from(format!("System/{}.upl", plan.character));
+        if plan.files.iter().any(|f| f.path == upl) {
+            ut2004::check_player_name(&plan.root, &plan.character)?;
         }
     }
     if let Some(f) = plan.files.iter().find(|f| f.status != FileStatus::Ready) {
@@ -643,7 +674,7 @@ pub fn apply_install(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, &payloads[rel])?;
+        crate::files::write_atomic(&dest, &payloads[rel])?;
         written.push(dest);
     }
     Ok(written)
@@ -653,7 +684,7 @@ pub fn apply_install(
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
+    pub(super) fn tmp(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("unrealizer-games-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -664,6 +695,92 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn stock_search_respects_ue2_licensees() {
+        let root = tmp("stock-search");
+        let path = root.join("Map.ut2");
+        for (v, lic, want) in [
+            (110u16, 2481u16, None),
+            (110, 1331, None),
+            (119, 30, None),
+            (119, 29, None),
+            (119, 25, Some(Game::Ut2004)),
+            (119, 26, Some(Game::Ut2004)),
+            (128, 29, Some(Game::Ut2004)),
+        ] {
+            let mut bytes = crate::package::PACKAGE_FILE_TAG.to_le_bytes().to_vec();
+            bytes.extend(v.to_le_bytes());
+            bytes.extend(lic.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(package_game(&path), want);
+            assert_eq!(versions_game(v.into(), lic.into()), want);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reserved_names_block_both_previews() {
+        let install = GameInstall {
+            game: Game::Ut2004,
+            root: tmp("blocked"),
+        };
+        for plan in [plan_character_install, plan_weapon_install] {
+            let blocked = plan(&install, "xplayersL1");
+            assert!(!blocked.is_installable() && blocked.build_steps.is_empty());
+            assert!(
+                matches!(&blocked.files[0].status, FileStatus::Blocked(reason) if reason.contains("stock game package"))
+            );
+            assert!(plan(&install, "Custom").is_installable());
+        }
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    fn install_fixture(tag: &str, name: &str) -> (InstallPlan, HashMap<PathBuf, Vec<u8>>) {
+        let install = GameInstall {
+            game: Game::Ut2004,
+            root: tmp(tag),
+        };
+        let plan = plan_character_install(&install, name);
+        let payloads = plan
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), b"new".to_vec()))
+            .collect();
+        (plan, payloads)
+    }
+
+    #[test]
+    fn animation_package_blocks_same_named_install() {
+        let (plan, data) = install_fixture("shadow", "HumanFemaleA");
+        touch(&plan.root.join("Animations/humanfemalea.ukx"));
+        for overwrite in [false, true] {
+            assert!(apply_install(&plan, &data, overwrite)
+                .unwrap_err()
+                .to_string()
+                .contains("ukx"));
+        }
+        assert!(!plan.root.join("HumanFemaleA").exists());
+        std::fs::remove_dir_all(plan.root).unwrap();
+    }
+
+    #[test]
+    fn roster_names_cannot_be_shadowed() {
+        let (plan, data) = install_fixture("roster", "Diva");
+        let roster = plan.root.join("System/xplayersL1.upl");
+        touch(&roster);
+        std::fs::write(
+            roster,
+            r#"Player=(DefaultName="DIVA",Mesh=HumanFemaleA.EgyptFemaleA)"#,
+        )
+        .unwrap();
+        assert!(apply_install(&plan, &data, true)
+            .unwrap_err()
+            .to_string()
+            .contains("xplayersL1.upl"));
+        assert!(!plan.root.join("Diva").exists());
+        std::fs::remove_dir_all(plan.root).unwrap();
     }
 
     #[test]

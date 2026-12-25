@@ -4,7 +4,7 @@
 //! `UnMesh2.h`): raw per-bone keyframe tracks (`AnalogTrack`), grouped by
 //! `MotionChunk` and sliced into sequences by `FMeshAnimSeq`.
 //!
-//! Unlike UE1, UE2 applies no X-mirror (that happens in UE1's `Upgrade()`),
+//! Unlike UE1, UE2 needs no axis flip (its keys are stored already flipped),
 //! stores a leading `Version` field, serializes `FMeshAnimSeq` with an `f28`
 //! prefix (version >= 115), a `Groups` array, and a per-notify object
 //! reference (version >= 112).
@@ -561,7 +561,12 @@ fn script_notify_name(pkg: &Package, data: &[u8], reference: i32) -> Option<Stri
 fn track_bone(skeleton: &IrSkeleton, j: usize, name: &str) -> Option<usize> {
     match skeleton.bones.get(j) {
         Some(b) if b.name.eq_ignore_ascii_case(name) => Some(j),
-        _ => skeleton.bone_index(name),
+        _ => skeleton.bone_index(name).or_else(|| {
+            skeleton
+                .bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(name))
+        }),
     }
 }
 
@@ -707,6 +712,7 @@ mod tests {
         assert_eq!(track_bone(&skeleton, 2, "bip01 spine"), Some(2));
         // Animation bone order differs from the mesh: fall back to the name.
         assert_eq!(track_bone(&skeleton, 0, "Bip01 Spine"), Some(2));
+        assert_eq!(track_bone(&skeleton, 2, "bip01"), Some(0));
         assert_eq!(track_bone(&skeleton, 5, "Nope"), None);
     }
 }

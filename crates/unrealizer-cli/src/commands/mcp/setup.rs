@@ -248,6 +248,49 @@ fn run_write(
     Ok(())
 }
 
+/// The options in an existing entry's argument list that setup does not write
+/// itself (`--game`, `--ue`, `--timeout`, ...), in order.
+fn added_options(existing: &[Value]) -> Vec<Value> {
+    let words: Vec<&str> = existing.iter().filter_map(Value::as_str).collect();
+    // Cargo and similar launchers put their own options before the separator.
+    let start = words.iter().position(|&w| w == "--").map_or(0, |i| i + 1);
+    let mut words = words[start..].iter();
+    let mut kept = Vec::new();
+    loop {
+        match words.next().copied() {
+            Some("mcp") => break,
+            Some("--json") => kept.push(Value::from("--json")),
+            Some(arg)
+                if matches!(
+                    arg.split('=').next(),
+                    Some("--game" | "--ue" | "--usmap" | "--aes-key")
+                ) =>
+            {
+                kept.push(Value::from(arg));
+                if !arg.contains('=') {
+                    let Some(&value) = words.next() else {
+                        return Vec::new();
+                    };
+                    kept.push(Value::from(value));
+                }
+            }
+            Some(_) => {}
+            None => return Vec::new(),
+        }
+    }
+    while let Some(&word) = words.next() {
+        match word {
+            "--output-dir" => {
+                words.next();
+            }
+            "--allow-install" | "--allow-write-anywhere" => {}
+            _ if word.starts_with("--output-dir=") => {}
+            _ => kept.push(Value::from(word)),
+        }
+    }
+    kept
+}
+
 /// Merge `"unrealizer"` into `config_path`'s MCP server map (`"servers"` for
 /// VS Code, `"mcp"` for opencode, `"mcpServers"` for the rest), writing a `<file>.bak` backup if the
 /// file already existed and no `.bak` exists yet. Preserves symlinks and file
@@ -259,6 +302,9 @@ pub fn install_mcp_entry(
     server_args: &[String],
 ) -> anyhow::Result<Option<PathBuf>> {
     let existed = config_path.exists();
+    if !existed && std::fs::symlink_metadata(config_path).is_ok() {
+        bail!("cannot resolve config link {}", config_path.display());
+    }
     let target_path = if existed {
         std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf())
     } else {
@@ -304,7 +350,28 @@ pub fn install_mcp_entry(
     let servers_obj = servers_val
         .as_object_mut()
         .with_context(|| format!("`{section_key}` in config must be a JSON object"))?;
-    servers_obj.insert("unrealizer".to_string(), entry);
+    if let Some(Value::Object(existing)) = servers_obj.get_mut("unrealizer") {
+        for (key, value) in entry.as_object().context("invalid server entry")? {
+            let mut value = value.clone();
+            // opencode keeps the program and its arguments in one list.
+            if let (Some(new), Some(Value::Array(old))) = (value.as_array_mut(), existing.get(key))
+            {
+                let args = if key == "command" {
+                    old.get(1..).unwrap_or_default()
+                } else {
+                    old
+                };
+                new.extend(added_options(args));
+            }
+            // Jan and opencode supply defaults for new servers.
+            if !matches!(key.as_str(), "env" | "active" | "enabled") || !existing.contains_key(key)
+            {
+                existing.insert(key.clone(), value);
+            }
+        }
+    } else {
+        servers_obj.insert("unrealizer".to_string(), entry);
+    }
 
     let backup = if existed {
         let bak_name = format!(
@@ -380,6 +447,89 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn install_preserves_custom_server_settings() {
+        let dir = TempDir::new("custom");
+        for client in [AiClient::Cursor, AiClient::Jan] {
+            let cfg = dir.0.join("mcp.json");
+            std::fs::write(
+                &cfg,
+                r#"{"mcpServers":{"unrealizer":{"command":"old","env":{"LANG":"C"},"timeout":60,"active":false}}}"#,
+            )
+            .unwrap();
+            install_mcp_entry(&cfg, client, "new", &["mcp".into()]).unwrap();
+            let data: Value = serde_json::from_slice(&std::fs::read(cfg).unwrap()).unwrap();
+            let entry = &data["mcpServers"]["unrealizer"];
+            assert_eq!(entry["command"], "new");
+            assert_eq!(entry["args"], json!(["mcp"]));
+            assert_eq!(entry["env"]["LANG"], "C");
+            assert_eq!(entry["timeout"], 60);
+            assert_eq!(entry["active"], false);
+        }
+    }
+
+    #[test]
+    fn setup_distinguishes_game_value_from_subcommand() {
+        let args = json!(["--game", "mcp", "--ue", "4.27", "mcp", "--timeout", "600"]);
+        assert_eq!(
+            added_options(args.as_array().unwrap()),
+            ["--game", "mcp", "--ue", "4.27", "--timeout", "600"]
+        );
+    }
+
+    #[test]
+    fn setup_drops_cargo_wrapper() {
+        let args = json!(["run", "--release", "--", "mcp", "--timeout", "600"]);
+        assert_eq!(
+            added_options(args.as_array().unwrap()),
+            ["--timeout", "600"]
+        );
+    }
+
+    #[test]
+    fn install_keeps_options_the_user_added() {
+        let dir = TempDir::new("options");
+        let cfg = dir.0.join("mcp.json");
+        let new = ["mcp", "--output-dir", "/new"].map(String::from);
+        for (client, section, key, first) in [
+            (AiClient::Cursor, "mcpServers", "args", None),
+            (AiClient::OpenCode, "mcp", "command", Some("unrealizer")),
+        ] {
+            let mut old: Vec<&str> = first.map(|_| "old").into_iter().collect();
+            old.extend([
+                "--ue",
+                "4.15",
+                "mcp",
+                "--output-dir",
+                "/old",
+                "--allow-install",
+            ]);
+            old.extend(["--game", "/Games/UT4", "--timeout", "600"]);
+            let data = json!({section: {"unrealizer": {key: old}}});
+            std::fs::write(&cfg, data.to_string()).unwrap();
+            let mut want: Vec<&str> = first.into_iter().collect();
+            want.extend(["mcp", "--output-dir", "/new", "--ue", "4.15"]);
+            want.extend(["--game", "/Games/UT4", "--timeout", "600"]);
+            for _ in 0..2 {
+                install_mcp_entry(&cfg, client, "unrealizer", &new).unwrap();
+                let data: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+                assert_eq!(data[section]["unrealizer"][key], json!(want));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_dangling_config_link() {
+        let dir = TempDir::new("dangling");
+        let cfg = dir.0.join("mcp.json");
+        let target = dir.0.join("missing.json");
+        std::os::unix::fs::symlink(&target, &cfg).unwrap();
+        assert!(install_mcp_entry(&cfg, AiClient::Cursor, "unrealizer", &[]).is_err());
+        assert_eq!(std::fs::read_link(cfg).unwrap(), target);
+        assert!(!target.exists());
     }
 
     #[test]
@@ -479,5 +629,21 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&jan).unwrap()).unwrap();
         assert_eq!(v["mcpSettings"]["toolCallTimeoutSeconds"], 30);
         assert_eq!(v["mcpServers"]["unrealizer"]["active"], true);
+    }
+
+    #[test]
+    fn added_options_skips_launcher_command_before_mcp() {
+        let existing = vec![
+            Value::from("/usr/bin/unrealizer"),
+            Value::from("mcp"),
+            Value::from("--timeout"),
+            Value::from("600"),
+        ];
+        assert_eq!(
+            added_options(&existing),
+            vec![Value::from("--timeout"), Value::from("600")]
+        );
+        let missing = vec![Value::from("/usr/bin/unrealizer"), Value::from("serve")];
+        assert!(added_options(&missing).is_empty());
     }
 }

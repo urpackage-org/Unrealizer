@@ -197,6 +197,7 @@ enum Action {
     ToggleRoot(usize),
     SetRoot(PathBuf),
     Reveal(PathBuf),
+    OpenArchive(PathBuf),
     Refresh(PathBuf),
     Event(TreeEvent),
 }
@@ -354,6 +355,26 @@ impl ContentTree {
             self.open.insert(d.to_path_buf());
             dir = d.parent();
         }
+    }
+
+    pub fn open_archive(&mut self, path: &Path) {
+        self.filter.clear();
+        if let Some(root) = self.roots.iter_mut().find(|r| path.starts_with(&r.path)) {
+            root.open = true;
+            for parent in path.ancestors().skip(1).take_while(|p| *p != root.path) {
+                self.open.insert(parent.to_owned());
+            }
+        } else if let Some(parent) = path.parent() {
+            self.set_root(parent.to_owned());
+        }
+        self.open.insert(path.to_owned());
+    }
+
+    fn refresh(&mut self, path: &Path, events: &mut Vec<TreeEvent>) {
+        self.dirs.remove(path);
+        self.listings.retain(|p, _| !p.starts_with(path));
+        self.archives.retain(|p, _| !p.starts_with(path));
+        self.ensure_dir(path, events);
     }
 
     fn poll_listings(&mut self, events: &mut Vec<TreeEvent>) {
@@ -514,12 +535,7 @@ impl ContentTree {
                 let tip = format!("{}\n{OPEN_HINT}", hit.path.display());
                 let r = row(ui, 0, None, icon, &label, selected, Some(hit.family), &tip);
                 if r.clicked || r.double_clicked {
-                    let ev = if is_recipe {
-                        TreeEvent::OpenRecipe(hit.path.clone())
-                    } else {
-                        TreeEvent::Load(hit.path.clone(), None)
-                    };
-                    actions.push(Action::Event(ev));
+                    actions.push(open_search_hit(&hit.path));
                 }
                 r.response.context_menu(|ui| {
                     if is_recipe {
@@ -527,7 +543,7 @@ impl ContentTree {
                             actions.push(Action::Event(TreeEvent::OpenRecipe(hit.path.clone())));
                         }
                     } else if ui.button("Open").clicked() {
-                        actions.push(Action::Event(TreeEvent::Load(hit.path.clone(), None)));
+                        actions.push(open_search_hit(&hit.path));
                     }
                     if ui.button("🔍 Reveal in folder tree").clicked() {
                         actions.push(Action::Reveal(hit.path.clone()));
@@ -561,7 +577,7 @@ impl ContentTree {
             let icon = if main { "🗁" } else { "🎮" };
             let tip = format!("{}\n{FOLDER_HINT}", root.path.display());
             let r = row(ui, 0, Some(root.open), icon, &root.label, false, None, &tip);
-            if r.toggled || r.clicked {
+            if r.toggled || (r.clicked && !r.double_clicked) {
                 actions.push(Action::ToggleRoot(i));
             }
             r.response.context_menu(|ui| {
@@ -622,10 +638,8 @@ impl ContentTree {
                     self.filter.clear();
                     self.reveal(&path);
                 }
-                Action::Refresh(path) => {
-                    self.dirs.remove(&path);
-                    self.ensure_dir(&path, &mut events);
-                }
+                Action::OpenArchive(path) => self.open_archive(&path),
+                Action::Refresh(path) => self.refresh(&path, &mut events),
                 Action::Event(e) => events.push(e),
             }
         }
@@ -757,7 +771,7 @@ impl ContentTree {
                     None,
                     &tip,
                 );
-                if r.toggled || r.clicked {
+                if r.toggled || (r.clicked && !r.double_clicked) {
                     actions.push(Action::Toggle(entry.path.clone()));
                 }
                 r.response.context_menu(|ui| {
@@ -1076,6 +1090,16 @@ impl ContentTree {
     }
 }
 
+fn open_search_hit(path: &Path) -> Action {
+    if loaders::is_archive(path) {
+        Action::OpenArchive(path.to_owned())
+    } else if loaders::is_recipe_file(path) {
+        Action::Event(TreeEvent::OpenRecipe(path.to_owned()))
+    } else {
+        Action::Event(TreeEvent::Load(path.to_owned(), None))
+    }
+}
+
 fn file_icon(path: &Path) -> &'static str {
     if loaders::is_recipe_file(path) {
         return "🔨";
@@ -1139,6 +1163,7 @@ fn class_icon(class: &str) -> &'static str {
         "material"
         | "materialinstance"
         | "materialinstanceconstant"
+        | "materialinstancetimevarying"
         | "shader"
         | "finalblend"
         | "combiner"
@@ -1324,6 +1349,17 @@ enum ClassKind {
     Script,
 }
 
+pub(crate) fn is_sound_class(class: &str) -> bool {
+    class_kind(class) == ClassKind::Sound
+}
+
+pub(crate) fn is_audio_file(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "wav" | "ogg" | "mp3" | "flac" | "opus"
+    )
+}
+
 fn class_kind(class: &str) -> ClassKind {
     match class_icon(class) {
         "🗺" => ClassKind::Map,
@@ -1498,10 +1534,23 @@ fn search_folders(
 
 /// Whether a `.mac` import script imports a mesh the viewer can open.
 fn mac_imports_mesh(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|b| {
-        b.len() < 256 * 1024
+    std::fs::File::open(path).is_ok_and(|file| mac_file_imports_mesh(&file))
+}
+
+fn mac_file_imports_mesh(file: &std::fs::File) -> bool {
+    use std::io::Read;
+    const LIMIT: u64 = 256 * 1024;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() < LIMIT)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes).is_ok_and(|n| {
+        n < LIMIT as usize
             && !unrealizer_core::assets::ue1::loose_model::parse_import_script(
-                &String::from_utf8_lossy(&b),
+                &String::from_utf8_lossy(&bytes),
             )
             .meshes
             .is_empty()
@@ -1640,6 +1689,7 @@ mod tests {
             object_hint(&PackageEntry {
                 name: name.into(),
                 class: class.into(),
+                export_index: None,
             })
         };
         let char_hint = hint("MercFemaleA", "SkeletalMesh");
@@ -1649,6 +1699,107 @@ mod tests {
         assert!(hint("Explo1", "Sound").contains("Double-click to play it."));
         assert!(hint("Shield", "Shader").contains("material (Shader)"));
         assert!(hint("xPawn", "Class").contains("UnrealScript editor"));
+    }
+
+    #[test]
+    fn a23_time_varying_instances_are_materials() {
+        let class = "MaterialInstanceTimeVarying";
+        assert!(loaders::is_material_or_texture_class(class));
+        assert_eq!(class_icon(class), "🎨");
+        assert!(matches!(class_kind(class), ClassKind::Image));
+    }
+
+    #[test]
+    fn a23_search_opens_archives_in_the_tree() {
+        let mut tree = ContentTree::default();
+        tree.set_root("Content".into());
+        for name in ["map.pak", "map.utoc"] {
+            let path = Path::new("Content/Paks").join(name);
+            tree.filter = "map".into();
+            let Action::OpenArchive(archive) = open_search_hit(&path) else {
+                panic!("archive sent to package loader")
+            };
+            tree.open_archive(&archive);
+            assert!(tree.filter.is_empty());
+            assert!(tree.open.contains(path.parent().unwrap()));
+            assert!(tree.open.contains(&path));
+        }
+    }
+
+    #[test]
+    fn a23_refresh_drops_only_listings_below_folder() {
+        let mut tree = ContentTree::default();
+        let dir = std::env::temp_dir().join(format!("refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        tree.listings
+            .insert(dir.join("Sub/x.upk"), Err("old".into()));
+        tree.archives.insert(dir.join("x.pak"), Err("old".into()));
+        tree.archives
+            .insert(dir.with_extension("pak"), Err("other".into()));
+        tree.refresh(&dir, &mut vec![]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(tree.listings.is_empty());
+        assert_eq!(tree.archives.len(), 1);
+        assert!(tree.archives.contains_key(&dir.with_extension("pak")));
+    }
+
+    #[test]
+    fn a23_double_click_expands_folder_once() {
+        use egui_kittest::{kittest::Queryable, Harness};
+        let dir = std::env::temp_dir().join(format!("click-{}", std::process::id()));
+        let sub = dir.join("ExampleFolder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut tree = ContentTree::default();
+        tree.set_root(dir.clone());
+        tree.ensure_dir(&dir, &mut vec![]);
+        let mut h = Harness::builder().with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, tree: &mut ContentTree| {
+                tree.ui(ui, TreeHighlight::default());
+            },
+            tree,
+        );
+        for _ in 0..2 {
+            h.get_by_label_contains("ExampleFolder").click();
+            h.run_ok();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(h.state().open.contains(&sub));
+    }
+
+    #[test]
+    fn a23_actorx_files_appear_in_folder_and_search() {
+        let dir = std::env::temp_dir().join(format!("actorx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["Body.PSK", "Body.psa"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        let entries = read_folder(&dir).unwrap();
+        let (hits, _) = search_folders(
+            std::slice::from_ref(&dir),
+            "body",
+            AssetFilter::Models,
+            None,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn a23_oversized_mac_is_not_read() {
+        use std::io::Seek;
+        let dir = std::env::temp_dir().join(format!("mac-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.mac");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(256 * 1024)
+            .unwrap();
+        let mut file = std::fs::File::open(path).unwrap();
+        assert!(!mac_file_imports_mesh(&file));
+        assert_eq!(file.stream_position().unwrap(), 0);
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

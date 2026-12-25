@@ -17,7 +17,7 @@
 //!    vehicle seating, and Karma ragdoll support.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::assets::common::export_class_name;
@@ -84,7 +84,7 @@ pub fn load_ut99_source_with(
     let extra_refs: Vec<(&Package, &[u8])> = parsed_extras.iter().map(|(p, b)| (p, *b)).collect();
 
     let mut search_dirs = Vec::new();
-    if let Some(parent) = source_path.parent() {
+    if let Some(parent) = std::path::absolute(source_path)?.parent() {
         search_dirs.push(parent.to_path_buf());
         if let Some(grand) = parent.parent() {
             for sub in ["Textures", "System"] {
@@ -1140,7 +1140,8 @@ fn fit_and_retarget_ut99_biped(
     }
 
     // 2. Build weighted triangle-edge adjacency graph.
-    let mut edge_sets: Vec<HashMap<usize, f32>> = vec![HashMap::new(); nw];
+    // Ordered maps and sets: equal vertices must tie the same way every run.
+    let mut edge_sets: Vec<BTreeMap<usize, f32>> = vec![BTreeMap::new(); nw];
     for tri in character.mesh.indices.as_chunks::<3>().0 {
         let a = weld_of.get(tri[0] as usize).copied()?;
         let b = weld_of.get(tri[1] as usize).copied()?;
@@ -1428,10 +1429,10 @@ fn fit_and_retarget_ut99_biped(
     let arm_high_cut = (0.105 * h).max(0.76 * sh_hw);
     let arm_low_cut = (0.122 * h).max(0.95 * sh_hw);
 
-    let reachable_arm = |side: f32| -> HashSet<usize> {
+    let reachable_arm = |side: f32| -> BTreeSet<usize> {
         let armpit_z = sh_z_ref - 0.08 * h;
         let fwd_axis = [lat_axis[1], -lat_axis[0], 0.0];
-        let mut cand = HashSet::new();
+        let mut cand = BTreeSet::new();
         for (u, &p) in wpos.iter().enumerate() {
             // PS2 UT99 hands never drop below 0.41 H and never enter Head (>= z_nck - 1).
             if p[2] < z0 + 0.41 * h || p[2] >= z_nck - 1.0 {
@@ -1450,7 +1451,7 @@ fn fit_and_retarget_ut99_biped(
                 cand.insert(u);
             }
         }
-        let mut reached = HashSet::new();
+        let mut reached = BTreeSet::new();
         let mut q = VecDeque::new();
         for &u in &cand {
             if wpos[u][2] >= sh_z_ref - 0.14 * h {
@@ -1490,7 +1491,7 @@ fn fit_and_retarget_ut99_biped(
 
     // Estimate rough arm/leg spines for distance competition so no hip/buttock
     // vertex near the lateral threshold ever beats torso/leg distance.
-    let rough_arm_seg = |reach: &HashSet<usize>, fallback_sh: V3, fallback_ha: V3| -> (V3, V3) {
+    let rough_arm_seg = |reach: &BTreeSet<usize>, fallback_sh: V3, fallback_ha: V3| -> (V3, V3) {
         if reach.len() < 4 {
             return (fallback_sh, fallback_ha);
         }
@@ -2075,7 +2076,7 @@ fn find_ps2_reference_pair(
     if let Ok(env_dir) = std::env::var("UNREALIZER_UT99_PS2_DIR") {
         dirs.push(PathBuf::from(env_dir));
     }
-    if let Some(parent) = source_path.parent() {
+    if let Some(parent) = std::path::absolute(source_path).ok()?.parent() {
         dirs.push(parent.to_path_buf());
         if let Some(grand) = parent.parent() {
             dirs.push(grand.join("ps2_skeletal"));
@@ -2365,7 +2366,7 @@ fn transfer_ps2_rig_to_pc_ut99(
     let (_, ps2_anims) = crate::assets::psk::read_psa(&psa_bytes, Some(&ps2_mesh.skeleton)).ok()?;
     if ps2_mesh.vertices.is_empty()
         || ps2_mesh.skeleton.bones.is_empty()
-        || ps2_anims.is_empty()
+        || ps2_anims.iter().all(|seq| seq.tracks.is_empty())
         || character.mesh.vertices.is_empty()
     {
         return None;
@@ -2546,7 +2547,7 @@ fn transfer_ps2_rig_to_pc_ut99(
 
     let pc_slot = vertex_slots(&character.mesh);
     let ps2_slot = vertex_slots(&ps2_mesh);
-    let mut ps2_by_slot: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut ps2_by_slot: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (qi, &sl) in ps2_slot.iter().enumerate() {
         ps2_by_slot.entry(sl).or_default().push(qi);
     }
@@ -3013,14 +3014,18 @@ fn transfer_ps2_rig_to_pc_ut99(
             }
             let raw_dom_b = raw_bone_w
                 .into_iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                 .map(|(b, _)| b as usize)
                 .unwrap_or(0);
             let mut infs: Vec<IrInfluence> = bone_w
                 .into_iter()
                 .map(|(bone, weight)| IrInfluence { bone, weight })
                 .collect();
-            infs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+            infs.sort_by(|a, b| {
+                b.weight
+                    .total_cmp(&a.weight)
+                    .then_with(|| a.bone.cmp(&b.bone))
+            });
             infs.truncate(4);
             let sum: f32 = infs.iter().map(|i| i.weight).sum();
             if sum > 1e-6 {
@@ -3087,7 +3092,11 @@ fn transfer_ps2_rig_to_pc_ut99(
                 .into_iter()
                 .map(|(bone, weight)| IrInfluence { bone, weight })
                 .collect();
-            infs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+            infs.sort_by(|a, b| {
+                b.weight
+                    .total_cmp(&a.weight)
+                    .then_with(|| a.bone.cmp(&b.bone))
+            });
             infs.truncate(4);
             let sum: f32 = infs.iter().map(|i| i.weight).sum();
             if sum > 1e-6 {
@@ -3538,12 +3547,14 @@ fn load_ut99_ps2_psk_source(
 
     // Locate a matching PS2 `.psa` from `extra_paths` or sibling PS2 archive
     // files (case-insensitive on Linux).
-    let mut psa_path: Option<PathBuf> = extra_paths
+    let mut psa_paths: Vec<PathBuf> = extra_paths
         .iter()
-        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("psa")))
-        .cloned();
-    if psa_path.is_none() {
-        if let Some(parent) = source_path.parent() {
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("psa")))
+        .cloned()
+        .collect();
+    let explicit = !psa_paths.is_empty();
+    if !explicit {
+        if let Some(parent) = std::path::absolute(source_path)?.parent() {
             let low = stem.to_ascii_lowercase();
             let candidates: &[&str] = if low.contains("skaarj") {
                 &["ut_ps2_skaarj.psa", "ut_ps2_male.psa"]
@@ -3561,7 +3572,7 @@ fn load_ut99_ps2_psk_source(
                                 .and_then(|n| n.to_str())
                                 .is_some_and(|n| n.eq_ignore_ascii_case(c))
                     }) {
-                        psa_path = Some(found.clone());
+                        psa_paths.push(found.clone());
                         break;
                     }
                 }
@@ -3576,16 +3587,32 @@ fn load_ut99_ps2_psk_source(
         mesh.skeleton.bones.len(),
         mesh.materials.len()
     )];
-    if let Some(ref pp) = psa_path {
+    let mut seen = HashSet::new();
+    for pp in &psa_paths {
         let psa_bytes = std::fs::read(pp)?;
-        let (_, seqs) = crate::assets::psk::read_psa(&psa_bytes, Some(&mesh.skeleton))?;
-        animations = seqs;
-        sanitize_ps2_anims(&mut animations, &mesh.skeleton);
+        let (_, mut seqs) = crate::assets::psk::read_psa(&psa_bytes, Some(&mesh.skeleton))?;
+        if seqs.iter().all(|seq| seq.tracks.is_empty()) {
+            let message = format!(
+                "PSA `{}` has no animation tracks matching PSK `{}`",
+                pp.display(),
+                source_path.display()
+            );
+            if explicit {
+                return Err(crate::error::ParseError::EmptyAsset(message));
+            }
+            notes.push(format!("ignored {message}"));
+            continue;
+        }
+        if psa_paths.len() > 1 {
+            seqs.retain(|seq| seen.insert(seq.name.to_ascii_lowercase()));
+        }
+        sanitize_ps2_anims(&mut seqs, &mesh.skeleton);
         notes.push(format!(
             "attached PS2 UT99 PSA `{}` ({} sequences)",
             pp.file_name().and_then(|s| s.to_str()).unwrap_or("psa"),
-            animations.len()
+            seqs.len()
         ));
+        animations.extend(seqs);
     }
 
     let mut character = IrCharacter::new(&stem);
@@ -3634,9 +3661,10 @@ fn load_ut99_ps2_psk_source(
         }
         let resolved_p = if p.is_file() {
             p.clone()
-        } else if let (Some(parent), Some(fname)) =
-            (p.parent(), p.file_name().and_then(|s| s.to_str()))
-        {
+        } else if let (Some(parent), Some(fname)) = (
+            std::path::absolute(p)?.parent(),
+            p.file_name().and_then(|s| s.to_str()),
+        ) {
             std::fs::read_dir(parent)
                 .ok()
                 .and_then(|rd| {
@@ -3720,6 +3748,13 @@ fn load_ut99_ps2_psk_source(
                     }
                 }
             }
+            if closure.textures.iter().all(Option::is_none) {
+                notes.push(format!(
+                    "could not decode UT99 skin set `{base}` from `{}`",
+                    resolved_p.display()
+                ));
+                continue;
+            }
             notes.push(format!(
                 "applied UT99 skin set `{base}` from `{}`",
                 p.file_name().and_then(|s| s.to_str()).unwrap_or("utx")
@@ -3764,7 +3799,10 @@ fn alias_ut99_ut2004_slots(anims: &mut Vec<IrAnimSequence>) -> usize {
         ("WalkB", &["BackRun", "WalkLg", "Walk"]),
         ("WalkL", &["StrafeL", "WalkLg"]),
         ("WalkR", &["StrafeR", "WalkLg"]),
-        ("Crouch", &["DuckWlkL", "DuckWlkS", "Duck", "Crouch"]),
+        (
+            "Crouch",
+            &["Duck", "DuckStill", "DuckWlkL", "DuckWlkS", "Crouch"],
+        ),
         ("CrouchF", &["DuckWlkL", "DuckWlkS"]),
         ("CrouchB", &["DuckWlkL", "DuckWlkS"]),
         ("CrouchL", &["DuckWlkL", "DuckWlkS"]),
@@ -3915,6 +3953,7 @@ pub(crate) fn map_ut99_deaths(character: &mut IrCharacter, stock: &IrCharacter) 
 mod tests {
     use super::super::pose::Xf;
     use super::*;
+    use crate::export::{psa::export_psa, psk::export_psk};
     use crate::ir::IrVertex;
 
     #[test]
@@ -4107,6 +4146,258 @@ mod tests {
             ch.animations.push(seq);
         }
         ch
+    }
+
+    struct Ps2Files(PathBuf);
+
+    impl Ps2Files {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ut99-{label}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let files = Self(dir);
+            let mut mesh = sliding_character(&[]).mesh;
+            mesh.indices = vec![0, 1, 2];
+            files.write("ut_ps2_male.PSK", export_psk(&mesh, &[]).unwrap());
+            files
+        }
+
+        fn write(&self, name: &str, bytes: Vec<u8>) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn psa(&self, name: &str, clips: &[(&str, [f32; 2])]) -> PathBuf {
+            let ch = sliding_character(clips);
+            self.write(name, export_psa(&ch.skeleton, &ch.animations).unwrap())
+        }
+    }
+
+    impl Drop for Ps2Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn skin_package(has_pixels: bool) -> Vec<u8> {
+        use crate::binary::BinaryWriter;
+        use crate::package::{
+            compact_index::write_compact_index, primitives::write_fstring_compact,
+        };
+
+        // UE1 v68, three skin slots sharing either an empty texture or one RGBA pixel.
+        let mut w = BinaryWriter::new();
+        w.write_u32(crate::package::PACKAGE_FILE_TAG);
+        for field in [68, 0, 5, 56, 3, 0, 1, 0] {
+            w.write_i32(field);
+        }
+        w.write_bytes(&[0; 20]);
+        for name in ["None", "Texture", "skin1", "skin2", "skin4"] {
+            write_fstring_compact(&mut w, name);
+            w.write_u32(0);
+        }
+        w.patch_bytes(32, &(w.position() as i32).to_le_bytes());
+        w.write_bytes(&[0, 0, 0, 0, 0, 0, 1]); // Texture import
+        let offset = w.position() as i32;
+        w.write_bytes(&[0, u8::from(has_pixels)]); // None, mip count
+        if has_pixels {
+            w.write_i32(offset + 11);
+            w.write_bytes(&[4, 10, 20, 30, 255]);
+            w.write_i32(1);
+            w.write_i32(1);
+            w.write_bytes(&[0, 0]);
+        }
+        let size = w.position() as i32 - offset;
+        w.patch_bytes(24, &(w.position() as i32).to_le_bytes());
+        for name in 2..=4 {
+            w.write_bytes(&[0x81, 0, 0, 0, 0, 0, name]);
+            w.write_u32(0);
+            write_compact_index(&mut w, size);
+            write_compact_index(&mut w, offset);
+        }
+        w.into_bytes()
+    }
+
+    #[test]
+    fn bare_psk_finds_siblings_and_keeps_source_path() {
+        // Give only the child a different working directory.
+        if std::env::var_os("UT99_BARE_PSK_TEST").is_none() {
+            let files = Ps2Files::new("bare");
+            files.psa("ut_ps2_male.PSA", &[("RunLg", [1.0, 0.0])]);
+            files.write("Skin.UTX", skin_package(true));
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env("UT99_BARE_PSK_TEST", "1")
+                .env_remove("UNREALIZER_UT99_PS2_DIR")
+                .env("HOME", &files.0)
+                .current_dir(&files.0)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let psk = Path::new("ut_ps2_male.PSK");
+        let bundle = load_ut99_source(psk, None, &["skin.utx".into()], None).unwrap();
+        let dotted = load_ut99_source(Path::new("./ut_ps2_male.PSK"), None, &[], None).unwrap();
+        assert_eq!(
+            bundle.closure.character.animations,
+            dotted.closure.character.animations
+        );
+        assert!(bundle
+            .closure
+            .character
+            .animations
+            .iter()
+            .any(|a| a.name == "RunF"));
+        assert!(bundle.closure.textures[0].is_some());
+        assert!(
+            matches!(bundle.closure.source, CharacterSource::Ue1Package { path, .. } if path == "ut_ps2_male.PSK")
+        );
+        assert!(find_ps2_reference_pair("Soldier", Path::new("BotPack.u"), &[]).is_some());
+    }
+
+    #[test]
+    fn unreadable_skin_falls_through_to_next_package() {
+        let files = Ps2Files::new("skins");
+        let bad = files.write("empty.utx", skin_package(false));
+        let good = files.write("valid.utx", skin_package(true));
+        let bundle =
+            load_ut99_source(&files.0.join("ut_ps2_male.PSK"), None, &[bad, good], None).unwrap();
+        assert!(bundle
+            .notes
+            .iter()
+            .any(|n| n.contains("could not decode") && n.contains("empty.utx")));
+        assert!(bundle
+            .notes
+            .iter()
+            .any(|n| n.contains("applied UT99 skin set") && n.contains("valid.utx")));
+        assert_eq!(bundle.closure.textures[0].as_ref().unwrap().name, "skin1");
+    }
+
+    fn pc_triangle() -> IrCharacter {
+        let mut ch = sliding_character(&[("RunLg", [0.0; 2])]);
+        ch.mesh.vertices[2].position[2] = 1.0;
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.morph_sequences.push(crate::ir::IrMorphSequence {
+            name: "RunLg".into(),
+            start_frame: 0,
+            num_frames: 1,
+            rate: 10.0,
+        });
+        ch
+    }
+
+    #[test]
+    fn unmapped_psa_errors_only_when_explicit() {
+        let files = Ps2Files::new("unmapped");
+        let mut ch = pc_triangle();
+        let psk = files.write("ut_ps2_male.PSK", export_psk(&ch.mesh, &[]).unwrap());
+        let mut unrelated = IrSkeleton::new();
+        unrelated.add_bone(IrBone::new("Unrelated", -1));
+        let psa = files.write(
+            "ut_ps2_male.PSA",
+            export_psa(&unrelated, &ch.animations).unwrap(),
+        );
+        let good = files.psa("idle.psa", &[("StillSmFr", [0.0; 2])]);
+        let err = load_ut99_source(&psk, None, &[good, psa.clone()], None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("ut_ps2_male.PSA") && err.contains("ut_ps2_male.PSK"));
+        let bundle = load_ut99_source(&psk, None, &[], None).unwrap();
+        assert!(bundle.closure.character.animations.is_empty());
+        assert!(bundle.notes.iter().any(|n| n.contains("ut_ps2_male.PSA")));
+        assert!(transfer_ps2_rig_to_pc_ut99(&mut ch, &psk, &psa).is_none());
+        assert_eq!(ch.mesh.morph_sequences.len(), 1);
+    }
+
+    #[test]
+    fn ps2_weight_ties_keep_lowest_bone_indices() {
+        let files = Ps2Files::new("weights");
+        // One material uses 3D matching, three use UV matching.
+        for slots in [1, 3] {
+            let mut ch = pc_triangle();
+            for i in 1..5 {
+                ch.skeleton.add_bone(IrBone::new(format!("Joint{i}"), 0));
+            }
+            ch.sync_mesh_skeleton();
+            let triangle = std::mem::take(&mut ch.mesh.vertices);
+            ch.mesh.indices.clear();
+            for slot in 0..slots {
+                ch.mesh.sections.push(crate::ir::IrMeshSection {
+                    material_index: slot as i32,
+                    first_index: 3 * slot,
+                    index_count: 3,
+                });
+                for mut v in triangle.clone() {
+                    v.uv = [v.position[0], v.position[1]];
+                    v.position[0] += 2.0 * slot as f32;
+                    v.influences = (0..5)
+                        .rev()
+                        .map(|bone| IrInfluence { bone, weight: 0.2 })
+                        .collect();
+                    ch.mesh.indices.push(ch.mesh.vertices.len() as u32);
+                    ch.mesh.vertices.push(v);
+                }
+            }
+            let psk = files.write("mesh.psk", export_psk(&ch.mesh, &[]).unwrap());
+            let psa = files.write(
+                "mesh.psa",
+                export_psa(&ch.skeleton, &ch.animations).unwrap(),
+            );
+            transfer_ps2_rig_to_pc_ut99(&mut ch, &psk, &psa).unwrap();
+            for v in ch.mesh.vertices {
+                assert_eq!(
+                    v.influences,
+                    [0, 1, 2, 3].map(|bone| IrInfluence { bone, weight: 0.25 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_psas_merge_in_order_and_replace_sibling() {
+        let files = Ps2Files::new("merge");
+        let psk = files.0.join("ut_ps2_male.PSK");
+        files.psa("ut_ps2_male.PSA", &[("Duck", [0.0; 2])]);
+        let a = files.psa(
+            "idle.psa",
+            &[("StillSmFr", [0.0; 2]), ("Shared", [1.0, 0.0])],
+        );
+        let b = files.psa("run.PSA", &[("RunLg", [1.0, 0.0]), ("SHARED", [2.0, 0.0])]);
+        for (paths, first) in [([a.clone(), b.clone()], 50.0), ([b, a], 100.0)] {
+            let bundle = load_ut99_source(&psk, None, &paths, None).unwrap();
+            let clips = bundle.closure.character.animations;
+            for name in ["Idle_Rest", "RunF"] {
+                assert!(clips.iter().any(|a| a.name == name));
+            }
+            assert!(!clips.iter().any(|a| a.name == "Duck"));
+            let mut shared = clips
+                .iter()
+                .filter(|a| a.name.eq_ignore_ascii_case("Shared"));
+            assert_eq!(shared.next().unwrap().tracks[0].translations[1][0], first);
+            assert!(shared.next().is_none());
+        }
+    }
+
+    #[test]
+    fn standing_crouch_prefers_still_clips() {
+        let mut clips = sliding_character(&[
+            ("DuckWlkL", [1.0, 0.0]),
+            ("DuckStill", [0.1, 0.0]),
+            ("Duck", [0.0; 2]),
+        ])
+        .animations;
+        for expected in [0.0, 5.0, 50.0] {
+            let mut mapped = clips.clone();
+            alias_ut99_ut2004_slots(&mut mapped);
+            let motion =
+                |name| mapped.iter().find(|a| a.name == name).unwrap().tracks[0].translations[1][0];
+            assert_eq!(motion("Crouch"), expected);
+            assert_eq!(motion("CrouchF"), 50.0);
+            clips.pop();
+        }
     }
 
     #[test]

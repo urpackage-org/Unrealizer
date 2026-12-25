@@ -9,7 +9,7 @@ come across as they are in the glTF.
 bl_info = {
     "name": "Unrealizer Importer",
     "author": "Unrealizer contributors",
-    "version": (0, 3, 35),
+    "version": (0, 3, 36),
     "blender": (4, 2, 0),
     "location": "File > Import > Unreal Package (Unrealizer)",
     "description": "Import UT99, UT2004, Unreal II, UT3, UE4 and UE5 characters, weapons, meshes and maps",
@@ -17,6 +17,7 @@ bl_info = {
 }
 
 import os
+import subprocess
 import tempfile
 
 import bpy
@@ -96,7 +97,7 @@ def _asset_items(self, context):
         try:
             binary = cli.find_binary(_prefs(context).binary)
             _, meshes = _cached_assets(binary, package, **opts)
-        except (cli.UnrealizerError, OSError):
+        except (cli.UnrealizerError, OSError, subprocess.TimeoutExpired):
             meshes = []
         items += [(name, name, f"Import {name}") for name in meshes]
     _enum_items_cache[package] = items
@@ -202,7 +203,7 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
     )
     scale: FloatProperty(
         name="Scale",
-        description="Scale applied to imported objects. 1 keeps Unreal units; 0.02 is roughly meters",
+        description="Exports are already in metres. Use 1 to keep the exported size",
         default=1.0, min=0.0001, soft_max=10.0,
     )
     bone_heuristic: EnumProperty(
@@ -231,7 +232,7 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         if package and (os.path.isfile(package) or opts["game"]) and not package.lower().endswith(".3d"):
             try:
                 kind, _ = _cached_assets(cli.find_binary(_prefs(context).binary), package, **opts)
-            except (cli.UnrealizerError, OSError):
+            except (cli.UnrealizerError, OSError, subprocess.TimeoutExpired):
                 pass
         if kind:
             layout.label(text={"map": "Map", "mesh": "Character / weapon / mesh", "static": "Static mesh"}[kind])
@@ -270,11 +271,10 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         wm.progress_begin(0, len(packages))
         for i, package in enumerate(packages):
             try:
-                for name in self._import_package(
-                    context, binary, package, cache_root, skins, search, anims, ue45_opts
-                ):
-                    imported.append(name)
-            except (cli.UnrealizerError, OSError, RuntimeError) as err:
+                imported.extend(self._import_package(
+                    context, binary, package, cache_root, skins, search, anims, ue45_opts, failed
+                ))
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
                 failed.append(os.path.basename(package))
                 self.report({"WARNING"}, f"{os.path.basename(package)}: {err}")
             wm.progress_update(i + 1)
@@ -289,7 +289,7 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         self.report({"INFO"}, summary)
         return {"FINISHED"}
 
-    def _import_package(self, context, binary, package, cache_root, skins, search, anims, ue45_opts):
+    def _import_package(self, context, binary, package, cache_root, skins, search, anims, ue45_opts, failed):
         if package.lower().endswith(".3d"):
             kind, assets = None, [None]
         else:
@@ -303,24 +303,23 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
             else:
                 assets = [None]
 
-        names = []
         for asset in assets:
-            out_dir = cli.output_dir_for(cache_root, package, asset)
-            gltf = cli.convert(
-                binary,
-                package,
-                out_dir,
-                kind=kind,
-                asset=asset,
-                skins=skins,
-                search=search,
-                anims=anims,
-                **ue45_opts,
-            )
-            names.append(self._import_gltf(context, gltf))
-        return names
+            try:
+                out_dir = cli.output_dir_for(cache_root, package, asset)
+                gltf = cli.convert(
+                    binary, package, out_dir, kind=kind, asset=asset,
+                    skins=skins, search=search, anims=anims, **ue45_opts,
+                )
+                if kind == "static" and not cli.is_ue45_package(package):
+                    yield self._import_gltf(context, gltf, hide_collision=True)
+                else:
+                    yield self._import_gltf(context, gltf)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
+                label = os.path.basename(package) + (f":{asset}" if asset else "")
+                failed.append(label)
+                self.report({"WARNING"}, f"{label}: {err}")
 
-    def _import_gltf(self, context, gltf):
+    def _import_gltf(self, context, gltf, hide_collision=False):
         name = os.path.splitext(os.path.basename(gltf))[0]
         collection = bpy.data.collections.new(name)
         context.scene.collection.children.link(collection)
@@ -333,6 +332,8 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
             raise RuntimeError(f"Blender's glTF importer could not read {gltf}")
 
         for obj in set(bpy.data.objects) - objects_before:
+            if hide_collision and obj.name.startswith("UCX_"):
+                obj.hide_viewport = obj.hide_render = True
             if obj.parent is None and collection in obj.users_collection:
                 obj.scale = [s * self.scale for s in obj.scale]
                 obj.location = [c * self.scale for c in obj.location]

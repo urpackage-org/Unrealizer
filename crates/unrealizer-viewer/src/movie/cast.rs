@@ -43,6 +43,7 @@ pub struct CastTools {
     music: String,
     pub selected: Option<usize>,
     duel_rx: Option<mpsc::Receiver<anyhow::Result<Movie>>>,
+    pub(super) preview_size: Option<(u32, u32)>,
     preview: Option<egui::TextureHandle>,
     preview_rx: Option<mpsc::Receiver<PreviewMsg>>,
     preview_t: f32,
@@ -114,16 +115,24 @@ pub fn move_here(
 
 /// Actor `i` fires a burst at the nearest other actor (or straight ahead).
 pub fn fire(movie: &mut Movie, i: usize, time: f32, scene: &Scene) -> Option<String> {
-    let me = start_spot(movie.actors.get(i)?, scene);
+    movie.actors.get(i)?;
+    let starts: Vec<_> = movie
+        .actors
+        .iter()
+        .map(|a| (start_spot(a, scene), a.yaw.to_radians()))
+        .collect();
+    let blocking = super::acting::Blocking::new(movie, &starts);
+    let me = blocking.position(i, time);
     let target = movie
         .actors
         .iter()
         .enumerate()
         .filter(|(j, _)| *j != i)
         .min_by(|a, b| {
-            start_spot(a.1, scene)
+            blocking
+                .position(a.0, time)
                 .distance(me)
-                .total_cmp(&start_spot(b.1, scene).distance(me))
+                .total_cmp(&blocking.position(b.0, time).distance(me))
         })
         .map(|(_, a)| a.id.clone());
     let actor = movie.actors.get_mut(i)?;
@@ -193,6 +202,17 @@ impl CastTools {
                 row.weapon = weapon;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_duel(&mut self, movie: Movie) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(movie)).unwrap();
+        self.duel_rx = Some(rx);
+    }
+
+    pub(super) fn cancel_duel(&mut self) {
+        self.duel_rx = None;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -283,16 +303,22 @@ impl CastTools {
         self.duel_rx = Some(rx);
     }
 
+    fn preview_movie(&self, movie: &Movie) -> Movie {
+        let mut m = movie.clone();
+        let (w, h) = self.preview_size.unwrap_or((m.width, m.height));
+        let aspect = h as f32 / w.max(1) as f32;
+        m.width = PREVIEW_W;
+        m.height = ((PREVIEW_W as f32 * aspect) as u32).max(16) & !1;
+        m.supersample = 1;
+        m
+    }
+
     /// Render the true look of `time` in the background.
     pub fn preview(&mut self, movie: &Movie, time: f32) {
         if self.preview_rx.is_some() {
             return;
         }
-        let mut m = movie.clone();
-        let aspect = m.height as f32 / m.width.max(1) as f32;
-        m.width = PREVIEW_W;
-        m.height = ((PREVIEW_W as f32 * aspect) as u32).max(16) & !1;
-        m.supersample = 1;
+        let m = self.preview_movie(movie);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let r = (|| {
@@ -649,5 +675,38 @@ impl CastTools {
             .on_hover_text(format!("The movie at {:.2}s", self.preview_t));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fire_targets_nearest_at_playhead() {
+        let mut m = Movie::default();
+        for (id, x) in [("a", 0.0), ("b", 100.0), ("c", 200.0)] {
+            m.actors.push(Actor {
+                id: id.into(),
+                position: [x, 0.0, 0.0],
+                ..Default::default()
+            });
+        }
+        m.actors[1].moves.push(Move {
+            to: Some([900.0, 0.0, 0.0]),
+            ..Default::default()
+        });
+        fire(&mut m, 0, 3.0, &Scene::default()).unwrap();
+        assert_eq!(m.actors[0].fire[0].target.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn preview_uses_export_aspect() {
+        let cast = CastTools {
+            preview_size: Some((1080, 1920)),
+            ..Default::default()
+        };
+        let preview = cast.preview_movie(&Movie::default());
+        assert!((preview.width as f32 / preview.height as f32 - 9.0 / 16.0).abs() < 0.001);
     }
 }

@@ -16,7 +16,7 @@ mod app_bridge;
 use crate::actions::Action;
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, OpenWith, TreeEvent, TreeHighlight};
-use crate::builder::{BuilderEvent, CharacterBuilder};
+use crate::builder::{BuilderEvent, CharacterBuilder, ShownMix};
 use crate::details::{self, DetailsAction};
 use crate::diagnostics::{
     self, AssetSnapshot, BugReportBundle, BugReportInput, MaterialSummary, MeshSummary, ViewDetails,
@@ -121,7 +121,7 @@ enum RightTab {
     Port,
 }
 
-type LoadResult = (LoadRequest, anyhow::Result<LoadedAsset>, f32);
+type LoadResult = (u64, LoadRequest, anyhow::Result<LoadedAsset>, f32);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChannelMode {
@@ -154,9 +154,9 @@ impl ChannelMode {
         }
     }
 
-    fn map_pixels(self, rgba: &[u8]) -> Vec<u8> {
+    fn map_pixels(self, rgba: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         if self == ChannelMode::Rgba {
-            return rgba.to_vec();
+            return rgba.into();
         }
         let mut out = Vec::with_capacity(rgba.len());
         for px in rgba.as_chunks::<4>().0 {
@@ -169,12 +169,48 @@ impl ChannelMode {
                 ChannelMode::A => out.extend_from_slice(&[px[3], px[3], px[3], 255]),
             }
         }
-        out
+        out.into()
     }
+}
+
+/// Limit only the GPU copy. Zoom and Save PNG use the original mip.
+fn display_image(
+    ctx: &egui::Context,
+    img: &ViewImage,
+    channel: ChannelMode,
+) -> Option<egui::ColorImage> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != img.pixels.len() {
+        return None;
+    }
+    let limit = ctx.input(|i| i.max_texture_side);
+    if limit == 0 {
+        return None;
+    }
+    let longest = w.max(h);
+    let resized;
+    let (size, pixels) = if longest > limit {
+        let fit = |n: usize| ((n as u64 * limit as u64 / longest as u64) as u32).max(1);
+        let src = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+            img.width,
+            img.height,
+            img.pixels.as_slice(),
+        )?;
+        resized =
+            image::imageops::resize(&src, fit(w), fit(h), image::imageops::FilterType::Nearest);
+        ([fit(w) as usize, fit(h) as usize], resized.as_raw())
+    } else {
+        ([w, h], &img.pixels)
+    };
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        &channel.map_pixels(pixels),
+    ))
 }
 
 struct TextureViewState {
     tex: ViewTexture,
+    source: Option<LoadRequest>,
     mip: usize,
     channel: ChannelMode,
     /// `0.0` = auto-fit to canvas.
@@ -189,10 +225,11 @@ struct TextureViewState {
 }
 
 impl TextureViewState {
-    fn new(tex: ViewTexture) -> Self {
+    fn new(tex: ViewTexture, source: Option<LoadRequest>) -> Self {
         Self {
             back_to: None,
             tex,
+            source,
             mip: 0,
             channel: ChannelMode::Rgba,
             zoom: 0.0,
@@ -211,17 +248,9 @@ impl TextureViewState {
         let Some(img) = self.tex.mips.get(self.mip) else {
             return;
         };
-        let expected_len = (img.width as usize)
-            .checked_mul(img.height as usize)
-            .and_then(|n| n.checked_mul(4));
-        if expected_len != Some(img.pixels.len()) {
+        let Some(color) = display_image(ctx, img, self.channel) else {
             return;
-        }
-        let pixels = self.channel.map_pixels(&img.pixels);
-        let color = egui::ColorImage::from_rgba_unmultiplied(
-            [img.width as usize, img.height as usize],
-            &pixels,
-        );
+        };
         self.handle = Some(ctx.load_texture(
             format!(
                 "texview:{}:{}:{}",
@@ -274,15 +303,16 @@ impl AudioViewState {
         !done
     }
 
-    /// The sound as WAV bytes Windows can play, if it can be decoded here.
+    /// Pre-prepared PCM WAV bytes Windows can play without decoding on the UI thread.
     #[cfg(windows)]
-    fn wav_bytes(&self) -> Option<Vec<u8>> {
-        let sound = unrealizer_core::ir::sound::IrSound::new(
-            self.audio.name.clone(),
-            "Sound",
-            self.audio.bytes.clone(),
-        );
-        unrealizer_core::codecs::audio::to_wav(&sound).ok()
+    fn wav_bytes(&self) -> Option<&[u8]> {
+        if let Some(wav) = self.audio.playback_wav.as_deref() {
+            return Some(wav);
+        }
+        (self.audio.extension.eq_ignore_ascii_case("wav")
+            && unrealizer_core::codecs::audio::parse_wav(&self.audio.bytes)
+                .is_ok_and(|i| i.format_tag == 1))
+        .then_some(self.audio.bytes.as_slice())
     }
 
     /// Play through Windows' built-in `PlaySound`; no external player needed.
@@ -291,10 +321,10 @@ impl AudioViewState {
         let Some(wav) = self.wav_bytes() else {
             return Ok(false);
         };
-        let secs = unrealizer_core::codecs::audio::parse_wav(&wav)
+        let secs = unrealizer_core::codecs::audio::parse_wav(wav)
             .map(|i| i.duration_secs())
             .unwrap_or(0.0);
-        let path = write_temp_audio(&wav, "wav")?;
+        let path = write_temp_audio(wav, "wav")?;
         let wide: Vec<u16> = path
             .as_os_str()
             .to_string_lossy()
@@ -327,23 +357,20 @@ impl AudioViewState {
         if self.play_system()? {
             return Ok(());
         }
-        let ext = if self.audio.extension.is_empty() {
-            "bin"
-        } else {
-            self.audio.extension.as_str()
+        let (bytes, ext) = match self.audio.playback_wav.as_deref() {
+            Some(wav) => (wav, "wav"),
+            None => (
+                self.audio.bytes.as_slice(),
+                if self.audio.extension.is_empty() {
+                    "bin"
+                } else {
+                    self.audio.extension.as_str()
+                },
+            ),
         };
-        let path = write_temp_audio(&self.audio.bytes, ext)?;
+        let path = write_temp_audio(bytes, ext)?;
 
-        let mut candidates: Vec<(&str, Vec<&str>)> = vec![
-            ("pw-play", vec![]),
-            ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
-            ("paplay", vec![]),
-        ];
-        if ext.eq_ignore_ascii_case("wav") {
-            candidates.push(("aplay", vec![]));
-        } else {
-            candidates.push(("mpv", vec!["--no-video", "--really-quiet"]));
-        }
+        let candidates = audio_player_candidates(ext);
 
         for (bin, args) in candidates {
             let mut cmd = std::process::Command::new(bin);
@@ -417,6 +444,19 @@ fn write_temp_audio(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
 }
 
 /// What to say when nothing on this system can play the sound.
+fn audio_player_candidates(ext: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut candidates = vec![
+        ("pw-play", vec![]),
+        ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+        ("paplay", vec![]),
+    ];
+    if ext.eq_ignore_ascii_case("wav") {
+        candidates.push(("aplay", vec![]));
+    }
+    candidates.push(("mpv", vec!["--no-video", "--really-quiet"]));
+    candidates
+}
+
 fn no_player_message(format: &str) -> String {
     if cfg!(windows) {
         format!(
@@ -458,6 +498,13 @@ enum ActiveView {
 }
 
 impl ActiveView {
+    fn texture_source(&self) -> Option<&LoadRequest> {
+        match self {
+            ActiveView::Texture(tv) => tv.source.as_ref(),
+            _ => None,
+        }
+    }
+
     fn stop_audio(&mut self) {
         if let ActiveView::Audio(a) = self {
             a.stop();
@@ -483,14 +530,8 @@ enum PendingTextAction {
         object: Option<PackageEntry>,
         archive_entry: Option<String>,
     },
-    BuilderShow {
-        mesh: Box<ViewMesh>,
-        keep_camera: bool,
-    },
-    BuilderShowMany {
-        models: Vec<(ViewMesh, glam::Mat4)>,
-        keep_camera: bool,
-    },
+    /// A builder's result waiting to be shown.
+    BuilderShow(BuilderEvent),
 }
 
 pub struct ViewerApp {
@@ -513,6 +554,7 @@ pub struct ViewerApp {
     tree: ContentTree,
     selected: Option<LoadRequest>,
     loading: Option<LoadRequest>,
+    load_gen: u64,
     tx: mpsc::Sender<LoadResult>,
     rx: mpsc::Receiver<LoadResult>,
     thumbnails: Vec<Option<egui::TextureHandle>>,
@@ -524,6 +566,8 @@ pub struct ViewerApp {
     editing_material_slot: Option<usize>,
     /// The model stays loaded while the browser selection moves to a texture.
     model_source: Option<LoadRequest>,
+    /// The builder's mix in the viewport.
+    shown_mix: Option<ShownMix>,
     log: Vec<LogLine>,
     started: Instant,
     workspace: Workspace,
@@ -544,6 +588,8 @@ pub struct ViewerApp {
     /// A tool picked from a Content Browser right-click menu, applied when
     /// that asset finishes loading.
     open_with: Option<(LoadRequest, OpenWith)>,
+    /// A sound row the user opened, played when it finishes loading.
+    autoplay: Option<LoadRequest>,
     prefs: ViewerPrefs,
     gpu_adapter: String,
     /// Crash notes from the previous session, if it panicked.
@@ -592,7 +638,20 @@ pub struct ViewerApp {
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
-        let mut prefs = ViewerPrefs::load();
+        Self::with_profile(
+            cc,
+            start,
+            ViewerPrefs::load(),
+            diagnostics::read_last_crash(),
+        )
+    }
+
+    fn with_profile(
+        cc: &eframe::CreationContext<'_>,
+        start: Option<PathBuf>,
+        mut prefs: ViewerPrefs,
+        last_crash: Option<String>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx, prefs.theme);
         // Disable egui's unclamped built-in Ctrl+Plus/Minus zoom so UI Scale
         // stays clamped and persisted through `ViewerPrefs::ui_scale`.
@@ -630,6 +689,7 @@ impl ViewerApp {
             tree: ContentTree::new(folder),
             selected: None,
             loading: None,
+            load_gen: 0,
             tx,
             rx,
             thumbnails: Vec::new(),
@@ -640,6 +700,7 @@ impl ViewerApp {
             material_summaries: Vec::new(),
             editing_material_slot: None,
             model_source: None,
+            shown_mix: None,
             log: Vec::new(),
             started: Instant::now(),
             workspace: Workspace::Viewer,
@@ -658,6 +719,7 @@ impl ViewerApp {
             confirm_quit: false,
             allow_close: false,
             open_with: None,
+            autoplay: None,
             prefs,
             gpu_adapter: cc
                 .wgpu_render_state
@@ -681,7 +743,7 @@ impl ViewerApp {
                     format!("{} ({:?})", info.name, info.backend)
                 })
                 .unwrap_or_else(|| "unknown".to_string()),
-            last_crash: diagnostics::read_last_crash(),
+            last_crash,
             report: ReportState::default(),
             update_rx: None,
             update_manual: false,
@@ -937,6 +999,10 @@ impl ViewerApp {
             if self.open_recipe_file(&path).is_ok() {
                 self.record_recent(&path);
             }
+        } else if loaders::is_archive(&path) {
+            self.workspace = Workspace::Viewer;
+            self.tree.open_archive(&path);
+            self.record_recent(&path);
         } else {
             if let Some(parent) = path.parent() {
                 self.tree.set_root(parent.to_path_buf());
@@ -947,13 +1013,13 @@ impl ViewerApp {
     }
 
     fn record_recent(&mut self, path: &Path) {
-        if path.as_os_str().is_empty() {
+        let Some(path) = recent_path(path) else {
+            return;
+        };
+        if self.prefs.recent_files.first() == Some(&path) {
             return;
         }
-        if self.prefs.recent_files.first().map(PathBuf::as_path) == Some(path) {
-            return;
-        }
-        self.prefs.push_recent(path);
+        self.prefs.push_recent(&path);
         self.prefs.save();
     }
 
@@ -1052,7 +1118,7 @@ impl ViewerApp {
         let Some(p) = txt.path.clone() else {
             return Ok(None);
         };
-        match write_atomic(&p, txt.text.as_bytes()) {
+        match unrealizer_core::files::write_atomic(&p, txt.text.as_bytes()) {
             Ok(()) => {
                 txt.saved = txt.text.clone();
                 Ok(Some(p))
@@ -1099,12 +1165,27 @@ impl ViewerApp {
     }
 
     fn defer_dirty_text(&mut self, action: PendingTextAction) {
+        let was_map = self.map_shown;
+        self.workspace = Workspace::Viewer;
         self.reveal_dirty_text_if_stashed();
+        if was_map && !self.map_shown && matches!(action, PendingTextAction::ApplyMaterial { .. }) {
+            self.pending_load = None;
+            self.log(
+                LogLevel::Warn,
+                "Map closed to show unsaved edits. Save or discard, then apply again.".into(),
+            );
+            return;
+        }
         self.pending_load = Some(action);
         self.log(
             LogLevel::Warn,
             "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
         );
+    }
+
+    fn invalidate_loads(&mut self) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.loading = None;
     }
 
     pub(super) fn clear_viewport(&mut self) {
@@ -1113,12 +1194,18 @@ impl ViewerApp {
             return;
         }
         self.pending_load = None;
+        self.open_with = None;
+        self.autoplay = None;
+        self.invalidate_loads();
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
         self.active_view.stop_audio();
         self.active_view = ActiveView::Mesh;
         self.leave_map_view();
         self.scene.clear();
         self.selected = None;
         self.model_source = None;
+        self.shown_mix = None;
         self.reset_material_state_from_scene();
     }
 
@@ -1131,6 +1218,11 @@ impl ViewerApp {
         if self.loading.as_ref() == Some(&request) {
             return;
         }
+        self.invalidate_loads();
+        if self.autoplay.as_ref() != Some(&request) {
+            self.autoplay = None;
+        }
+        let load_gen = self.load_gen;
         self.selected = Some(request.clone());
         self.loading = Some(request.clone());
         let tx = self.tx.clone();
@@ -1151,13 +1243,16 @@ impl ViewerApp {
             if let Ok(LoadedAsset::Mesh(mesh)) = &result {
                 crate::render::prepare_textures(mesh);
             }
-            let _ = tx.send((request, result, t.elapsed().as_secs_f32()));
+            let _ = tx.send((load_gen, request, result, t.elapsed().as_secs_f32()));
             ctx.request_repaint();
         });
     }
 
     fn poll_loads(&mut self, ctx: &egui::Context) {
-        while let Ok((request, result, secs)) = self.rx.try_recv() {
+        while let Ok((load_gen, request, result, secs)) = self.rx.try_recv() {
+            if load_gen != self.load_gen {
+                continue;
+            }
             if self.loading.as_ref() == Some(&request) {
                 self.loading = None;
             }
@@ -1169,6 +1264,7 @@ impl ViewerApp {
                 (None, Some(o)) => format!("{} › {}", file_name(&request.path), o.name),
                 (None, None) => file_name(&request.path),
             };
+            let autoplay = self.autoplay.take_if(|req| req == &request).is_some();
             match result {
                 Ok(LoadedAsset::Mesh(mesh)) => {
                     self.active_view.stop_audio();
@@ -1196,7 +1292,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Texture(tex)) => {
                     self.active_view.stop_audio();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
                     self.log(
@@ -1209,11 +1305,12 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.active_view = ActiveView::Texture(TextureViewState::new(tex));
+                    self.active_view =
+                        ActiveView::Texture(TextureViewState::new(tex, Some(request)));
                 }
                 Ok(LoadedAsset::Audio(audio)) => {
                     self.active_view.stop_audio();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
                     self.log(
@@ -1225,11 +1322,17 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.active_view = ActiveView::Audio(AudioViewState::new(audio));
+                    let mut view = AudioViewState::new(audio);
+                    if autoplay {
+                        if let Err(e) = view.play() {
+                            self.log(LogLevel::Warn, e);
+                        }
+                    }
+                    self.active_view = ActiveView::Audio(view);
                 }
                 Ok(LoadedAsset::Text(text)) => {
                     self.active_view.stop_audio();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
                     self.log(
@@ -1245,6 +1348,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Script { path, class }) => {
                     self.active_view.stop_audio();
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Script;
                     self.script.open_package_class(ctx, &path, class);
                     self.log(
@@ -1285,7 +1389,17 @@ impl ViewerApp {
             return;
         };
         let stem = unrealizer_core::export::gltf::sanitize_file_stem(&first.mesh.name, "model");
-        let dest_dir = crate::prefs::user_output_dir("exports").join(&stem);
+        let exports = crate::prefs::user_output_dir("exports");
+        let dest_dir = match crate::export::reserve_export_folder(&exports, &stem) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    LogLevel::Error,
+                    format!("Export glTF failed: {}: {e}", exports.display()),
+                );
+                return;
+            }
+        };
         let scene = self.scene.clone();
         let tx = self.export_tx.clone();
         let ctx = ctx.clone();
@@ -1373,7 +1487,26 @@ impl ViewerApp {
                 return Err(msg);
             }
         };
+        let target = crate::builder::path_target_key(path);
+        let mut events = Vec::new();
+        let free = match parsed.kind {
+            unrealizer_core::recipe_file::RecipeKind::Character => {
+                self.builder.may_replace(&target, &mut events)
+            }
+            unrealizer_core::recipe_file::RecipeKind::Weapon => {
+                self.weapon_builder.may_replace(&target, &mut events)
+            }
+        };
+        if !free {
+            self.handle_builder_events(None, events);
+            return Err("There are unsaved changes. Load again to drop them.".into());
+        }
+        // Only now: a recipe that cannot be read leaves a running load alone.
+        self.invalidate_loads();
+        self.open_with = None;
+        self.autoplay = None;
         self.active_view.stop_audio();
+        self.print.invalidate_preview();
         self.stashed_scene = None;
         self.workspace = Workspace::Viewer;
         self.active_view = ActiveView::Mesh;
@@ -1382,7 +1515,6 @@ impl ViewerApp {
             object: None,
             archive_entry: None,
         });
-        let mut events = Vec::new();
         match parsed.kind {
             unrealizer_core::recipe_file::RecipeKind::Character => {
                 self.right_tab = RightTab::Builder;
@@ -2266,18 +2398,30 @@ impl ViewerApp {
             });
     }
 
+    fn can_print(&self) -> bool {
+        (self.model_source.is_some() || self.shown_mix.is_some()) && !self.map_shown
+    }
+
     fn open_print(&mut self, ctx: &egui::Context) {
-        if let Some(model) = &self.model_source {
-            self.print.open_for(
+        if let Some(mix) = &self.shown_mix {
+            self.print.open_for_mix(ctx, mix);
+        } else if let Some(model) = &self.model_source {
+            self.print.open_for_entry(
                 ctx,
                 &model.path,
                 model.object.as_ref().map(|o| o.name.clone()),
+                model.object.as_ref().and_then(|o| o.export_index),
             );
         }
     }
 
     fn print_window(&mut self, ctx: &egui::Context) {
-        for action in self.print.ui(ctx) {
+        let actions = self.print.ui(ctx);
+        self.handle_print_actions(actions);
+    }
+
+    fn handle_print_actions(&mut self, actions: Vec<PrintAction>) {
+        for action in actions {
             match action {
                 PrintAction::ShowPreview(mesh) => {
                     if self.stashed_scene.is_none() {
@@ -2292,27 +2436,31 @@ impl ViewerApp {
                     self.scene.set_single(*mesh);
                     self.reset_material_state_from_scene();
                 }
-                PrintAction::RestoreAsset => {
-                    if let Some((s, (originals, summaries))) = self.stashed_scene.take() {
-                        // Its older revision differs from the preview's, so
-                        // the viewport re-uploads it.
-                        self.scene = s;
-                        self.original_materials = originals;
-                        self.material_summaries = summaries;
-                        self.editing_material_slot = None;
-                        self.material_picker.invalidate_pending();
-                        // The animation bar reset to the bind pose when the
-                        // preview replaced the asset; match it, or the asset
-                        // comes back frozen mid-animation.
-                        self.scene.set_pose(0, None);
-                    }
-                }
+                PrintAction::RestoreAsset => self.restore_stashed_scene(),
                 PrintAction::Log(ok, text) => {
                     self.log(if ok { LogLevel::Ok } else { LogLevel::Error }, text)
                 }
                 PrintAction::Saved(saved) => self.log_saved(saved),
             }
         }
+    }
+
+    fn arm_browser_autoplay(
+        &mut self,
+        path: &Path,
+        obj: Option<&PackageEntry>,
+        archive_entry: Option<&str>,
+    ) {
+        let should_arm = archive_entry.is_some()
+            || obj.map_or_else(
+                || crate::browser::is_audio_file(path),
+                |o| crate::browser::is_sound_class(&o.class),
+            );
+        self.autoplay = should_arm.then(|| LoadRequest {
+            path: path.to_path_buf(),
+            object: obj.cloned(),
+            archive_entry: archive_entry.map(str::to_owned),
+        });
     }
 
     fn content_browser(&mut self, ui: &mut egui::Ui) {
@@ -2428,6 +2576,7 @@ impl ViewerApp {
                     match event {
                         TreeEvent::Load(path, obj) => {
                             self.open_with = None;
+                            self.arm_browser_autoplay(&path, obj.as_ref(), None);
                             self.request_load(&ctx, path, obj)
                         }
                         TreeEvent::LoadWith(path, obj, with) => {
@@ -2451,6 +2600,7 @@ impl ViewerApp {
                         }
                         TreeEvent::LoadArchive(archive, entry) => {
                             self.open_with = None;
+                            self.arm_browser_autoplay(&archive, None, Some(&entry));
                             self.request_load_archive(&ctx, archive, entry)
                         }
                         TreeEvent::OpenRecipe(path) => {
@@ -2570,20 +2720,12 @@ impl ViewerApp {
                 }
             }
             let handle = mat.texture.as_ref().and_then(|img| {
-                let pixels_ok = (img.width as usize)
-                    .checked_mul(img.height as usize)
-                    .and_then(|n| n.checked_mul(4))
-                    == Some(img.pixels.len());
-                pixels_ok.then(|| {
-                    ctx.load_texture(
-                        format!("mat:{rev}:{i}:{}", img.name),
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [img.width as usize, img.height as usize],
-                            &img.pixels,
-                        ),
-                        egui::TextureOptions::LINEAR,
-                    )
-                })
+                let color = display_image(ctx, img, ChannelMode::Rgba)?;
+                Some(ctx.load_texture(
+                    format!("mat:{rev}:{i}:{}", img.name),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ))
             });
             next_ptrs.push(handle.as_ref().and(ptr));
             next_handles.push(handle);
@@ -2737,33 +2879,32 @@ impl ViewerApp {
     fn handle_builder_events(&mut self, ctx: Option<&egui::Context>, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
-                BuilderEvent::Show { mesh, keep_camera } => {
-                    if self.has_dirty_text() {
-                        self.defer_dirty_text(PendingTextAction::BuilderShow { mesh, keep_camera });
-                    } else {
-                        self.show_builder_viewport();
-                        self.show_single_with_camera(*mesh, keep_camera);
-                    }
+                BuilderEvent::Show { .. } | BuilderEvent::ShowMany { .. }
+                    if self.has_dirty_text() =>
+                {
+                    self.defer_dirty_text(PendingTextAction::BuilderShow(event));
+                }
+                BuilderEvent::Show {
+                    mesh,
+                    keep_camera,
+                    mix,
+                } => {
+                    self.show_builder_viewport(mix);
+                    self.show_single_with_camera(*mesh, keep_camera);
                 }
                 BuilderEvent::ShowMany {
                     models,
                     keep_camera,
+                    mix,
                 } => {
-                    if self.has_dirty_text() {
-                        self.defer_dirty_text(PendingTextAction::BuilderShowMany {
-                            models,
-                            keep_camera,
-                        });
-                    } else {
-                        self.show_builder_viewport();
-                        self.leave_map_view();
-                        self.viewport.keep_camera = keep_camera;
-                        self.scene.clear();
-                        for (mesh, transform) in models {
-                            self.scene.add(mesh, transform);
-                        }
-                        self.reset_material_state_from_scene();
+                    self.show_builder_viewport(mix);
+                    self.leave_map_view();
+                    self.viewport.keep_camera = keep_camera;
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add(mesh, transform);
                     }
+                    self.reset_material_state_from_scene();
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::OpenFile(path) => {
@@ -2784,7 +2925,10 @@ impl ViewerApp {
 
     /// Show one asset; the camera frames it.
     fn show_loaded_model(&mut self, mesh: ViewMesh, request: &LoadRequest) {
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
         self.model_source = request.archive_entry.is_none().then(|| request.clone());
+        self.shown_mix = None;
         self.show_single_with_camera(mesh, false);
     }
 
@@ -2864,12 +3008,43 @@ impl ViewerApp {
         }
     }
 
-    fn show_builder_viewport(&mut self) {
-        self.model_source = self
+    fn restore_stashed_scene(&mut self) {
+        if let Some((s, (originals, summaries))) = self.stashed_scene.take() {
+            // Its older revision differs from the preview's, so
+            // the viewport re-uploads it.
+            self.scene = s;
+            self.model_gen = self.model_gen.wrapping_add(1);
+            self.original_materials = originals;
+            self.material_summaries = summaries;
+            self.editing_material_slot = None;
+            self.material_picker.invalidate_pending();
+            // The animation bar reset to the bind pose when the
+            // preview replaced the asset; match it, or the asset
+            // comes back frozen mid-animation.
+            self.scene.set_pose(0, None);
+        }
+    }
+
+    pub(super) fn exit_print_preview_for_non_mesh(&mut self) {
+        self.restore_stashed_scene();
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
+    }
+
+    fn show_builder_viewport(&mut self, mix: Option<ShownMix>) {
+        self.invalidate_loads();
+        self.pending_load = None;
+        self.open_with = None;
+        self.autoplay = None;
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
+        self.shown_mix = mix;
+        let recipe = self
             .selected
             .as_ref()
             .filter(|s| loaders::is_recipe_file(&s.path))
             .cloned();
+        self.model_source = recipe;
         self.show_viewport();
     }
 
@@ -2899,6 +3074,7 @@ impl ViewerApp {
             // Its older revision differs from the map's, so the viewport
             // re-uploads it and the animation bar resets to the bind pose.
             self.scene = scene;
+            self.model_gen = self.model_gen.wrapping_add(1);
             self.original_materials = originals;
             self.material_summaries = summaries;
             self.editing_material_slot = None;
@@ -2923,6 +3099,10 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
+        self.handle_map_events(events);
+    }
+
+    fn handle_map_events(&mut self, events: Vec<MapEvent>) {
         for event in events {
             match event {
                 MapEvent::Show(models) => {
@@ -2932,18 +3112,20 @@ impl ViewerApp {
                     // The map draws in the viewport, so bring that forward
                     // if a texture, sound or text view was covering it.
                     self.active_view.stop_audio();
-                    let view = std::mem::take(&mut self.active_view);
                     if !self.map_shown
-                        && (!self.scene.models().is_empty() || !matches!(view, ActiveView::Mesh))
+                        && (!self.scene.models().is_empty()
+                            || !matches!(self.active_view, ActiveView::Mesh))
                     {
                         self.map_stash = Some((
                             self.scene.clone(),
-                            view,
+                            std::mem::take(&mut self.active_view),
                             (
                                 self.original_materials.clone(),
                                 self.material_summaries.clone(),
                             ),
                         ));
+                    } else if !Self::is_dirty_text_view(&self.active_view) {
+                        self.active_view = ActiveView::Mesh;
                     }
                     self.map_shown = true;
                     self.scene.clear();
@@ -2976,11 +3158,20 @@ impl ViewerApp {
         self.photo_events(events);
     }
 
-    fn movie_body(&mut self, ui: &mut egui::Ui) {
-        let path = self.selected.as_ref().map(|s| s.path.clone());
-        let object = self
-            .selected
+    fn movie_source(&self) -> Option<&LoadRequest> {
+        if self.shown_mix.is_some() {
+            return self.model_source.as_ref().filter(|_| !self.map_shown);
+        }
+        self.model_source
             .as_ref()
+            .filter(|_| !self.map_shown)
+            .or(self.selected.as_ref())
+    }
+
+    fn movie_body(&mut self, ui: &mut egui::Ui) {
+        let source = self.movie_source();
+        let path = source.map(|s| s.path.clone());
+        let object = source
             .and_then(|s| s.object.as_ref())
             .map(|o| o.name.clone());
         let events = self.movie.ui(
@@ -3047,7 +3238,7 @@ impl ViewerApp {
                     shader_summary: None,
                 };
                 self.active_view.stop_audio();
-                let mut tv = TextureViewState::new(tex);
+                let mut tv = TextureViewState::new(tex, None);
                 tv.back_to = Some(model);
                 self.active_view = ActiveView::Texture(tv);
                 self.log(
@@ -4354,13 +4545,7 @@ impl ViewerApp {
             });
         match action {
             Some(QuitAction::SaveAndQuit) => {
-                let text_ok = self.save_dirty_text();
-                let script_ok = self.script.save_all_dirty();
-                if text_ok && script_ok {
-                    self.confirm_quit = false;
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                self.try_save_and_quit(ctx);
             }
             Some(QuitAction::DiscardAndQuit) => {
                 self.confirm_quit = false;
@@ -4371,6 +4556,21 @@ impl ViewerApp {
                 self.confirm_quit = false;
             }
             None => {}
+        }
+    }
+
+    fn try_save_and_quit(&mut self, ctx: &egui::Context) {
+        let text_ok = self.save_dirty_text();
+        let script_ok = self.script.save_all_dirty();
+        if text_ok && script_ok {
+            self.confirm_quit = false;
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.script.has_pending_file_conflict() {
+            // Leave the quit modal and bring the user straight to the script
+            // editor so the file-conflict dialog is visible and actionable.
+            self.confirm_quit = false;
+            self.workspace = Workspace::Script;
         }
     }
 }
@@ -4417,6 +4617,7 @@ impl eframe::App for ViewerApp {
             && !self.palette.open
             && !self.material_picker.open
             && !self.confirm_quit
+            && !self.script.has_pending_file_conflict()
             && self.workspace == Workspace::Viewer;
         if esc {
             match &self.active_view {
@@ -4456,7 +4657,7 @@ impl eframe::App for ViewerApp {
         self.photo_events(events);
         self.movie
             .set_active(self.right_tab == RightTab::Movie, &mut self.viewport);
-        let source = self.selected.as_ref().map(|s| s.path.clone());
+        let source = self.movie_source().map(|s| s.path.clone());
         let mut events =
             self.movie
                 .sync(&ctx, &self.scene, source.as_deref(), &mut self.viewport, dt);
@@ -4475,6 +4676,9 @@ impl eframe::App for ViewerApp {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
             return;
         }
+        if self.script.has_pending_file_conflict() {
+            self.script.draw_pending_file_conflict(&ctx);
+        }
         self.status_bar(ui);
         self.content_browser(ui);
         self.details(ui, frame);
@@ -4487,11 +4691,8 @@ impl eframe::App for ViewerApp {
         let mut proceed_pending = false;
         let mut apply_to_slot: Option<usize> = None;
         let model_slots = self.model_slot_names();
-        let can_apply_texture = matches!(
-            &self.active_view,
-            ActiveView::Texture(tv) if tv.back_to.is_none()
-        ) && self.selected.is_some()
-            && !model_slots.is_empty();
+        let can_apply_texture =
+            self.active_view.texture_source().is_some() && !model_slots.is_empty();
 
         let mut home_action: Option<HomeAction> = None;
         let show_home = matches!(self.active_view, ActiveView::Mesh)
@@ -4547,7 +4748,7 @@ impl eframe::App for ViewerApp {
                             }
                             if ui
                                 .add_enabled(
-                                    self.model_source.is_some() && !self.map_shown,
+                                    self.can_print(),
                                     egui::Button::new("⬇ 3D Print"),
                                 )
                                 .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
@@ -4621,7 +4822,7 @@ impl eframe::App for ViewerApp {
             }
         }
         if let Some(slot) = apply_to_slot {
-            if let Some(req) = self.selected.clone() {
+            if let Some(req) = self.active_view.texture_source().cloned() {
                 if self.has_dirty_text() {
                     self.defer_dirty_text(PendingTextAction::ApplyMaterial {
                         slot,
@@ -4659,22 +4860,8 @@ impl eframe::App for ViewerApp {
                         self.material_picker
                             .assign(&ctx, slot, path, object, archive_entry);
                     }
-                    PendingTextAction::BuilderShow { mesh, keep_camera } => {
-                        self.show_builder_viewport();
-                        self.show_single_with_camera(*mesh, keep_camera);
-                    }
-                    PendingTextAction::BuilderShowMany {
-                        models,
-                        keep_camera,
-                    } => {
-                        self.show_builder_viewport();
-                        self.leave_map_view();
-                        self.viewport.keep_camera = keep_camera;
-                        self.scene.clear();
-                        for (mesh, transform) in models {
-                            self.scene.add(mesh, transform);
-                        }
-                        self.reset_material_state_from_scene();
+                    PendingTextAction::BuilderShow(event) => {
+                        self.handle_builder_events(Some(&ctx), vec![event]);
                     }
                 }
             }
@@ -4841,10 +5028,10 @@ fn draw_texture_view(
         tv.pan += resp.drag_delta();
     }
 
-    let Some(handle) = &tv.handle else {
+    let (Some(handle), Some(mip)) = (&tv.handle, tv.tex.mips.get(tv.mip)) else {
         return apply_to_slot;
     };
-    let size_px = handle.size_vec2();
+    let size_px = egui::vec2(mip.width as f32, mip.height as f32);
     let scale = if tv.zoom <= 0.0 {
         ((avail.width() - 32.0) / size_px.x.max(1.0))
             .min((avail.height() - 32.0) / size_px.y.max(1.0))
@@ -4946,7 +5133,8 @@ fn save_image_png(name: &str, img: &ViewImage) -> Result<crate::saved::Saved, St
     } else {
         clean.as_str()
     };
-    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
+    let exports = crate::prefs::user_output_dir("exports");
+    let dest = crate::photo::panel::unique_path(&exports.join(format!("{stem}.png")));
     if let Some(dir) = dest.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -5007,7 +5195,9 @@ fn draw_audio_view(ui: &mut egui::Ui, av: &mut AudioViewState, logs: &mut Vec<Vi
                 } else {
                     av.audio.extension.as_str()
                 };
-                let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.{ext}"));
+                let exports = crate::prefs::user_output_dir("exports");
+                let dest = exports.join(format!("{stem}.{ext}"));
+                let dest = crate::photo::panel::unique_path(&dest);
                 if let Some(dir) = dest.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -5085,21 +5275,6 @@ fn draw_audio_view(ui: &mut egui::Ui, av: &mut AudioViewState, logs: &mut Vec<Vi
     playing
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unrealizer");
-    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
 fn draw_text_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -5117,7 +5292,7 @@ fn draw_text_view(
 
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let title = if dirty {
                 format!("• {}", txt.name)
             } else {
@@ -5161,8 +5336,7 @@ fn draw_text_view(
                         "Save & Apply",
                         "Discard & Apply",
                     ),
-                    PendingTextAction::BuilderShow { .. }
-                    | PendingTextAction::BuilderShowMany { .. } => (
+                    PendingTextAction::BuilderShow(_) => (
                         "Show builder preview?".into(),
                         "Save & Show",
                         "Discard & Show",
@@ -5175,7 +5349,7 @@ fn draw_text_view(
                     proceed_pending = true;
                 }
                 if ui.button(discard_lbl).clicked() {
-                    txt.saved = txt.text.clone();
+                    txt.text = txt.saved.clone();
                     proceed_pending = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -5185,9 +5359,9 @@ fn draw_text_view(
         });
     });
 
-    if do_save {
+    if do_save && txt.text != txt.saved {
         if let Some(p) = &txt.path {
-            match write_atomic(p, txt.text.as_bytes()) {
+            match unrealizer_core::files::write_atomic(p, txt.text.as_bytes()) {
                 Ok(()) => {
                     txt.saved = txt.text.clone();
                     logs.push(ViewLog::Line(
@@ -5236,6 +5410,13 @@ fn scrollable_menu_body(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::
     egui::ScrollArea::vertical()
         .max_height(max_h)
         .show(ui, add_contents);
+}
+
+fn recent_path(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    std::path::absolute(path).ok()
 }
 
 fn file_name(path: &Path) -> String {
@@ -5302,5 +5483,617 @@ mod start_folder_tests {
         assert_eq!(default_folder(Some(&dir)), dir);
         let gone = dir.join("unrealizer-no-such-folder-9f2c");
         assert_ne!(default_folder(Some(&gone)), gone);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    pub(super) fn app() -> ViewerApp {
+        ViewerApp::with_profile(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            Some(std::env::temp_dir()),
+            ViewerPrefs {
+                check_updates_on_startup: false,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    pub(super) fn request(path: &str) -> LoadRequest {
+        LoadRequest {
+            path: path.into(),
+            object: None,
+            archive_entry: None,
+        }
+    }
+
+    pub(super) fn temp_dir() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-viewer-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    pub(super) fn mesh(name: &str) -> ViewMesh {
+        let mut mesh = ViewMesh::from_ir(
+            &unrealizer_core::ir::IrSkeletalMesh::new(name),
+            crate::scene::AssetKind::Character,
+            name,
+            &[],
+        );
+        mesh.positions = vec![[0., 0., -100.], [0., 0., 100.]];
+        mesh.materials[0].name = name.into();
+        mesh
+    }
+
+    fn dirty_text() -> ViewText {
+        ViewText {
+            name: "notes.json".into(),
+            source: String::new(),
+            path: Some("notes.json".into()),
+            text: "edited".into(),
+            saved: "original".into(),
+            language: "JSON".into(),
+        }
+    }
+
+    fn editor(
+        text: ViewText,
+        mut pending: Option<PendingTextAction>,
+    ) -> Harness<'static, ViewText> {
+        Harness::builder()
+            .with_size([400., 560.])
+            .with_accessibility_check(false)
+            .build_ui_state(
+                move |ui, text| {
+                    draw_text_view(
+                        ui,
+                        &ui.ctx().clone(),
+                        text,
+                        &mut pending,
+                        &mut vec![],
+                        &mut None,
+                        &mut None,
+                    );
+                },
+                text,
+            )
+    }
+
+    #[test]
+    fn discard_restores_saved_text() {
+        let mut h = editor(
+            dirty_text(),
+            Some(PendingTextAction::OpenRecipe("bad.recipe.json".into())),
+        );
+        h.get_by_label("Discard & Open").click();
+        h.run();
+        assert_eq!(h.state().text, "original");
+        assert_eq!(h.state().saved, "original");
+    }
+
+    #[test]
+    fn text_decisions_wrap_in_narrow_panel() {
+        let mut text = dirty_text();
+        text.name = format!("{}.json", "a".repeat(100));
+        let h = editor(text, Some(PendingTextAction::ClearViewport));
+        for label in ["Save & Clear", "Discard & Clear", "Cancel"] {
+            let rect = h.get_by_label(label).rect();
+            assert!(
+                rect.left() >= 0. && rect.right() <= 400.,
+                "{label}: {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_shortcut_preserves_external_edits() {
+        let dir = temp_dir();
+        let path = dir.join("notes.json");
+        std::fs::write(&path, "external").unwrap();
+        let mut text = dirty_text();
+        text.path = Some(path.clone());
+        text.text = text.saved.clone();
+        let mut h = editor(text, None);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        h.run();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        h.state_mut().text = "changed".into();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        h.run();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deferred_clear_reveals_viewer() {
+        let mut app = app();
+        app.active_view = ActiveView::Text(dirty_text());
+        app.workspace = Workspace::Script;
+        app.run_action(&egui::Context::default(), Action::ClearViewport);
+        assert!(app.workspace == Workspace::Viewer);
+        assert!(matches!(
+            app.pending_load,
+            Some(PendingTextAction::ClearViewport)
+        ));
+    }
+
+    #[test]
+    fn map_refresh_keeps_dirty_editor() {
+        let mut app = app();
+        app.handle_map_events(vec![MapEvent::Show(vec![])]);
+        app.active_view = ActiveView::Text(dirty_text());
+        app.handle_map_events(vec![MapEvent::Show(vec![(
+            Arc::new(mesh("map")),
+            glam::Mat4::IDENTITY,
+        )])]);
+        assert_eq!(app.scene.models()[0].mesh.name, "map");
+        assert!(app.has_unsaved_edits());
+        assert!(matches!(app.active_view, ActiveView::Text(t) if t.text == "edited"));
+    }
+
+    #[test]
+    fn map_assignment_cannot_follow_restored_mesh() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.active_view = ActiveView::Text(dirty_text());
+        app.handle_map_events(vec![MapEvent::Show(vec![(
+            Arc::new(mesh("map")),
+            glam::Mat4::IDENTITY,
+        )])]);
+        assert!(app.has_dirty_text());
+        app.defer_dirty_text(PendingTextAction::ApplyMaterial {
+            slot: 0,
+            path: "skin.png".into(),
+            object: None,
+            archive_entry: None,
+        });
+        assert_eq!(app.scene.models()[0].mesh.materials[0].name, "original");
+        assert!(app.pending_load.is_none());
+        assert!(app.has_dirty_text());
+    }
+
+    #[test]
+    fn restores_invalidate_bridge_materials() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.handle_map_events(vec![MapEvent::Show(vec![])]);
+        let map_gen = app.model_gen;
+        app.restore_after_map();
+        assert_ne!(app.model_gen, map_gen);
+        app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+        let preview_gen = app.model_gen;
+        app.handle_print_actions(vec![PrintAction::RestoreAsset]);
+        assert_ne!(app.model_gen, preview_gen);
+    }
+
+    #[test]
+    fn clear_forgets_print_preview() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+        app.clear_viewport();
+        app.handle_print_actions(vec![PrintAction::RestoreAsset]);
+        assert!(app.scene.models().is_empty());
+    }
+
+    #[test]
+    fn builder_viewport_clears_stashed_print_preview_and_drops_inflight_load() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+        assert!(app.stashed_scene.is_some());
+
+        let req = request("stale.ukx");
+        app.selected = Some(req.clone());
+        app.loading = Some(req.clone());
+        app.open_with = Some((req.clone(), OpenWith::Photo));
+        app.autoplay = Some(req.clone());
+        let old_gen = app.load_gen;
+        let mix = ShownMix::new(
+            "Mix",
+            unrealizer_core::recipe_file::RecipeFile::parse(
+                r#"{"format":"unrealizer-recipe","version":1,"kind":"character","meta":{},"recipe":{"name":"Mix","base":"a","parts":[],"sources":{}}}"#,
+            ),
+        );
+        app.show_builder_viewport(mix.clone());
+        app.scene.set_single(mesh("builder"));
+
+        assert!(app.stashed_scene.is_none());
+        assert!(app.loading.is_none());
+        assert!(app.open_with.is_none());
+        assert!(app.autoplay.is_none());
+        assert!(app.selected.as_ref() == Some(&req));
+        assert_eq!(app.shown_mix, mix);
+
+        app.handle_print_actions(vec![PrintAction::RestoreAsset]);
+        assert_eq!(app.scene.models()[0].mesh.name, "builder");
+
+        app.tx
+            .send((old_gen, req, Ok(LoadedAsset::Mesh(mesh("stale"))), 0.0))
+            .unwrap();
+        app.poll_loads(&egui::Context::default());
+        assert_eq!(app.scene.models()[0].mesh.name, "builder");
+        assert_eq!(app.shown_mix, mix);
+    }
+
+    #[test]
+    fn browser_autoplay_arms_loose_and_archive_audio_and_clears_on_non_audio() {
+        let mut app = app();
+        let wav = PathBuf::from("boom.wav");
+        app.arm_browser_autoplay(&wav, None, None);
+        assert_eq!(
+            app.autoplay.as_ref().map(|r| r.path.as_path()),
+            Some(wav.as_path())
+        );
+
+        let pak = PathBuf::from("Game.pak");
+        app.arm_browser_autoplay(&pak, None, Some("Sounds/Hit.uasset"));
+        assert_eq!(
+            app.autoplay
+                .as_ref()
+                .and_then(|r| r.archive_entry.as_deref()),
+            Some("Sounds/Hit.uasset")
+        );
+
+        let hero = PathBuf::from("hero.ukx");
+        app.arm_browser_autoplay(&hero, None, None);
+        assert!(app.autoplay.is_none());
+
+        let req = request("mesh.uasset");
+        app.selected = Some(req.clone());
+        app.arm_browser_autoplay(&req.path, None, Some("Mesh.uasset"));
+        app.selected = Some(LoadRequest {
+            path: req.path.clone(),
+            object: None,
+            archive_entry: Some("Mesh.uasset".into()),
+        });
+        let selected = app.selected.clone().unwrap();
+        app.tx
+            .send((
+                app.load_gen,
+                selected,
+                Ok(LoadedAsset::Text(ViewText {
+                    name: "note".into(),
+                    source: "test".into(),
+                    path: None,
+                    text: "hi".into(),
+                    saved: "hi".into(),
+                    language: "TXT".into(),
+                })),
+                0.0,
+            ))
+            .unwrap();
+        app.poll_loads(&egui::Context::default());
+        assert!(app.autoplay.is_none());
+    }
+
+    #[test]
+    fn clear_allows_immediate_reopen() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let dir = temp_dir();
+        let mut req = request("pending.json");
+        req.path = dir.join(&req.path);
+        std::fs::write(&req.path, "{}").unwrap();
+        app.prefs.push_recent(&req.path);
+        app.loading = Some(req.clone());
+        app.clear_viewport();
+        assert!(app.loading.is_none());
+        app.spawn_load(&ctx, req.clone());
+        assert!(app.selected == Some(req));
+        let result = app
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        app.tx.send(result).unwrap();
+        app.poll_loads(&ctx);
+        assert!(matches!(app.active_view, ActiveView::Text(t) if t.text == "{}"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_load_cannot_replace_reopened_path() {
+        let mut app = app();
+        let mut req = request("a.gltf");
+        req.path = std::path::absolute(req.path).unwrap();
+        app.prefs.push_recent(&req.path);
+        app.selected = Some(req.clone());
+        app.loading = Some(req.clone());
+        app.load_gen = 3;
+        for (generation, name) in [(3, "new"), (1, "old")] {
+            app.tx
+                .send((
+                    generation,
+                    req.clone(),
+                    Ok(LoadedAsset::Mesh(mesh(name))),
+                    0.,
+                ))
+                .unwrap();
+        }
+        app.poll_loads(&egui::Context::default());
+        assert_eq!(app.scene.models()[0].mesh.name, "new");
+    }
+
+    #[test]
+    fn bad_recipe_keeps_the_running_load() {
+        let mut app = app();
+        let dir = temp_dir();
+        let path = dir.join("bad.recipe.json");
+        std::fs::write(&path, "not a recipe").unwrap();
+        app.loading = Some(request("a.gltf"));
+        let generation = app.load_gen;
+        assert!(app.open_recipe_file(&path).is_err());
+        assert!(app.loading == Some(request("a.gltf")) && app.load_gen == generation);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recipe_over_an_unsaved_mix_needs_a_second_open() {
+        let sample = "HumanFemaleA.ukx";
+        let Some(sample) =
+            unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), sample)
+        else {
+            return;
+        };
+        let dir = temp_dir();
+        let path = dir.join("new.recipe.json");
+        let recipe = r#"{"name":"New","base":"a","sources":{"a":{"package":"gone.ukx"}}}"#;
+        std::fs::write(&path, recipe).unwrap();
+        let mut app = app();
+        app.builder
+            .add_source(&sample, Some("MercFemaleB"))
+            .unwrap();
+        let ask = app.open_recipe_file(&path).unwrap_err();
+        assert!(ask.contains("unsaved changes"), "{ask}");
+        assert!(app.selected.is_none());
+        let gone = app.open_recipe_file(&path).unwrap_err();
+        assert!(!gone.contains("unsaved changes"), "{gone}");
+        assert!(app.selected == Some(request(path.to_str().unwrap())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_an_archive_starts_no_load() {
+        let dir = temp_dir();
+        let path = dir.join("Game.pak");
+        std::fs::write(&path, "pak").unwrap();
+        let mut app = app();
+        app.prefs.push_recent(&path); // So that nothing is saved.
+        app.open_path(&egui::Context::default(), path);
+        assert!(app.loading.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn print_makes_the_mix_that_is_shown() {
+        let mut app = app();
+        app.selected = Some(request("old.ukx"));
+        app.show_loaded_model(mesh("Old"), &request("old.ukx"));
+        let mix = ShownMix {
+            name: "Hero".into(),
+            json: "{}".into(),
+        };
+        let show = BuilderEvent::Show {
+            mesh: Box::new(mesh("Hero")),
+            keep_camera: false,
+            mix: Some(mix.clone()),
+        };
+        app.active_view = ActiveView::Text(dirty_text());
+        app.handle_builder_events(None, vec![show]);
+        assert_eq!(app.shown_mix, None);
+        let Some(PendingTextAction::BuilderShow(show)) = app.pending_load.take() else {
+            panic!("the unsaved text comes first");
+        };
+        app.active_view = ActiveView::Mesh;
+        app.handle_builder_events(None, vec![show]);
+        assert_eq!(app.shown_mix, Some(mix));
+        assert!(app.model_source.is_none());
+        assert!(app.movie_source().is_none());
+        assert!(app.action_state(Action::Print3d).is_ok());
+        app.show_loaded_model(mesh("New"), &request("new.ukx"));
+        assert_eq!(app.shown_mix, None);
+    }
+
+    #[test]
+    fn recent_path_keeps_start_directory() {
+        let mut prefs = ViewerPrefs::default();
+        prefs.push_recent(&recent_path(Path::new("notes.json")).unwrap());
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let prefs: ViewerPrefs = serde_json::from_str(&saved).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            cwd.join("other").join(&prefs.recent_files[0]),
+            cwd.join("notes.json")
+        );
+    }
+
+    #[test]
+    fn movie_uses_model_after_material_swap() {
+        let mut app = app();
+        let mut model = request("hero.ukx");
+        model.object = Some(PackageEntry {
+            name: "Hero".into(),
+            class: "SkeletalMesh".into(),
+            export_index: None,
+        });
+        app.show_loaded_model(mesh("Hero"), &model);
+        app.selected = Some(request("red.png"));
+        assert!(app.movie_source() == Some(&model));
+        app.map_shown = true;
+        assert!(app.movie_source() == app.selected.as_ref());
+    }
+
+    fn texture() -> ViewTexture {
+        ViewTexture {
+            name: "red".into(),
+            source: "red.png".into(),
+            width: 65,
+            height: 1,
+            format: "RGBA".into(),
+            shader_summary: None,
+            mips: vec![ViewImage {
+                name: "red".into(),
+                width: 65,
+                height: 1,
+                pixels: [255, 0, 0, 255].repeat(65),
+            }],
+        }
+    }
+
+    #[test]
+    fn display_shrinks_only_gpu_copy() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.max_texture_side = 64);
+        let mut view = TextureViewState::new(texture(), None);
+        let original = view.tex.mips[0].clone();
+        view.ensure_handle(&ctx);
+        assert_eq!(view.handle.as_ref().unwrap().size(), [64, 1]);
+        assert_eq!(view.tex.mips[0], original);
+        let mut app = app();
+        let mut model = mesh("hero");
+        model.materials[0].texture = Some(Arc::new(original));
+        app.scene.set_single(model);
+        app.refresh_thumbnails(&ctx);
+        assert_eq!(app.thumbnails[0].as_ref().unwrap().size(), [64, 1]);
+    }
+
+    #[test]
+    fn restored_texture_keeps_its_request() {
+        let mut app = app();
+        let mut red = request("red.png");
+        red.path = std::path::absolute(red.path).unwrap();
+        app.prefs.push_recent(&red.path);
+        app.selected = Some(red.clone());
+        app.loading = Some(red.clone());
+        let result = Ok(LoadedAsset::Texture(texture()));
+        app.tx
+            .send((app.load_gen, red.clone(), result, 0.))
+            .unwrap();
+        app.poll_loads(&egui::Context::default());
+        app.handle_map_events(vec![MapEvent::Show(vec![])]);
+        app.selected = Some(request("blue.png"));
+        app.restore_after_map();
+        assert!(app.active_view.texture_source() == Some(&red));
+    }
+
+    #[test]
+    fn save_and_quit_conflict_surfaces_script_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-save-quit-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Hero.uc");
+        std::fs::write(&path, "class Hero extends Actor;\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.script.open_path(&ctx, &path);
+        // Edit the buffer in memory while another program modifies the file on disk.
+        app.script
+            .set_active_text_for_test("class Hero extends Pawn;\n");
+        std::fs::write(&path, "class Hero extends Bot;\n").unwrap();
+
+        app.workspace = Workspace::Viewer;
+        app.confirm_quit = true;
+        app.try_save_and_quit(&ctx);
+
+        assert!(!app.allow_close);
+        assert!(app.script.has_pending_file_conflict());
+        assert!(!app.confirm_quit);
+        assert!(app.workspace == Workspace::Script);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "class Hero extends Bot;\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_mesh_loads_restore_stashed_print_preview_scene() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-preview-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let uc = dir.join("Hero.uc");
+        std::fs::write(&uc, "class Hero extends Actor;\n").unwrap();
+
+        let make_non_mesh = || {
+            vec![
+                LoadedAsset::Texture(texture()),
+                LoadedAsset::Audio(ViewAudio {
+                    name: "blip".into(),
+                    source: "blip.wav".into(),
+                    format: "PCM".into(),
+                    extension: "wav".into(),
+                    bytes: vec![0; 4],
+                    sample_rate: Some(8000),
+                    channels: Some(1),
+                    duration_secs: Some(0.01),
+                    playback_wav: None,
+                    waveform: Vec::new(),
+                }),
+                LoadedAsset::Text(ViewText {
+                    name: "notes.txt".into(),
+                    source: "notes.txt".into(),
+                    path: Some(dir.join("notes.txt")),
+                    text: "hello".into(),
+                    saved: "hello".into(),
+                    language: "TXT".into(),
+                }),
+                LoadedAsset::Script {
+                    path: uc.clone(),
+                    class: None,
+                },
+            ]
+        };
+
+        for asset in make_non_mesh() {
+            let mut app = app();
+            app.scene.set_single(mesh("original"));
+            app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+            assert_eq!(app.scene.models()[0].mesh.name, "preview");
+            assert!(app.stashed_scene.is_some());
+            let req = request("asset");
+            app.selected = Some(req.clone());
+            app.tx.send((app.load_gen, req, Ok(asset), 0.0)).unwrap();
+            app.poll_loads(&ctx);
+            assert!(app.stashed_scene.is_none());
+            assert_eq!(app.scene.models()[0].mesh.name, "original");
+        }
+
+        for asset in make_non_mesh() {
+            let mut app = app();
+            app.scene.set_single(mesh("original"));
+            app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+            assert!(app.stashed_scene.is_some());
+            app.install_bridge_loaded_asset(&ctx, request("asset"), "asset", asset, 0.0);
+            assert!(app.stashed_scene.is_none());
+            assert_eq!(app.scene.models()[0].mesh.name, "original");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_player_candidates_keep_mpv_fallback() {
+        let wav: Vec<&str> = audio_player_candidates("wav")
+            .into_iter()
+            .map(|(bin, _)| bin)
+            .collect();
+        let ogg: Vec<&str> = audio_player_candidates("ogg")
+            .into_iter()
+            .map(|(bin, _)| bin)
+            .collect();
+        assert!(wav.contains(&"aplay"), "{wav:?}");
+        assert!(wav.contains(&"mpv"), "{wav:?}");
+        assert!(!ogg.contains(&"aplay"), "{ogg:?}");
+        assert!(ogg.contains(&"mpv"), "{ogg:?}");
     }
 }

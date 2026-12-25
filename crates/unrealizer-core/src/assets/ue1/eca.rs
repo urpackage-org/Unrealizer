@@ -209,6 +209,36 @@ fn repair_parents(bones: &mut [RawBone], pkg: &Package, data: &[u8]) {
     }
 }
 
+fn validate_parents(bones: &[RawBone]) -> Result<()> {
+    // Bone zero is always the root. Stop at chains checked by earlier walks.
+    let mut seen = vec![0; bones.len()];
+    for start in 1..bones.len() {
+        let mut i = start;
+        while i != 0 {
+            if seen[i] == start {
+                return Err(ParseError::InvalidData {
+                    offset: 0,
+                    message: format!("ecaSkin parent cycle at {}", bones[i].name),
+                });
+            }
+            if seen[i] != 0 || bones[i].parent == -1 {
+                break;
+            }
+            seen[i] = start;
+            let parent = bones[i].parent;
+            if parent < 0 || parent as usize >= bones.len() {
+                return Err(ParseError::IndexOutOfRange {
+                    offset: 0,
+                    index: i64::from(parent),
+                    len: bones.len(),
+                });
+            }
+            i = parent as usize;
+        }
+    }
+    Ok(())
+}
+
 /// Triangles of one section: a list, or a strip whose odd triangles swap
 /// their first two corners (degenerate joins dropped). Stored order already
 /// winds front faces the way IR expects.
@@ -383,6 +413,7 @@ pub fn read_character_named(
         })?;
     let mut skin = read_skin(&mut export_reader(pkg, skin_export, data)?, pkg)?;
     repair_parents(&mut skin.bones, pkg, data);
+    validate_parents(&skin.bones)?;
     let mut mesh = build_mesh(&export.object_name, &skin);
     mesh.legacy_placement = Some(info.placement);
 
@@ -458,6 +489,20 @@ fn read_animations(
     let n = ensure_count(r.read_array_count()?, "eca key data")?;
     let blob = r.read_bytes(n)?;
     let key_size = usize::try_from(r.read_i32()?).unwrap_or(0);
+    // A set without key data has nothing to read past.
+    for bone in bones.iter().filter(|_| !blob.is_empty()) {
+        let width = 8 * usize::from(bone.flags & NO_ROTATION == 0)
+            + 6 * usize::from(bone.flags & NO_POSITION == 0);
+        if width != 0 && usize::from(bone.key_offset) + width > key_size {
+            return Err(ParseError::InvalidData {
+                offset: r.pos() - 4,
+                message: format!(
+                    "ecaAnim key for {} exceeds the {key_size}-byte record",
+                    bone.name
+                ),
+            });
+        }
+    }
 
     let i16_at = |o: usize| -> Option<f32> {
         blob.get(o..o + 2)
@@ -473,7 +518,7 @@ fn read_animations(
             if bone.flags & (NO_POSITION | NO_ROTATION) == NO_POSITION | NO_ROTATION {
                 continue;
             }
-            let Some(index) = skeleton.bone_index(&bone.name) else {
+            let Some(index) = super::animation_bone(skeleton, &bone.name) else {
                 continue;
             };
             let mut track = IrBoneTrack::new(index);
@@ -536,6 +581,86 @@ mod tests {
         let tris = section_triangles(3, &[0, 1, 2, 3, 3, 4, 5, 6]);
         assert_eq!(tris, vec![[0, 1, 2], [2, 1, 3], [3, 4, 5], [5, 4, 6]]);
         assert_eq!(section_triangles(LIST, &[0, 1, 2, 3]), vec![[0, 1, 2]]);
+    }
+
+    #[test]
+    fn rejects_cycles_unless_a_donor_repairs_them() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.names[0].name = "None".into();
+        pkg.imports[0].object_name = MESH_CLASS.into();
+        pkg.imports.push(pkg.imports[0].clone());
+        pkg.imports[1].object_name = SKIN_CLASS.into();
+        let mut data = vec![0; 1 + 41]; // properties, bounds
+        data.extend([1, 2, 0, 0]); // first skin, no animation
+        data.extend([0; 36]);
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        for hip_parent in [2, 0] {
+            let start = data.len();
+            data.extend([0; 9]); // properties, point and wedge counts
+            data.push(3);
+            for parent in [0, hip_parent, 1] {
+                data.extend([1]); // name
+                data.extend([0; 22]);
+                data.extend([parent, 0, 0, 0]);
+            }
+            data.extend([0; 12]); // empty arrays and unknown i32
+            pkg.exports.push(ExportEntry {
+                class: ObjectRef::Import(1),
+                serial_offset: start as i64,
+                serial_size: (data.len() - start) as i64,
+                ..pkg.exports[0].clone()
+            });
+            let result = read_character_named(&pkg, &data, None);
+            if hip_parent == 2 {
+                assert!(result.unwrap_err().to_string().contains("cycle"));
+            } else {
+                assert_eq!(result.unwrap().skeleton.bones[1].parent, 0);
+            }
+        }
+    }
+
+    fn rotation_keys(offset: u16, skeleton: &IrSkeleton) -> Result<Vec<IrAnimSequence>> {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package())?;
+        pkg.names[0].name = "None".into();
+        pkg.names[1].name = "HEAD".into();
+        let mut data = vec![0, 1, 1]; // properties, one bone, name
+        data.extend(NO_POSITION.to_le_bytes());
+        data.extend([0; 20]);
+        data.extend(offset.to_le_bytes());
+        data.extend([1, 0, 0, 2, 0]); // one sequence, two keys
+        data.extend(10f32.to_le_bytes());
+        data.extend([0, 1, 0]); // no times, name, group
+        data.extend(2f32.to_le_bytes());
+        data.push(16);
+        for c in [0i16, 0, 0, 16383, 16383, 0, 0, 0] {
+            data.extend(c.to_le_bytes());
+        }
+        data.extend(8i32.to_le_bytes());
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        read_animations(&pkg, &pkg.exports[0], &data, skeleton)
+    }
+
+    #[test]
+    fn bone_keys_must_fit_one_record() {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("HEAD", -1));
+        let seqs = rotation_keys(0, &skeleton).unwrap();
+        assert_eq!(seqs[0].tracks[0].rotations.len(), 2);
+        assert!(rotation_keys(4, &skeleton).is_err());
+    }
+
+    #[test]
+    fn external_tracks_prefer_exact_then_unique_case_matches() {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("Head", -1));
+        let seqs = rotation_keys(0, &skeleton).unwrap();
+        assert_eq!(seqs[0].tracks[0].rotations.len(), 2);
+        skeleton.add_bone(IrBone::new("head", 0));
+        assert!(rotation_keys(0, &skeleton).unwrap()[0].tracks.is_empty());
+        skeleton.add_bone(IrBone::new("HEAD", 0));
+        assert_eq!(rotation_keys(0, &skeleton).unwrap()[0].tracks[0].bone, 2);
     }
 
     #[test]

@@ -285,18 +285,13 @@ impl ResourceFile {
         asset: Option<&str>,
         palette: Option<&[u8]>,
     ) -> Result<(crate::ir::IrSkeletalMesh, Vec<Option<IrTexture>>)> {
-        let map_of = |mesh: &Resource| {
-            self.of_type(RES_MESH_MAP)
-                .find(|m| m.header.len() >= 24 && u16_at(data, m.header.start) == mesh.index)
-        };
+        let maps = || self.of_type(RES_MESH_MAP).filter(|m| m.header.len() >= 24);
+        let requested = asset.and_then(|name| maps().find(|m| m.name.eq_ignore_ascii_case(name)));
         let res = self
             .of_type(RES_MESH)
-            .find(|m| match asset {
-                None => true,
-                Some(a) => {
-                    m.name.eq_ignore_ascii_case(a)
-                        || map_of(m).is_some_and(|map| map.name.eq_ignore_ascii_case(a))
-                }
+            .find(|m| match requested {
+                Some(map) => m.index == u16_at(data, map.header.start),
+                None => asset.is_none_or(|name| m.name.eq_ignore_ascii_case(name)),
             })
             .ok_or_else(|| {
                 let names: Vec<&str> = self.of_type(RES_MESH).map(|m| m.name.as_str()).collect();
@@ -383,7 +378,7 @@ impl ResourceFile {
         }
 
         let i32_at = |o: usize| i32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-        let map = map_of(res);
+        let map = requested.or_else(|| maps().find(|m| u16_at(data, m.header.start) == res.index));
         let map_header = map.map(|m| &data[m.header.clone()]);
         let f32_at = |b: &[u8], o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         place(
@@ -611,6 +606,27 @@ pub(crate) mod tests {
         assert_eq!(padded, [7, 7, 9, 9, 7, 7, 0, 0]);
         // Nothing but fill: left alone.
         assert_eq!(pad_fill(&[240, 241], 2), [240, 241]);
+    }
+
+    #[test]
+    fn selects_a_second_map_for_the_same_mesh() {
+        let mut data = sample();
+        let mut file = ResourceFile::parse(&data).unwrap();
+        let mut other = file.resources[3].clone();
+        other.name = "Other".into();
+        other.index = 4;
+        let start = data.len();
+        data.extend_from_within(other.header);
+        other.header = start..data.len();
+        data[start + 8..start + 12].copy_from_slice(&1f32.to_le_bytes());
+        other.data = data.len()..data.len() + 32;
+        data.extend([0xff; 32]);
+        file.resources.push(other);
+        for (name, x, skinned) in [("ThingMap", 4.0, true), ("other", 8.0, false)] {
+            let (mesh, skins) = file.model(&data, Some(name), file.palette(&data)).unwrap();
+            assert_eq!(mesh.vertices[1].position[0], x);
+            assert_eq!(skins[0].is_some(), skinned);
+        }
     }
 
     #[test]

@@ -191,9 +191,12 @@ pub(super) fn parse_animations(
         if !export_class_name(pkg, seq_export).eq_ignore_ascii_case("AnimSequence") {
             continue;
         }
-        if let Ok(mut seq) = parse_sequence(pkg, seq_export, data, &track_bone_names, skeleton) {
-            apply_trans_policy(&mut seq, skeleton, &policy);
-            out.push(seq);
+        match parse_sequence(pkg, seq_export, data, &track_bone_names, skeleton) {
+            Ok(mut seq) => {
+                apply_trans_policy(&mut seq, skeleton, &policy);
+                out.push(seq);
+            }
+            Err(err) => tracing::warn!("Skipping UE3 sequence {}: {err}", seq_export.object_name),
         }
     }
     Ok(out)
@@ -242,6 +245,13 @@ fn parse_sequence(
         }
     }
 
+    if num_frames < 0 {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("negative UE3 NumFrames ({num_frames})"),
+        });
+    }
+
     // Native tail: RawAnimData (TArray<FRawAnimSequenceTrack>, ArVer >= 577;
     // older packages keep it as a script property, skipped above) then the
     // compressed byte stream.
@@ -253,6 +263,10 @@ fn parse_sequence(
         read_raw_tracks(&mut r)?
     } else if pkg.header.version >= 577 {
         read_raw_tracks(&mut r)?
+    } else if track_offsets.is_empty() {
+        return Err(ParseError::Unsupported(
+            "UE3 animation without compressed tracks before version 577".into(),
+        ));
     } else {
         Vec::new()
     };
@@ -263,11 +277,12 @@ fn parse_sequence(
     };
 
     // Playback rate in frames per second.
-    let rate = num_frames as f32 / sequence_length.max(0.001) * rate_scale;
+    let sample_rate = num_frames as f32 / sequence_length.max(0.001);
+    let rate = sample_rate * rate_scale;
     if early {
         // Seconds -> frames, the unit `build_raw_tracks` expects.
         for t in raw_tracks.iter_mut().flat_map(|t| t.times.iter_mut()) {
-            *t *= rate;
+            *t *= sample_rate;
         }
     }
     let mut seq = IrAnimSequence::new(name);
@@ -337,6 +352,36 @@ fn standard_rotation(q: [f32; 4], is_child: bool) -> [f32; 4] {
     }
 }
 
+// A shorter raw channel spans the same interval as the longer channel.
+fn expand_raw_keys<T: Copy>(
+    keys: &[T],
+    times: &[f32],
+    interpolate: impl Fn(T, T, f32) -> T,
+) -> Vec<T> {
+    if keys.is_empty() || keys.len() == times.len() {
+        return keys.to_vec();
+    }
+    if keys.len() == 1 {
+        return vec![keys[0]; times.len()];
+    }
+    let last = keys.len() - 1;
+    let span = times[times.len() - 1] - times[0];
+    times
+        .iter()
+        .enumerate()
+        .map(|(i, &time)| {
+            let t = if span > 0.0 {
+                ((time - times[0]) / span).clamp(0.0, 1.0)
+            } else {
+                i as f32 / (times.len() - 1) as f32
+            };
+            let pos = t * last as f32;
+            let lo = (pos as usize).min(last - 1);
+            interpolate(keys[lo], keys[lo + 1], pos - lo as f32)
+        })
+        .collect()
+}
+
 fn build_raw_tracks(
     seq: &mut IrAnimSequence,
     raw: &[RawTrack],
@@ -362,15 +407,22 @@ fn build_raw_tracks(
             };
             times.push(frame / rate.max(0.001));
         }
+        let translations = expand_raw_keys(&track.pos, &times, |a, b, t| {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+        });
+        let mut rotations = expand_raw_keys(&track.rot, &times, |a, b, t| {
+            glam::Quat::from_array(a)
+                .slerp(glam::Quat::from_array(b), t)
+                .to_array()
+        });
+        for q in &mut rotations {
+            *q = standard_rotation(*q, bone > 0);
+        }
         seq.tracks.push(IrBoneTrack {
             bone,
             times,
-            rotations: track
-                .rot
-                .iter()
-                .map(|&q| standard_rotation(q, bone > 0))
-                .collect(),
-            translations: track.pos.clone(),
+            rotations,
+            translations,
             scales: Vec::new(),
         });
     }
@@ -482,6 +534,14 @@ fn build_compressed_tracks(
             return Err(ParseError::InvalidData {
                 offset: r.pos(),
                 message: format!("negative UE3 animation key count ({trans_keys}, {rot_keys})"),
+            });
+        }
+        if (trans_keys > 0 && trans_offset < 0 && trans_format != Acf::Identity)
+            || (rot_keys > 0 && rot_offset < 0 && rot_format != Acf::Identity)
+        {
+            return Err(ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!("negative UE3 animation offset for {bone_name}"),
             });
         }
         if trans_keys > 0 {
@@ -829,6 +889,306 @@ mod tests {
         for c in vecs.iter().flatten() {
             stream.extend_from_slice(&c.to_le_bytes());
         }
+    }
+
+    fn root_skeleton() -> IrSkeleton {
+        let mut skel = IrSkeleton::default();
+        skel.add_bone(crate::ir::IrBone::new("Root", -1));
+        skel
+    }
+
+    fn animation_pkg(version: i32, names: &[&str]) -> Package {
+        let mut pkg = test_package(version);
+        pkg.names = names
+            .iter()
+            .map(|&name| crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        pkg
+    }
+
+    fn words(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn add_export(pkg: &mut Package, data: &mut Vec<u8>, class: &str, name: &str, bytes: &[u8]) {
+        use crate::package::{ImportEntry, ObjectRef};
+        pkg.exports.push(ExportEntry {
+            class: ObjectRef::Import(pkg.imports.len() as u32),
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: name.into(),
+            flags: 0,
+            serial_offset: data.len() as i64,
+            serial_size: bytes.len() as i64,
+        });
+        pkg.imports.push(ImportEntry {
+            class_package: "Core".into(),
+            class_name: "Class".into(),
+            outer: ObjectRef::Null,
+            object_name: class.into(),
+        });
+        data.extend_from_slice(bytes);
+    }
+
+    #[test]
+    fn character_reads_all_matching_sets_or_falls_back_to_first() {
+        let mut pkg = animation_pkg(
+            780,
+            &[
+                "None",
+                "Root",
+                "TrackBoneNames",
+                "ArrayProperty",
+                "Sequences",
+                "SequenceName",
+                "NameProperty",
+                "Idle",
+                "Run",
+                "Other",
+            ],
+        );
+        let mut data = Vec::new();
+        let mut mesh = vec![0; 68]; // NetIndex, None, bounds, no materials, origin, rotation
+        mesh.extend(words(&[1, 1, 0, 0])); // one Root bone
+        mesh.extend(words(&[
+            0,
+            0,
+            0,
+            1f32.to_bits() as i32,
+            0,
+            0,
+            0,
+            0,
+            -1,
+            0,
+            1,
+            0,
+        ]));
+        add_export(&mut pkg, &mut data, "SkeletalMesh", "Duo", &mesh);
+        for (name, index) in [("Idle", 7), ("Run", 8)] {
+            let mut bytes = words(&[0, 5, 0, 6, 0, 8, 0, index, 0, 0, 0]);
+            bytes.extend(words(&[1, 1, 0, 0, 0, 0, 0])); // one position, no rotations or compressed data
+            add_export(&mut pkg, &mut data, "AnimSequence", name, &bytes);
+        }
+        let mut add_set = |bone, sequence| {
+            let mut bytes = words(&[0, 2, 0, 3, 0, 12, 0, 1, bone, 0]);
+            bytes.extend(words(&[4, 0, 3, 0, 8, 0, 1, sequence, 0, 0]));
+            add_export(&mut pkg, &mut data, "AnimSet", "Set", &bytes);
+        };
+        add_set(9, 2); // first set does not fit
+        add_set(1, 2);
+        add_set(1, 3);
+        let read = |pkg: &Package| {
+            super::super::read_character(pkg, &data)
+                .unwrap()
+                .animations
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(&pkg), ["Idle", "Run"]);
+        pkg.exports.truncate(5);
+        assert_eq!(read(&pkg), ["Idle"]);
+        pkg.exports.truncate(4);
+        assert_eq!(read(&pkg), ["Idle"]);
+    }
+
+    #[test]
+    fn warns_about_bad_sequence_and_keeps_the_next() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{span, Event, Metadata, Subscriber};
+        struct Warnings(Arc<Mutex<String>>);
+        impl Subscriber for Warnings {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                *meta.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                event.record(&mut |_: &tracing::field::Field, v: &dyn std::fmt::Debug| {
+                    self.0.lock().unwrap().push_str(&format!("{v:?}"));
+                });
+            }
+        }
+        let mut pkg = animation_pkg(
+            780,
+            &[
+                "None",
+                "Sequences",
+                "ArrayProperty",
+                "SequenceName",
+                "NameProperty",
+                "Idle",
+            ],
+        );
+        let mut data = Vec::new();
+        add_export(
+            &mut pkg,
+            &mut data,
+            "AnimSet",
+            "Set",
+            &words(&[0, 1, 0, 2, 0, 12, 0, 2, 2, 3, 0, 0]),
+        );
+        add_export(&mut pkg, &mut data, "AnimSequence", "Broken", &[]);
+        add_export(
+            &mut pkg,
+            &mut data,
+            "AnimSequence",
+            "Idle",
+            &words(&[0, 3, 0, 4, 0, 8, 0, 5, 0, 0, 0, 0, 0]),
+        );
+        let messages = Arc::new(Mutex::new(String::new()));
+        let seqs = tracing::subscriber::with_default(Warnings(messages.clone()), || {
+            parse_animations(&pkg, &pkg.exports[0], &data, &root_skeleton()).unwrap()
+        });
+        assert_eq!(seqs.len(), 1);
+        assert_eq!(seqs[0].name, "Idle");
+        let warning = messages.lock().unwrap();
+        assert!(
+            warning.contains("Broken") && warning.contains("unexpected end"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn negative_num_frames_is_invalid() {
+        let mut pkg = animation_pkg(
+            800,
+            &[
+                "None",
+                "NumFrames",
+                "IntProperty",
+                "CompressedTrackOffsets",
+                "ArrayProperty",
+            ],
+        );
+        let mut bytes = words(&[0, 1, 0, 2, 0, 4, 0, i32::MIN]);
+        bytes.extend(words(&[3, 0, 4, 0, 20, 0, 4, 0, 2, 0, 0]));
+        bytes.extend(words(&[0, 0, 0, 24])); // None, no raw tracks, two vectors
+        push_vecs(&mut bytes, &[[0.0; 3]; 2]);
+        let mut data = Vec::new();
+        add_export(&mut pkg, &mut data, "AnimSequence", "Bad", &bytes);
+        assert!(matches!(
+            parse_sequence(
+                &pkg,
+                &pkg.exports[0],
+                &data,
+                &["Root".into()],
+                &root_skeleton()
+            ),
+            Err(ParseError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn old_raw_only_sequence_is_reported_as_unsupported() {
+        let mut pkg = animation_pkg(512, &["None", "RawAnimData", "ArrayProperty"]);
+        let mut data = Vec::new();
+        let bytes = words(&[0, 1, 0, 2, 0, 12, 0, 1, 0, 0, 0, 0, 0]);
+        add_export(&mut pkg, &mut data, "AnimSequence", "Old", &bytes);
+        assert!(matches!(
+            parse_sequence(
+                &pkg,
+                &pkg.exports[0],
+                &data,
+                &["Root".into()],
+                &root_skeleton()
+            ),
+            Err(ParseError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn early_key_times_apply_rate_scale_once() {
+        for (scale, expected) in [(1.0f32, 0.5), (2.0, 0.25)] {
+            let mut pkg = animation_pkg(180, &["None", "NumFrames", "SequenceLength", "RateScale"]);
+            pkg.header.generation = EngineGeneration::Ue2;
+            let mut bytes = Vec::new();
+            for (name, tag, value) in [
+                (1i32, 0x22, 2u32),
+                (2, 0x24, 1f32.to_bits()),
+                (3, 0x24, scale.to_bits()),
+            ] {
+                bytes.extend(name.to_le_bytes());
+                bytes.push(tag);
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(words(&[0, 0, 1, 2])); // None, lazy array, one track, two positions
+            push_vecs(&mut bytes, &[[0.0; 3], [1.0; 3]]);
+            bytes.extend(words(&[0, 2, 0, 0.5f32.to_bits() as i32]));
+            let mut data = Vec::new();
+            add_export(&mut pkg, &mut data, "AnimSequence", "Early", &bytes);
+            let seq = parse_sequence(
+                &pkg,
+                &pkg.exports[0],
+                &data,
+                &["Root".into()],
+                &root_skeleton(),
+            )
+            .unwrap();
+            assert_eq!(seq.tracks[0].times, [0.0, expected]);
+        }
+    }
+
+    #[test]
+    fn unequal_raw_keys_share_one_time_grid() {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let turn = [0.0, 0.0, 1.0, 0.0];
+        let build = |pos, rot| {
+            let mut seq = IrAnimSequence::new("Test");
+            let raw = RawTrack {
+                pos,
+                rot,
+                times: Vec::new(),
+            };
+            build_raw_tracks(&mut seq, &[raw], &["Root".into()], &root_skeleton(), 1.0);
+            seq.tracks.remove(0)
+        };
+        let track = build(vec![[42.0; 3]], vec![id, turn]);
+        assert_eq!(track.times, [0.0, 1.0]);
+        assert_eq!(track.translations, [[42.0; 3]; 2]);
+        let track = build(vec![[0.0; 3], [2.0; 3]], vec![id; 3]);
+        assert_eq!(track.translations[1], [1.0; 3]);
+        let track = build(vec![[0.0; 3]; 3], vec![id, turn]);
+        assert_eq!(track.rotations.len(), 3);
+        assert!((track.rotations[1][2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert_eq!(build(vec![[0.0; 3]], vec![[0.4; 4]]).rotations, [[0.4; 4]]);
+    }
+
+    #[test]
+    fn negative_offsets_only_allowed_for_unused_or_identity_channels() {
+        let build = |offsets: [i32; 4], fmt| {
+            build_compressed_tracks(
+                &mut IrAnimSequence::new("Test"),
+                &test_package(800),
+                &[0; 24],
+                &offsets,
+                &["Root".into()],
+                &root_skeleton(),
+                fmt,
+                fmt,
+                Akf::ConstantKeyLerp,
+                2,
+                1.0,
+            )
+        };
+        for offsets in [[-1, 1, 0, 0], [0, 0, -1, 1]] {
+            assert!(matches!(
+                build(offsets, Acf::None),
+                Err(ParseError::InvalidData { .. })
+            ));
+        }
+        build([-1, 0, 0, 1], Acf::None).unwrap();
+        build([-1, 2, -1, 2], Acf::Identity).unwrap();
     }
 
     #[test]

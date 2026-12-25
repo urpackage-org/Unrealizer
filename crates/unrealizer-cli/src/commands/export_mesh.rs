@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::Context;
 use unrealizer_core::assets::{common::export_class_name, ue1, ue2, ue3};
 use unrealizer_core::export::{fbx, gltf};
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::material::IrMaterial;
 use unrealizer_core::ir::{IrCharacter, IrSkeletalMesh};
@@ -15,9 +16,17 @@ use unrealizer_core::package::{EngineGeneration, Package};
 pub fn run(package_path: &Path, output: &Path, asset: Option<&str>) -> anyhow::Result<()> {
     let ext = output
         .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("fbx")
+        .map_or("fbx", |e| e.to_str().unwrap_or(""))
         .to_ascii_lowercase();
+
+    let mut guard = super::ue45::output_guard(package_path)?;
+    match ext.as_str() {
+        "gltf" => super::claim_gltf(&mut guard, output)?,
+        "fbx" => guard.export(output)?,
+        _ => anyhow::bail!(
+            "unsupported mesh extension .{ext} (use .gltf, .fbx or no extension for FBX)"
+        ),
+    }
 
     let (mesh, ue45_pkg) = if super::ue45::using_game() {
         let loaded = super::ue45::load(package_path)?;
@@ -52,11 +61,19 @@ pub fn run(package_path: &Path, output: &Path, asset: Option<&str>) -> anyhow::R
         "gltf" => {
             if let Some(loaded) = ue45_pkg {
                 let content_root = super::ue45::content_root_for(package_path);
-                let resolved =
-                    super::ue45::resolve_materials_for(&loaded, &mesh, content_root.as_deref());
+                let resolved = super::ue45::resolve_materials_for(
+                    &loaded,
+                    &mesh,
+                    content_root.as_deref(),
+                    &[],
+                );
+                for w in &resolved.warnings {
+                    eprintln!("  warning: {w}");
+                }
                 let any_materials = !resolved.materials.is_empty();
                 if any_materials {
-                    let bin_path = write_textured_gltf(&mesh, &loaded.path, resolved, output)?;
+                    let bin_path =
+                        write_textured_gltf(&mesh, &loaded.path, resolved, output, &mut guard)?;
                     println!(
                         "Exported {}: {} vertices, {} indices, {} section(s)",
                         output.display(),
@@ -128,7 +145,7 @@ pub(super) fn read_legacy_static_mesh(
 pub(super) fn write_fbx(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<()> {
     let bytes = fbx::export_mesh_as(mesh, fbx::FbxFormat::Binary)
         .context("failed to build FBX document")?;
-    std::fs::write(output, bytes).with_context(|| format!("failed to write {}", output.display()))
+    write_atomic(output, &bytes).with_context(|| format!("failed to write {}", output.display()))
 }
 
 fn write_textured_gltf(
@@ -136,6 +153,7 @@ fn write_textured_gltf(
     pkg_path: &str,
     resolved: unrealizer_core::assets::ue45::material::ResolvedMeshMaterials,
     output: &Path,
+    guard: &mut unrealizer_core::files::OutputGuard,
 ) -> anyhow::Result<std::path::PathBuf> {
     let bin_name = output
         .file_name()
@@ -149,6 +167,7 @@ fn write_textured_gltf(
     let slot_materials: Vec<Option<IrMaterial>> =
         resolved.materials.into_iter().map(Some).collect();
     super::ue45::write_slot_textures(
+        guard,
         &out_dir.join("textures"),
         slot_materials.len(),
         &resolved.diffuse_textures,
@@ -182,10 +201,10 @@ fn write_textured_gltf(
         gltf::export_closure(&closure, &bin_uri, "textures")
     }
     .context("failed to build glTF document")?;
-    std::fs::write(output, &doc.json)
+    write_atomic(output, doc.json.as_bytes())
         .with_context(|| format!("failed to write {}", output.display()))?;
     let bin_path = output.with_extension("bin");
-    std::fs::write(&bin_path, &doc.bin)
+    write_atomic(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
     Ok(bin_path)
 }
@@ -210,10 +229,39 @@ pub fn write_gltf(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<std::p
         gltf::export_character(&character, &bin_uri)
     }
     .context("failed to build glTF document")?;
-    std::fs::write(output, &doc.json)
+    write_atomic(output, doc.json.as_bytes())
         .with_context(|| format!("failed to write {}", output.display()))?;
     let bin_path = output.with_extension("bin");
-    std::fs::write(&bin_path, &doc.bin)
+    write_atomic(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
     Ok(bin_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_rejects_unknown_extensions_and_source_aliases() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-mesh-ext-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("Props.fbx");
+        std::fs::write(&source, b"original").unwrap();
+        for ext in ["glb", "usx"] {
+            let err = run(&source, &source.with_extension(ext), None).unwrap_err();
+            assert!(err.to_string().contains(".gltf, .fbx"));
+        }
+        assert!(run(&source, &source, None)
+            .unwrap_err()
+            .to_string()
+            .contains("refusing to overwrite"));
+        for name in ["out", "out.fbx", "out.GLTF"] {
+            assert!(run(&source, &dir.join(name), None)
+                .unwrap_err()
+                .to_string()
+                .contains("failed to open"));
+        }
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

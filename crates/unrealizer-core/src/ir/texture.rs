@@ -180,15 +180,13 @@ impl IrTexture {
 
     /// An Unreal (DirectX, Y-down) tangent-space normal map in glTF's
     /// convention: green flipped, linear, and Z rebuilt from X/Y when the
-    /// source stores only two channels (blue empty, as in BC5/3Dc maps).
+    /// source stores only two channels (blue fixed at 0 for BC5 or 255 for V8U8).
     /// Only the base mip is kept.
     pub fn to_gltf_normal(&self) -> Option<IrTexture> {
         let base = self.base()?;
-        let two_channel = base.pixels.as_chunks::<4>().0.iter().all(|p| p[2] == 0);
-        let pixels = base
-            .pixels
-            .as_chunks::<4>()
-            .0
+        let texels = base.pixels.as_chunks::<4>().0;
+        let two_channel = texels.iter().all(|p| p[2] == 0) || texels.iter().all(|p| p[2] == 255);
+        let pixels = texels
             .iter()
             .flat_map(|p| {
                 let z = if two_channel {
@@ -287,6 +285,18 @@ mod tests {
         let mut t = IrTexture::new(name);
         t.push_mip(IrTextureMip::new(w, h, px).unwrap()).unwrap();
         t
+    }
+
+    #[test]
+    fn v8u8_normals_rebuild_solid_blue() {
+        use crate::codecs::texture::{decode, TextureFormat};
+
+        let px = decode(TextureFormat::V8U8, &[127, 0, 0, 0], 2, 1).unwrap();
+        let n = tex("Bump", 2, 1, px).to_gltf_normal().unwrap();
+        assert_eq!(
+            n.base().unwrap().pixels,
+            [255, 127, 128, 255, 128, 127, 255, 255]
+        );
     }
 
     #[test]

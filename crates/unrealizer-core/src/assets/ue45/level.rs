@@ -14,7 +14,7 @@ use crate::ir::{
     IrActor, IrLight, IrLightKind, IrMeshSection, IrSkeletalMesh, IrTexture, IrVertex,
 };
 use crate::package::{ObjectRef, Package};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAX_INSTANCES_PER_COMPONENT: usize = 200_000;
@@ -235,6 +235,14 @@ fn to_actor(x: &Xform, actor: &mut IrActor) {
     let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     let mut s = x.axes.map(len);
     let mut n = [0, 1, 2].map(|i| x.axes[i].map(|c| if s[i] > 0.0 { c / s[i] } else { 0.0 }));
+    if s.iter().filter(|&&v| v == 0.0).count() == 1 {
+        let i = s.iter().position(|&v| v == 0.0).unwrap();
+        let axes = n.map(glam::Vec3::from);
+        n[i] = axes[(i + 1) % 3]
+            .cross(axes[(i + 2) % 3])
+            .normalize_or_zero()
+            .to_array();
+    }
     // A rotation must be right-handed. Carry any reflection in X scale.
     if glam::Mat3::from_cols_array_2d(&n).determinant() < 0.0 {
         s[0] = -s[0];
@@ -288,22 +296,22 @@ fn export_slice_and_off(pkg: &Package, export_idx: usize, data: &[u8]) -> Option
     (off <= end as u64).then_some((off, end))
 }
 
-fn compose_world_xform<F>(export_idx: usize, props: &Props, read_entry: &mut F) -> Xform
+fn compose_world_xform<F>(
+    export_idx: usize,
+    props: &Props,
+    read_entry: &mut F,
+) -> ComponentTransform
 where
     F: FnMut(usize) -> Option<(Props, u64, usize)>,
 {
     let mut chain = vec![local(props)];
     let mut parent = props.get("AttachParent").and_then(Prop::as_object);
-    let mut visited = vec![export_idx];
-    for _ in 0..32 {
-        let Some(ObjectRef::Export(p)) = parent.map(ObjectRef::from_raw) else {
-            break;
-        };
+    let mut visited = HashSet::from([export_idx]);
+    while let Some(ObjectRef::Export(p)) = parent.map(ObjectRef::from_raw) {
         let pi = p as usize;
-        if visited.contains(&pi) {
+        if !visited.insert(pi) {
             break;
         }
-        visited.push(pi);
         let Some((pp, _, _)) = read_entry(pi) else {
             break;
         };
@@ -320,8 +328,7 @@ where
             child.location = [0, 1, 2].map(|i| rotated[i] + world.location[i]);
         }
         if !child.absolute_rotation {
-            let mirrored =
-                !child.absolute_scale && world.scale.iter().chain(&child.scale).any(|s| *s < 0.0);
+            let mirrored = world.scale.iter().chain(&child.scale).any(|s| *s < 0.0);
             child.rotation = [0, 1, 2].map(|i| {
                 if !mirrored {
                     return rotate_by_axes(&world.rotation, child.rotation[i]);
@@ -336,15 +343,30 @@ where
                     .max(f32::EPSILON);
                 a.map(|c| c / len * world.scale[i].signum())
             });
+            if mirrored {
+                // Nonuniform scale can skew the axes. Keep descendants on the exported rotation.
+                let [x, y, z] = child.rotation.map(glam::Vec3::from);
+                if x.dot(y).abs().max(y.dot(z).abs()).max(z.dot(x).abs()) > 1e-6 {
+                    if let Some(up) = x.cross(y).try_normalize() {
+                        child.rotation = [x, up.cross(x), up].map(|v| v.to_array());
+                    }
+                }
+            }
         }
         if !child.absolute_scale {
             child.scale = [0, 1, 2].map(|i| child.scale[i] * world.scale[i]);
         }
         world = child;
     }
-    Xform {
-        axes: [0, 1, 2].map(|i| world.rotation[i].map(|c| c * world.scale[i])),
-        t: world.location,
+    world
+}
+
+impl ComponentTransform {
+    fn scaled(&self) -> Xform {
+        Xform {
+            axes: [0, 1, 2].map(|i| self.rotation[i].map(|c| c * self.scale[i])),
+            t: self.location,
+        }
     }
 }
 
@@ -434,7 +456,11 @@ fn is_valid_instance_elem_size(elem: usize) -> bool {
     matches!(elem, 64 | 72 | 80 | 128)
 }
 
-fn extract_binary_instances(tail: &[u8]) -> Result<Vec<Xform>> {
+fn extract_binary_instances(
+    tail: &[u8],
+    name: &str,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<Xform>> {
     if tail.len() < 8 {
         return Ok(Vec::new());
     }
@@ -468,6 +494,12 @@ fn extract_binary_instances(tail: &[u8]) -> Result<Vec<Xform>> {
     };
     if n == 0 || !is_valid_instance_elem_size(elem) {
         return Ok(Vec::new());
+    }
+    if n > MAX_INSTANCES_PER_COMPONENT {
+        skipped.push(format!(
+            "{name}: omitted {} of {n} instances",
+            n - MAX_INSTANCES_PER_COMPONENT
+        ));
     }
     let n = n.min(MAX_INSTANCES_PER_COMPONENT);
     let mut out = Vec::with_capacity(n);
@@ -527,7 +559,12 @@ fn read_light_color(props: &Props) -> [f32; 3] {
     }
 }
 
-fn extract_light(name: String, class: &str, props: &Props, world: &Xform) -> Option<IrLight> {
+fn extract_light(
+    name: String,
+    class: &str,
+    props: &Props,
+    world: &ComponentTransform,
+) -> Option<IrLight> {
     if props.get("bAffectsWorld").and_then(Prop::as_i64) == Some(0)
         || props.get("bVisible").and_then(Prop::as_i64) == Some(0)
     {
@@ -546,7 +583,14 @@ fn extract_light(name: String, class: &str, props: &Props, world: &Xform) -> Opt
     };
 
     let mut actor = IrActor::new(&name, class);
-    to_actor(world, &mut actor);
+    // Lights have no scale channel to carry a reflection.
+    to_actor(
+        &Xform {
+            axes: world.rotation,
+            t: world.location,
+        },
+        &mut actor,
+    );
 
     let default_intensity = match kind {
         IrLightKind::Point | IrLightKind::Spot => 5000.0,
@@ -650,6 +694,10 @@ pub fn build_landscape_mesh(tile: &LandscapeTile, heightmap: &IrTexture) -> Opti
         ]
     };
 
+    // A mirrored X or Y scale turns the grid over; keep the ground facing up.
+    let [ax, ay, _] = tile.world_axes;
+    let mirrored = ax[0] * ay[1] < ax[1] * ay[0];
+
     let mut positions = Vec::with_capacity(grid * grid);
     for gy in 0..grid {
         for gx in 0..grid {
@@ -683,7 +731,12 @@ pub fn build_landscape_mesh(tile: &LandscapeTile, heightmap: &IrTexture) -> Opti
             let p_r = positions[gy * grid + (gx + 1).min(grid - 1)];
             let p_d = positions[gy.saturating_sub(1) * grid + gx];
             let p_u = positions[(gy + 1).min(grid - 1) * grid + gx];
-            let n = normalize(cross(sub3(p_r, p_l), sub3(p_u, p_d)));
+            let (dx, dy) = (sub3(p_r, p_l), sub3(p_u, p_d));
+            let n = normalize(if mirrored {
+                cross(dy, dx)
+            } else {
+                cross(dx, dy)
+            });
             let mut v = IrVertex::new(
                 positions[gy * grid + gx],
                 [gx as f32 * inv_q, gy as f32 * inv_q],
@@ -699,8 +752,11 @@ pub fn build_landscape_mesh(tile: &LandscapeTile, heightmap: &IrTexture) -> Opti
             let i10 = (gy * grid + gx + 1) as u32;
             let i01 = ((gy + 1) * grid + gx) as u32;
             let i11 = ((gy + 1) * grid + gx + 1) as u32;
-            mesh.indices
-                .extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+            mesh.indices.extend_from_slice(&if mirrored {
+                [i00, i10, i11, i00, i11, i01]
+            } else {
+                [i00, i11, i10, i00, i01, i11]
+            });
         }
     }
     mesh.sections.push(IrMeshSection {
@@ -709,6 +765,12 @@ pub fn build_landscape_mesh(tile: &LandscapeTile, heightmap: &IrTexture) -> Opti
         index_count: mesh.indices.len() as u32,
     });
     Some(mesh)
+}
+
+pub(super) fn skeletal_mesh_ref(props: &Props) -> Option<i32> {
+    ["SkeletalMesh", "SkinnedAsset"]
+        .into_iter()
+        .find_map(|key| props.get(key).and_then(Prop::as_object).filter(|&r| r != 0))
 }
 
 pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
@@ -768,6 +830,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
             continue;
         }
 
+        let world = world.scaled();
         if is_landscape {
             let Some(tex_ref) = props.get("HeightmapTexture").and_then(Prop::as_object) else {
                 continue;
@@ -806,10 +869,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
         }
 
         let mesh_prop = if is_skeletal {
-            props
-                .get("SkeletalMesh")
-                .or_else(|| props.get("SkinnedAsset"))
-                .and_then(Prop::as_object)
+            skeletal_mesh_ref(&props)
         } else {
             props.get("StaticMesh").and_then(Prop::as_object)
         };
@@ -826,7 +886,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
             let mut instances = extract_prop_instances(&props);
             if instances.is_empty() && (after_props as usize) < export_end {
                 let tail = &data[after_props as usize..export_end];
-                if let Ok(bin_insts) = extract_binary_instances(tail) {
+                if let Ok(bin_insts) = extract_binary_instances(tail, &name, &mut out.skipped) {
                     instances = bin_insts;
                 }
             }
@@ -866,10 +926,154 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
 mod tests {
     use super::*;
 
+    fn vector(key: &str, xyz: [f64; 3]) -> (String, Prop) {
+        (key.into(), Prop::Native("Vector".into(), xyz.to_vec()))
+    }
+
+    #[test]
+    fn light_direction_ignores_mirrored_scale() {
+        for scale in [[1., -1., 1.], [1., 1., -1.]] {
+            let props = Props(vec![vector("RelativeScale3D", scale)]);
+            let world = compose_world_xform(0, &props, &mut |_| None);
+            for class in ["SpotLightComponent", "DirectionalLightComponent"] {
+                let light = extract_light("light".into(), class, &props, &world).unwrap();
+                let [p, y, r] = light.rotation;
+                assert!(rotator_axes(p, y, r)[0][0] > 0.999);
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_scale_keeps_mirrored_rotation() {
+        let parent = Props(vec![vector("RelativeScale3D", [-1., 1., 1.])]);
+        let child = Props(vec![
+            ("AttachParent".into(), Prop::Object(1)),
+            vector("RelativeRotation", [0., 90., 0.]),
+            ("bAbsoluteScale".into(), Prop::Bool(true)),
+        ]);
+        let world = compose_world_xform(1, &child, &mut |_| Some((parent.clone(), 0, 0)));
+        assert!(world.rotation[0][1] < -0.999);
+        assert_eq!(world.scale, [1.; 3]);
+    }
+
+    #[test]
+    fn mirrored_nonuniform_scale_keeps_children_attached() {
+        let parent = Props(vec![vector("RelativeScale3D", [-2., 1., 1.])]);
+        let child = Props(vec![
+            ("AttachParent".into(), Prop::Object(1)),
+            vector("RelativeRotation", [0., 45., 0.]),
+        ]);
+        let grandchild = Props(vec![
+            ("AttachParent".into(), Prop::Object(2)),
+            vector("RelativeLocation", [0., 1., 0.]),
+        ]);
+        let mut read = |i| {
+            Some((
+                if i == 0 {
+                    parent.clone()
+                } else {
+                    child.clone()
+                },
+                0,
+                0,
+            ))
+        };
+        let world = compose_world_xform(1, &child, &mut read);
+        let [x, y, _] = world.rotation.map(glam::Vec3::from);
+        assert!(x.dot(y).abs() < 1e-5);
+        let mut actor = IrActor::new("child", "mesh");
+        to_actor(&world.scaled(), &mut actor);
+        let [p, y, r] = actor.rotation;
+        let end = compose_world_xform(2, &grandchild, &mut read);
+        for (v, expected) in end.location.into_iter().zip(rotator_axes(p, y, r)[1]) {
+            assert!((v - expected * actor.draw_scale3d[1]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn deep_attachment_includes_root() {
+        let node = |i: usize| {
+            Props(vec![
+                ("AttachParent".into(), Prop::Object(i as i32)),
+                vector("RelativeLocation", [1., 0., 0.]),
+            ])
+        };
+        let world = compose_world_xform(33, &node(33), &mut |i| Some((node(i), 0, 0)));
+        assert_eq!(world.location[0], 34.);
+    }
+
+    #[test]
+    fn binary_instance_limit_reports_only_omissions() {
+        for n in [MAX_INSTANCES_PER_COMPONENT, MAX_INSTANCES_PER_COMPONENT + 1] {
+            let mut bytes = vec![0; 12 + n * 64];
+            bytes[4..8].copy_from_slice(&64i32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&(n as i32).to_le_bytes());
+            let mut skipped = Vec::new();
+            let instances = extract_binary_instances(&bytes, "Trees", &mut skipped).unwrap();
+            assert_eq!(instances.len(), MAX_INSTANCES_PER_COMPONENT);
+            if n == MAX_INSTANCES_PER_COMPONENT {
+                assert!(skipped.is_empty());
+            } else {
+                assert_eq!(skipped, ["Trees: omitted 1 of 200001 instances"]);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_scale_preserves_visible_axes() {
+        let rows = rotator_axes(1700, 8192, -3200);
+        for missing in 0..3 {
+            let mut axes = rows;
+            axes[missing] = [0.; 3];
+            let mut actor = IrActor::new("flat", "mesh");
+            to_actor(&Xform { axes, t: [0.; 3] }, &mut actor);
+            let [p, y, r] = actor.rotation;
+            for (a, b) in rotator_axes(p, y, r)
+                .into_iter()
+                .flatten()
+                .zip(rows.into_iter().flatten())
+            {
+                assert!((a - b).abs() < 1e-3);
+            }
+            assert_eq!(actor.draw_scale3d[missing], 0.);
+        }
+    }
+
+    #[test]
+    fn landscape_faces_follow_normals() {
+        for scale in [[1., 1., 1.], [-1., 1., 1.], [1., -1., 1.], [1., 1., -1.]] {
+            landscape_faces_up(scale);
+        }
+    }
+
+    fn landscape_faces_up(scale: [f32; 3]) {
+        let axes = rotator_axes(0, 8192, 0);
+        let tile = LandscapeTile {
+            name: "flat".into(),
+            world_axes: [0, 1, 2].map(|i| axes[i].map(|c| c * scale[i])),
+            world_origin: [0.; 3],
+            subsection_size_quads: 1,
+            num_subsections: 1,
+            heightmap_scale_bias: [0.; 4],
+            heightmap_export: None,
+            heightmap_package: None,
+        };
+        let mut tex = IrTexture::new("HM");
+        tex.push_mip(crate::ir::IrTextureMip::new(2, 2, [128, 0, 0, 255].repeat(4)).unwrap())
+            .unwrap();
+        let mesh = build_landscape_mesh(&tile, &tex).unwrap();
+        assert_eq!(mesh.indices.len(), 6);
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] =
+                [0, 1, 2].map(|i| glam::Vec3::from(mesh.vertices[tri[i] as usize].position));
+            let normal = glam::Vec3::from(mesh.vertices[tri[0] as usize].normal);
+            assert!(normal.z > 0.);
+            assert!((c - a).cross(b - a).dot(normal) > 0.);
+        }
+    }
+
     #[test]
     fn absolute_channels_apply_at_each_attachment() {
-        let vector =
-            |key: &str, xyz: [f64; 3]| (key.into(), Prop::Native("Vector".into(), xyz.to_vec()));
         let parent = Props(vec![
             vector("RelativeLocation", [10.0, 0.0, 0.0]),
             vector("RelativeRotation", [0.0, 90.0, 0.0]),
@@ -881,7 +1085,8 @@ mod tests {
                 vector("RelativeLocation", [1.0, 0.0, 0.0]),
                 (flag.into(), Prop::Bool(true)),
             ]);
-            let world = compose_world_xform(1, &child, &mut |_| Some((parent.clone(), 0, 0)));
+            let world =
+                compose_world_xform(1, &child, &mut |_| Some((parent.clone(), 0, 0))).scaled();
             let (t, axis): ([f32; 3], [f32; 3]) = match flag {
                 "bAbsoluteLocation" => ([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]),
                 "bAbsoluteRotation" => ([10.0, 2.0, 0.0], [2.0, 0.0, 0.0]),

@@ -64,11 +64,13 @@ impl std::str::FromStr for UeVersion {
             .and_then(|x| x.parse().ok())
             .ok_or_else(|| bad(s))?;
         let minor: u8 = it.next().unwrap_or("0").parse().map_err(|_| bad(s))?;
-        let v = ue(major, minor);
-        if !(ue(4, 0)..=ue(5, 9)).contains(&v) {
+        if !matches!((major, minor), (4, 0..=27) | (5, 0..=9))
+            || it.next().is_some_and(|patch| patch.parse::<u32>().is_err())
+            || it.next().is_some()
+        {
             return Err(bad(s));
         }
-        Ok(v)
+        Ok(ue(major, minor))
     }
 }
 
@@ -169,6 +171,15 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_overrides_but_allows_patch_versions() {
+        for input in ["4.28", "4.99", "5.10", "5.1.typo", "5.1.2.3"] {
+            assert!(input.parse::<UeVersion>().is_err(), "{input}");
+        }
+        assert_eq!("4.27.2".parse(), Ok(ue(4, 27)));
+        assert_eq!("ut4".parse(), Ok(UT4));
+    }
 
     #[test]
     fn parses_and_maps_versions() {

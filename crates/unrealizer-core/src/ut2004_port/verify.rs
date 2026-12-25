@@ -144,9 +144,8 @@ pub struct MaterialRoutingAudit {
     pub broken_meshes: Vec<MeshMaterialIssue>,
 }
 
-/// Verify that every multi-material `SkeletalMesh` export in a compiled UE2
-/// package has identity-routed `FMeshMaterial.TextureIndex` (`0..N-1`) rather
-/// than `ucc make`'s zeroed-index bug.
+/// Check material indices for out-of-range references and the all-zero
+/// routing bug in multi-texture meshes compiled by `ucc make`.
 pub fn verify_skeletal_mesh_materials(pkg_bytes: &[u8]) -> Result<MaterialRoutingAudit> {
     let pkg = Package::parse(pkg_bytes)?;
     let mut meshes_checked = 0usize;
@@ -156,12 +155,17 @@ pub fn verify_skeletal_mesh_materials(pkg_bytes: &[u8]) -> Result<MaterialRoutin
         if !export_class_name(&pkg, export).eq_ignore_ascii_case("SkeletalMesh") {
             continue;
         }
+        let (tex_count, mats) = ue2::skeletal_mesh_material_offsets(&pkg, export, pkg_bytes)
+            .map_err(|err| ParseError::InvalidData {
+                offset: export.serial_offset.max(0) as u64,
+                message: format!("{}: cannot read mesh materials: {err}", export.object_name),
+            })?;
         meshes_checked += 1;
-        let Ok((tex_count, mats)) = ue2::skeletal_mesh_material_offsets(&pkg, export, pkg_bytes)
-        else {
-            continue;
-        };
-        if mats.len() >= 2 && tex_count >= 2 && mats.iter().all(|&(_, _, idx)| idx == 0) {
+        if mats
+            .iter()
+            .any(|&(_, _, idx)| idx < 0 || idx as usize >= tex_count)
+            || (mats.len() >= 2 && tex_count >= 2 && mats.iter().all(|&(_, _, idx)| idx == 0))
+        {
             broken_meshes.push(MeshMaterialIssue {
                 mesh: export.object_name.clone(),
                 texture_count: tex_count,
@@ -255,10 +259,16 @@ pub fn check_retail_3369_imports(
 /// Scan standard UT2004 content folders (`System`, `Animations`, `Textures`,
 /// `Sounds`, `StaticMeshes`) to collect lowercase package stems.
 pub fn discover_install_packages(ut2004_root: &Path) -> HashSet<String> {
+    package_stems(
+        ["System", "Animations", "Textures", "Sounds", "StaticMeshes"]
+            .map(|folder| ut2004_root.join(folder)),
+    )
+}
+
+fn package_stems(dirs: impl IntoIterator<Item = PathBuf>) -> HashSet<String> {
     let mut stems = HashSet::new();
-    for folder in ["System", "Animations", "Textures", "Sounds", "StaticMeshes"] {
-        let dir = ut2004_root.join(folder);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -269,7 +279,8 @@ pub fn discover_install_packages(ut2004_root: &Path) -> HashSet<String> {
             if matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "u" | "ukx" | "utx" | "uax" | "usx"
-            ) {
+            ) && path.is_file()
+            {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     stems.insert(stem.to_ascii_lowercase());
                 }
@@ -283,6 +294,14 @@ fn find_anim<'a>(anims: &'a [IrAnimSequence], name: &str) -> Option<&'a IrAnimSe
     anims.iter().find(|a| a.name.eq_ignore_ascii_case(name))
 }
 
+pub(super) const GROUNDED_MOVES: &[&str] = &[
+    "RunF", "RunB", "RunL", "RunR", "WalkF", "WalkB", "WalkL", "WalkR", "CrouchF", "CrouchB",
+    "CrouchL", "CrouchR", "TurnL", "TurnR",
+];
+
+// Constant tracks can declare arbitrarily many frames in a tiny package.
+const MAX_CLIP_FRAMES: i32 = 100_000;
+
 /// Compare a posed character rig + animations mathematically against a stock
 /// UT2004 reference rig + animations.
 pub fn verify_character_against_stock(
@@ -295,6 +314,20 @@ pub fn verify_character_against_stock(
     thresholds: &VerifyThresholds,
 ) -> PortVerifyReport {
     let mut checks = Vec::new();
+
+    if let Some(seq) = subject_anims
+        .iter()
+        .chain(stock_anims)
+        .find(|s| s.num_frames > MAX_CLIP_FRAMES)
+    {
+        checks.push(CheckItem {
+            name: "animations".into(),
+            status: CheckStatus::Fail,
+            summary: format!("{} declares too many frames ({})", seq.name, seq.num_frames),
+            details: serde_json::json!({"max_frames": MAX_CLIP_FRAMES}),
+        });
+        return PortVerifyReport::from_checks(subject_name.into(), stock_name.into(), checks);
+    }
 
     // 1. Standing height & idle floor check.
     let idle_slot = if find_anim(subject_anims, "Idle_Rifle").is_some()
@@ -343,17 +376,14 @@ pub fn verify_character_against_stock(
     let idle_floor_err = (subj_floor - stock_floor).abs();
     let mut worst_move_err = 0.0f32;
     let mut worst_move_slot: Option<String> = None;
-    for slot in [
-        "RunF", "RunB", "RunL", "RunR", "WalkF", "WalkB", "TurnL", "TurnR",
-    ] {
+    for &slot in GROUNDED_MOVES {
         let Some(seq) = find_anim(subject_anims, slot) else {
             continue;
         };
         let frames = seq.num_frames.max(1) as usize;
-        let step = (frames / 8).max(1);
         let mut min_z = f32::MAX;
-        for f in (0..frames).step_by(step) {
-            let pts = subject_rig.skin_pawn(&subject_rig.globals_at(Some(seq), f as f32), 2);
+        for f in 0..frames {
+            let pts = subject_rig.skin_pawn(&subject_rig.globals_at(Some(seq), f as f32), 1);
             min_z = min_z.min(floor_z(&pts));
         }
         if min_z.is_finite() {
@@ -510,6 +540,7 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
         || n.contains("leglower")
         || (n.contains("leg")
             && !n.contains("upper")
+            && !n.contains("upleg")
             && !n.contains("thigh")
             && !n.contains("cannon"))
     {
@@ -683,8 +714,7 @@ fn check_weapon_grip(
     let rhand_frac = len(sub(s_rel, r_rel));
 
     let same_family = same_rig_family(subject_rig, stock_rig);
-    let subj_weapon = subject_rig.bone_any(WEAPON_NAMES);
-    let orientation = subj_weapon.and_then(|sw| {
+    let socket = subject_rig.bone_any(WEAPON_NAMES).and_then(|sw| {
         let name = &subject_rig.mesh.skeleton.bones[sw].name;
         if !same_family
             && !name.eq_ignore_ascii_case("ut_righthand")
@@ -693,28 +723,48 @@ fn check_weapon_grip(
             return None;
         }
         let rw = stock_rig.bone_any(WEAPON_NAMES)?;
-        Some(weapon_orientation(
+        let (barrel, degrees) = weapon_orientation(
             subject_rig.bone_rot_pawn(&sg, sw),
             stock_rig.bone_rot_pawn(&rg, rw),
             thresholds.barrel_axis,
-        ))
+        );
+        let palm = sub(
+            subject_rig.bone_pawn(&sg, sw),
+            subject_rig.bone_pawn(&sg, s_rh),
+        );
+        let reference = sub(stock_rig.bone_pawn(&rg, rw), stock_rig.bone_pawn(&rg, r_rh));
+        let delta = len(sub(
+            super::pose::scale(palm, 1.0 / subj_h),
+            super::pose::scale(reference, 1.0 / stock_h),
+        ));
+        Some((barrel, degrees, delta))
     });
 
-    let mut status = if rhand_frac > thresholds.weapon_hand_fail_frac {
+    let offsets = [rhand_frac, socket.map_or(0.0, |(_, _, d)| d)];
+    let mut status = if offsets
+        .iter()
+        .any(|&d| !d.is_finite() || d > thresholds.weapon_hand_fail_frac)
+    {
         CheckStatus::Fail
-    } else if rhand_frac > thresholds.weapon_hand_warn_frac {
+    } else if offsets
+        .iter()
+        .any(|&d| d > thresholds.weapon_hand_warn_frac)
+    {
         CheckStatus::Warn
     } else {
         CheckStatus::Pass
     };
-    let barrel_txt = if let Some((barrel_dot, degrees)) = orientation {
+    let barrel_txt = if let Some((barrel_dot, degrees, socket_frac)) = socket {
         let alignment = barrel_dot.min(degrees.to_radians().cos());
-        if alignment < thresholds.weapon_barrel_fail_dot {
+        if !barrel_dot.is_finite()
+            || !degrees.is_finite()
+            || alignment < thresholds.weapon_barrel_fail_dot
+        {
             status = CheckStatus::Fail;
         } else if alignment < thresholds.weapon_barrel_warn_dot {
             status = status.worst(CheckStatus::Warn);
         }
-        format!(", barrel dot {barrel_dot:.3}, rotation error {degrees:.1} degrees")
+        format!(", socket delta {:.1}%, barrel dot {barrel_dot:.3}, rotation error {degrees:.1} degrees", socket_frac * 100.0)
     } else {
         " (check socket aim in renders)".into()
     };
@@ -727,8 +777,9 @@ fn check_weapon_grip(
         ),
         details: serde_json::json!({
             "rhand_delta_frac_height": rhand_frac,
-            "barrel_dot": orientation.map(|(dot, _)| dot),
-            "weapon_rotation_deg": orientation.map(|(_, degrees)| degrees),
+            "socket_delta_frac_height": socket.map(|(_, _, d)| d),
+            "barrel_dot": socket.map(|(dot, _, _)| dot),
+            "weapon_rotation_deg": socket.map(|(_, degrees, _)| degrees),
             "same_rig_family": same_family,
         }),
     }
@@ -797,6 +848,14 @@ fn check_vehicle_seat(
             let r_rel =
                 super::pose::scale(sub(stock_rig.bone_pawn(&rg, rb), r_pelv), 1.0 / stock_h);
             let d = len(sub(s_rel, r_rel));
+            if !d.is_finite() {
+                return CheckItem {
+                    name: "vehicles".into(),
+                    status: CheckStatus::Fail,
+                    summary: format!("Vehicle_Driving has a non-finite {role} delta"),
+                    details: serde_json::json!({"worst_joint": role}),
+                };
+            }
             sum_frac += d;
             count += 1;
             per_joint.insert(role.into(), serde_json::json!(d));
@@ -852,6 +911,18 @@ const CORE_ANIM_SLOTS: &[&str] = &[
     "Jump_Takeoff",
     "Jump_Mid",
     "Jump_Land",
+    "JumpF_Takeoff",
+    "JumpF_Mid",
+    "JumpF_Land",
+    "JumpB_Takeoff",
+    "JumpB_Mid",
+    "JumpB_Land",
+    "JumpL_Takeoff",
+    "JumpL_Mid",
+    "JumpL_Land",
+    "JumpR_Takeoff",
+    "JumpR_Mid",
+    "JumpR_Land",
     "DodgeF",
     "DodgeB",
     "DodgeL",
@@ -881,7 +952,9 @@ fn check_animation_hygiene(anims: &[IrAnimSequence]) -> CheckItem {
         .filter(|slot| find_anim(anims, slot).is_none())
         .collect();
 
-    let status = if !missing_core.is_empty() {
+    // The seam angle stays information only: a UE2 loop does not repeat its
+    // first key, so stock clips differ by a whole step there.
+    let status = if !missing_core.is_empty() || quat.non_unit_fixed > 0 {
         CheckStatus::Fail
     } else if quat.flips_found > 0 {
         CheckStatus::Warn
@@ -889,16 +962,20 @@ fn check_animation_hygiene(anims: &[IrAnimSequence]) -> CheckItem {
         CheckStatus::Pass
     };
 
+    let mut summary = format!(
+        "{} sequences, {} missing core slots, {} quat sign flips, max loop seam {:.1} deg",
+        anims.len(),
+        missing_core.len(),
+        quat.flips_found,
+        quat.max_seam_deg
+    );
+    if quat.non_unit_fixed > 0 {
+        summary.push_str(&format!(", {} non-unit quats", quat.non_unit_fixed));
+    }
     CheckItem {
         name: "animations".into(),
         status,
-        summary: format!(
-            "{} sequences, {} missing core slots, {} quat sign flips, max loop seam {:.1} deg",
-            anims.len(),
-            missing_core.len(),
-            quat.flips_found,
-            quat.max_seam_deg
-        ),
+        summary,
         details: serde_json::json!({
             "sequence_count": anims.len(),
             "missing_core_slots": missing_core,
@@ -919,7 +996,7 @@ pub(crate) fn measure_planted_run_speed(
     seq: &IrAnimSequence,
 ) -> Option<(f32, usize)> {
     let n = seq.num_frames.max(0) as usize;
-    if n < 4 || seq.rate <= 0.001 {
+    if n < 4 || seq.num_frames > MAX_CLIP_FRAMES || seq.rate <= 0.001 {
         return None;
     }
     let lf = find_joint(rig, "lfoot")?;
@@ -1084,9 +1161,40 @@ pub fn compare_compiled_to_ir(
     written: &crate::ir::IrCharacter,
 ) -> Result<CheckItem> {
     let (compiled, _, _) = load_compiled_character(pkg_path, mesh_name, None, ut2004_root, &[])?;
+    compare_characters(&compiled, written)
+}
+
+fn compare_characters(
+    compiled: &crate::ir::IrCharacter,
+    written: &crate::ir::IrCharacter,
+) -> Result<CheckItem> {
+    let cb = &compiled.mesh.skeleton.bones;
+    let wb = &written.mesh.skeleton.bones;
+    for i in 0..cb.len().max(wb.len()) {
+        let issue = match (cb.get(i), wb.get(i)) {
+            (Some(c), Some(w))
+                if c.name.eq_ignore_ascii_case(&w.name) && c.parent.max(0) == w.parent.max(0) =>
+            {
+                continue
+            }
+            (Some(c), Some(w)) => format!(
+                "expected {} (parent {}), got {} (parent {})",
+                w.name, w.parent, c.name, c.parent
+            ),
+            (None, Some(w)) => format!("missing {}", w.name),
+            (Some(c), None) => format!("unexpected {}", c.name),
+            (None, None) => unreachable!(),
+        };
+        return Ok(CheckItem {
+            name: "compiled_roundtrip".into(),
+            status: CheckStatus::Fail,
+            summary: format!("bone {i}: {issue}"),
+            details: serde_json::json!({"bone": i, "issue": issue}),
+        });
+    }
     let c_rig = Rig::new(&compiled.mesh);
     let w_rig = Rig::new(&written.mesh);
-    let bones = c_rig.parents.len().min(w_rig.parents.len());
+    let bones = wb.len();
     let mut per_clip = serde_json::Map::new();
     let (mut worst_pos, mut worst_deg) = (0.0f32, 0.0f32);
     let mut worst_clip = String::new();
@@ -1101,12 +1209,16 @@ pub fn compare_compiled_to_ir(
             continue;
         };
         let n = c.num_frames.max(1);
-        let (cl, wl) = ((n - 1) as f32, (w.num_frames.max(1) - 1) as f32);
+        let m = w.num_frames.max(1);
+        let (cl, wl) = ((n - 1) as f32, (m - 1) as f32);
         let (mut pos, mut deg) = (0.0f32, 0.0f32);
-        for f in 0..n {
-            let u = if cl > 0.0 { f as f32 / cl } else { 0.0 };
-            let cg = c_rig.globals_at(Some(c), f as f32);
-            let wg = w_rig.globals_at(Some(w), wl * u);
+        // Compression can drop a peak between two surviving frames.
+        let compiled_samples = (0..n).map(|f| (f as f32, wl * (f as f32 / cl.max(1.))));
+        let written_samples =
+            (0..if n == m { 0 } else { m }).map(|f| (cl * (f as f32 / wl.max(1.)), f as f32));
+        for (cf, wf) in compiled_samples.chain(written_samples) {
+            let cg = c_rig.globals_at(Some(c), cf);
+            let wg = w_rig.globals_at(Some(w), wf);
             for b in 0..bones {
                 pos = pos.max(len(sub(c_rig.bone_pawn(&cg, b), w_rig.bone_pawn(&wg, b))));
                 deg = deg.max(super::pose::qangle_deg(
@@ -1211,7 +1323,7 @@ pub fn verify_package_against_install_with_thresholds(
             )
         } else {
             format!(
-                "{} mesh(es) have zeroed FMeshMaterial.TextureIndex (run patch_compiled_skeletal_mesh_material_indices)",
+                "{} mesh(es) have zeroed or out-of-range FMeshMaterial.TextureIndex values",
                 mat_audit.broken_meshes.len()
             )
         },
@@ -1220,19 +1332,7 @@ pub fn verify_package_against_install_with_thresholds(
 
     // Retail 3369 static import check.
     let stock_stems = discover_install_packages(ut2004_root);
-    let mut pack_stems = HashSet::new();
-    for dir in &search_dirs {
-        if dir.starts_with(ut2004_root) {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                if let Some(stem) = e.path().file_stem().and_then(|s| s.to_str()) {
-                    pack_stems.insert(stem.to_ascii_lowercase());
-                }
-            }
-        }
-    }
+    let pack_stems = package_stems(search_dirs);
     let imp_audit = check_retail_3369_imports(&pkg_bytes, &stock_stems, &pack_stems)?;
     let imp_status = if !imp_audit.oldunreal_only_packages.is_empty() {
         CheckStatus::Fail
@@ -1386,6 +1486,238 @@ mod tests {
     use super::*;
     use crate::ir::{IrBone, IrInfluence, IrSkeletalMesh, IrVertex};
     use crate::ut2004_port::pose::Q_IDENTITY;
+
+    fn material_package(second_index: i32, truncate: bool) -> Vec<u8> {
+        use crate::binary::BinaryWriter;
+        use crate::package::{
+            compact_index::write_compact_index, fixtures::minimal_compact_package,
+        };
+        let mut bytes = minimal_compact_package(128, false, "SkeletalMesh", "Hero");
+        let export_at = Package::parse(&bytes).unwrap().header.export_offset as usize;
+        let export = bytes.split_off(export_at);
+        let mut table = BinaryWriter::new();
+        for i in 0..2 {
+            let start = bytes.len();
+            bytes.extend([0; 1 + 25 + 16]); // None, box and sphere
+            bytes.extend(2i32.to_le_bytes());
+            bytes.extend([0; 5]); // vertex count and empty verts
+            bytes.extend([2, 0, 0]); // two texture refs
+            bytes.extend([0; 36 + 4]); // placement and empty LOD arrays
+            bytes.push(2);
+            bytes.extend([0; 12]); // first material and second flags
+            if i == 0 || !truncate {
+                bytes.extend(second_index.to_le_bytes());
+            }
+            let mut entry = export[..export.len() - 1].to_vec();
+            if i == 0 {
+                entry[6] = 1; // Core, leaving Hero as the second export
+            }
+            table.write_bytes(&entry);
+            write_compact_index(&mut table, (bytes.len() - start) as i32);
+            write_compact_index(&mut table, start as i32);
+        }
+        let offset = bytes.len() as i32;
+        bytes[20..24].copy_from_slice(&2i32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&offset.to_le_bytes());
+        bytes.extend(table.into_bytes());
+        bytes
+    }
+
+    #[test]
+    fn material_audit_names_unreadable_export() {
+        let err = verify_skeletal_mesh_materials(&material_package(1, true)).unwrap_err();
+        assert!(err.to_string().contains("Hero"), "{err}");
+    }
+
+    #[test]
+    fn material_audit_checks_signed_texture_indices() {
+        for idx in [1, 2, -1] {
+            let audit = verify_skeletal_mesh_materials(&material_package(idx, false)).unwrap();
+            assert_eq!(audit.meshes_checked, 2);
+            assert_eq!(audit.broken_meshes.is_empty(), idx == 1);
+        }
+    }
+
+    #[test]
+    fn pack_scan_only_accepts_package_files() {
+        let dir = std::env::temp_dir().join(format!("verify-pack-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("HeroSkins.utx")).unwrap();
+        std::fs::write(dir.join("HeroSkins.txt"), []).unwrap();
+        assert!(package_stems([dir.clone()]).is_empty());
+        std::fs::write(dir.join("HeroSkins.ukx"), []).unwrap();
+        assert!(package_stems([dir.clone()]).contains("heroskins"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pack_scan_includes_nested_mod_search_dir() {
+        let root = std::env::temp_dir().join(format!("verify-install-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("MyMod/Textures");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ModSkins.utx"), []).unwrap();
+        assert!(!discover_install_packages(&root).contains("modskins"));
+        assert!(package_stems([dir]).contains("modskins"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn clip(name: &str, x: &[f32]) -> IrAnimSequence {
+        let mut seq = IrAnimSequence::new(name);
+        seq.num_frames = x.len() as i32;
+        let mut tr = crate::ir::IrBoneTrack::new(0);
+        tr.times = (0..x.len()).map(|i| i as f32 / seq.rate).collect();
+        tr.translations = x.iter().map(|&x| [x, 0., 0.]).collect();
+        seq.tracks.push(tr);
+        seq
+    }
+
+    #[test]
+    fn compiled_comparison_rejects_missing_bone() {
+        let mut ch = crate::ir::IrCharacter::new("Hero");
+        ch.mesh.skeleton.add_bone(IrBone::new("Root", -1));
+        ch.mesh.skeleton.add_bone(IrBone::new("Hand", 0));
+        ch.mesh.skeleton.add_bone(IrBone::new("WeaponTip", 1));
+        let mut compiled = ch.clone();
+        compiled.mesh.skeleton.bones.pop();
+        let result = compare_characters(&compiled, &ch).unwrap();
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert!(result.summary.contains("WeaponTip"));
+    }
+
+    #[test]
+    fn compiled_comparison_samples_missing_peak() {
+        let mut ch = crate::ir::IrCharacter::new("Hero");
+        ch.mesh.skeleton.add_bone(IrBone::new("Root", -1));
+        ch.animations.push(clip("Attack", &[0., 30., 0.]));
+        let mut compiled = ch.clone();
+        compiled.animations[0] = clip("Attack", &[0., 0.]);
+        compiled.animations[0].rate = 20.;
+        let result = compare_characters(&compiled, &ch).unwrap();
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert_eq!(result.details["clips"]["Attack"]["max_pos_uu"], 30.);
+    }
+
+    #[test]
+    fn run_speed_rejects_excessive_frame_count() {
+        let mut mesh = IrSkeletalMesh::new("Runner");
+        for name in ["Bip01 L Foot", "Bip01 R Foot"] {
+            mesh.skeleton.add_bone(IrBone::new(name, -1));
+        }
+        let mut run = clip("RunF", &[0.]);
+        run.num_frames = MAX_CLIP_FRAMES + 1;
+        let rig = Rig::new(&mesh);
+        assert!(measure_planted_run_speed(&rig, &run).is_none());
+        let report = verify_character_against_stock(
+            "Runner",
+            &rig,
+            &[run],
+            "Stock",
+            &rig,
+            &[],
+            &VerifyThresholds::default(),
+        );
+        assert_eq!(report.overall, CheckStatus::Fail);
+        assert!(report.checks[0].summary.contains("too many frames"));
+    }
+
+    #[test]
+    fn directional_jumps_are_required() {
+        let names = "Idle_Rest Idle_Rifle RunF RunB RunL RunR WalkF Crouch CrouchF Jump_Takeoff Jump_Mid Jump_Land DodgeF DodgeB DodgeL DodgeR Vehicle_Driving";
+        let mut clips: Vec<_> = names.split_whitespace().map(IrAnimSequence::new).collect();
+        let result = check_animation_hygiene(&clips);
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert_eq!(
+            result.details["missing_core_slots"]
+                .as_array()
+                .unwrap()
+                .len(),
+            12
+        );
+        for dir in ["F", "B", "L", "R"] {
+            for phase in ["Takeoff", "Mid", "Land"] {
+                clips.push(IrAnimSequence::new(format!("Jump{dir}_{phase}")));
+            }
+        }
+        assert_eq!(check_animation_hygiene(&clips).status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn invalid_quats_fail_and_seams_do_not() {
+        let mut anims: Vec<_> = CORE_ANIM_SLOTS
+            .iter()
+            .map(|&n| clip(n, &[0., 0.]))
+            .collect();
+        assert_eq!(check_animation_hygiene(&anims).status, CheckStatus::Pass);
+        let run = anims.iter_mut().find(|a| a.name == "RunF").unwrap();
+        run.tracks[0].rotations = vec![Q_IDENTITY, [1., 0., 0., 0.]];
+        assert_eq!(check_animation_hygiene(&anims).status, CheckStatus::Pass);
+        for q in [[0.; 4], [f32::NAN; 4]] {
+            anims.iter_mut().find(|a| a.name == "RunF").unwrap().tracks[0].rotations =
+                vec![Q_IDENTITY, q];
+            assert_eq!(check_animation_hygiene(&anims).status, CheckStatus::Fail);
+        }
+    }
+
+    #[test]
+    fn mixamo_knee_is_lower_leg() {
+        let mut mesh = IrSkeletalMesh::new("Mixamo");
+        for side in ["Left", "Right"] {
+            for part in ["UpLeg", "Leg", "Foot"] {
+                let name = format!("mixamorig:{side}{part}");
+                let i = mesh.skeleton.bones.len() as i32;
+                mesh.skeleton
+                    .add_bone(IrBone::new(name, if part == "UpLeg" { -1 } else { i - 1 }));
+            }
+        }
+        let rig = Rig::new(&mesh);
+        assert_eq!(find_joint(&rig, "lknee"), Some(1));
+        assert_eq!(find_joint(&rig, "rknee"), Some(4));
+    }
+
+    #[test]
+    fn nonfinite_hand_fails_weapon_and_vehicle() {
+        let mut mesh = IrSkeletalMesh::new("Hero");
+        mesh.skeleton.add_bone(IrBone::new("Bip01 Pelvis", -1));
+        mesh.skeleton.add_bone(IrBone::new("Bip01 R Hand", 0));
+        let rig = Rig::new(&mesh);
+        let settings = VerifyThresholds::default();
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut anims = [clip("Idle_Rifle", &[bad]), clip("Vehicle_Driving", &[bad])];
+            for a in &mut anims {
+                a.tracks[0].bone = 1;
+            }
+            let stock = [clip("Idle_Rifle", &[0.]), clip("Vehicle_Driving", &[0.])];
+            for check in [check_weapon_grip, check_vehicle_seat] {
+                let item = check(&rig, &anims, 92., &rig, &stock, 92., &settings);
+                assert_eq!(item.status, CheckStatus::Fail, "{item:?}");
+                assert!(item.summary.contains("hand"));
+            }
+        }
+    }
+
+    #[test]
+    fn ground_check_is_independent_of_vertex_order() {
+        let mut mesh = IrSkeletalMesh::new("Hero");
+        mesh.skeleton.add_bone(IrBone::new("Bip01", -1));
+        let anims = [clip("Idle_Rifle", &[0.; 2]), clip("RunF", &[0.; 2])];
+        for order in [[0., -44., 48., -44.], [-44., 0., -44., 48.]] {
+            mesh.vertices = order.map(|z| IrVertex::new([0., 0., z], [0.; 2])).into();
+            let rig = Rig::new(&mesh);
+            let report = verify_character_against_stock(
+                "Hero",
+                &rig,
+                &anims,
+                "Stock",
+                &rig,
+                &anims,
+                &VerifyThresholds::default(),
+            );
+            let ground = report.checks.iter().find(|c| c.name == "ground").unwrap();
+            assert_eq!(ground.status, CheckStatus::Pass);
+            assert_eq!(ground.details["worst_move_delta_uu"], 0.);
+        }
+    }
 
     #[test]
     fn classify_bone_uc2_nali_primary_bones() {

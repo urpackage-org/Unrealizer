@@ -34,6 +34,13 @@ pub use property_tag::{
 
 use std::path::Path;
 
+fn table_count(count: i32, table: &str, offset: u64) -> crate::error::Result<usize> {
+    usize::try_from(count).map_err(|_| crate::error::ParseError::InvalidData {
+        offset,
+        message: format!("negative {table} count {count}"),
+    })
+}
+
 /// Open a package from a path, returning just the parsed `Package`.
 ///
 /// For UE4/5 paired files, this automatically concatenates the companion

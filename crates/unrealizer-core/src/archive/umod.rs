@@ -58,7 +58,7 @@ pub fn read_umod(data: &[u8]) -> Result<Umod> {
             ),
         ));
     }
-    let mut r = BinaryReader::new(data);
+    let mut r = BinaryReader::new(&data[..t]);
     r.seek(dir_offset as u64);
     let count = read_compact_index(&mut r)?;
     if !(0..=100_000).contains(&count) {
@@ -174,6 +174,19 @@ pub(crate) mod tests {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn directory_cannot_consume_trailer_as_flags() {
+        let mut data = build_umod(&[("a", b"x")]);
+        let trailer = data.len() - 20;
+        data.drain(trailer - 4..trailer);
+        let size = data.len();
+        data[size - 12..size - 8].copy_from_slice(&(size as u32).to_le_bytes());
+        assert!(matches!(
+            read_umod(&data),
+            Err(ParseError::UnexpectedEof { .. })
+        ));
     }
 
     #[test]

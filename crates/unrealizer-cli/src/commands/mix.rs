@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
+use unrealizer_core::files::{write_atomic, OutputGuard};
 use unrealizer_core::games::{
     apply_install, default_steam_roots, detect_installs, identify, plan_character_install,
     sanitize_name, ut2004, Game, GameInstall,
 };
-use unrealizer_core::mixer::{load_source, mix, MixRecipe};
+use unrealizer_core::mixer::{mix, MixRecipe};
 use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeKind};
 
 pub fn run(
@@ -43,20 +44,32 @@ pub fn run(
         .unwrap_or_default();
     let installs = detect_installs(&default_steam_roots(&home), game_dirs);
     let recipe_dir = recipe_path.parent().unwrap_or(Path::new("."));
+    let original = (file.kind == RecipeKind::Weapon)
+        .then(|| file.weapon())
+        .transpose()?;
     resolve_paths(&mut file, recipe_dir, &installs)?;
-    if file.kind == RecipeKind::Weapon {
+    if let Some(original) = original {
         let recipe = file
             .weapon()
             .with_context(|| format!("invalid weapon recipe {}", recipe_path.display()))?;
-        return super::mix_weapon::run(recipe, output, install, overwrite, compile, json);
+        return super::mix_weapon::run(
+            (recipe_path, &original),
+            recipe,
+            output,
+            install,
+            overwrite,
+            compile,
+            json,
+        );
     }
     let recipe = file
         .character()
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
 
+    let loader = super::mix_weapon::MixLoader::new();
     let mut closures = HashMap::new();
     for (id, src) in &recipe.sources {
-        let closure = load_source(id, src).with_context(|| {
+        let closure = loader.character(id, src).with_context(|| {
             format!(
                 "failed to load source `{id}` from {}",
                 src.package.display()
@@ -77,6 +90,14 @@ pub fn run(
         payloads.insert(Path::new("textures").join(file), png);
     }
 
+    let packages = recipe.sources.values().map(|s| s.package.as_path());
+    let mut guard = OutputGuard::new(packages.chain([recipe_path]));
+    let mut names: Vec<_> = payloads.keys().collect();
+    names.sort();
+    for rel in names {
+        guard.export(&output.join(rel))?;
+    }
+    guard.export(&output.join("mix-report.json"))?;
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
     for (rel, bytes) in &payloads {
@@ -84,12 +105,11 @@ pub fn run(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, bytes)
+        write_atomic(&dest, bytes)
             .with_context(|| format!("failed to write {}", dest.display()))?;
     }
-    let report_path = output.join("mix-report.json");
-    super::write_json(
-        std::fs::File::create(&report_path)?,
+    super::write_json_atomic(
+        &output.join("mix-report.json"),
         &serde_json::json!({ "recipe": recipe, "report": mixed.report }),
     )?;
 
@@ -221,6 +241,12 @@ fn base_animation_link(
     else {
         return Ok(None);
     };
+    if matches!(
+        base.source,
+        unrealizer_core::ir::closure::CharacterSource::Ue45Package { .. }
+    ) {
+        return Ok(None);
+    }
     let (pkg, data) = Package::open(&src.package)?;
     if pkg.header.generation != EngineGeneration::Ue2 {
         return Ok(None);

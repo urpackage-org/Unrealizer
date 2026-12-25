@@ -131,7 +131,16 @@ pub fn redact_home_path(raw: &str) -> String {
 
 fn strip_home_prefix(raw: &str, home: &str) -> Option<String> {
     let h = home.trim_end_matches(['/', '\\']);
-    if !h.is_empty() && raw.starts_with(h) {
+    let prefix = raw.get(..h.len())?;
+    let windows = h.as_bytes().get(1) == Some(&b':') || h.starts_with(r"\\");
+    let matches = if windows {
+        prefix.bytes().zip(h.bytes()).all(|(a, b)| {
+            a.eq_ignore_ascii_case(&b) || matches!((a, b), (b'/', b'\\') | (b'\\', b'/'))
+        })
+    } else {
+        prefix == h
+    };
+    if !h.is_empty() && matches {
         let rest = &raw[h.len()..];
         if rest.is_empty() || rest.starts_with(['/', '\\']) {
             return Some(format!("~{rest}"));
@@ -165,6 +174,21 @@ fn source_description(source: &CharacterSource) -> String {
 #[cfg(test)]
 mod tests {
     use super::strip_home_prefix;
+
+    #[test]
+    fn windows_home_matches_case_and_separator_variants() {
+        let home = r"C:\Users\Alice";
+        assert_eq!(
+            strip_home_prefix("c:/users/ALICE/Games/A.unr", home).as_deref(),
+            Some("~/Games/A.unr")
+        );
+        assert_eq!(
+            strip_home_prefix(r"//SERVER/share/Alice\A.utx", r"\\server\Share\alice").as_deref(),
+            Some(r"~\A.utx")
+        );
+        assert_eq!(strip_home_prefix("c:/Users/Alice2/A", home), None);
+        assert_eq!(strip_home_prefix("/home/Alice/A", "/home/alice"), None);
+    }
 
     #[test]
     fn strip_home_prefix_handles_trailing_slash() {

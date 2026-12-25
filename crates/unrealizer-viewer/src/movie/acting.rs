@@ -238,7 +238,7 @@ impl Blocking {
     }
 
     fn yaw_table(&self, movie: &Movie, actor: usize) -> Vec<f32> {
-        let n = (self.duration * YAW_HZ).ceil() as usize + 2;
+        let n = (self.duration.min(36_000.0) * YAW_HZ).ceil() as usize + 2;
         let step = TURN_RATE.to_radians() / YAW_HZ;
         let mut yaw = self
             .desired_yaw(movie, actor, 0.0)
@@ -364,7 +364,7 @@ impl Blocking {
                 time: c.local_time(t, len),
                 weight: fade_in.min(fade_out),
                 upper: c.upper,
-                looping: c.looping,
+                looping: c.effective_looping(),
             });
         }
 
@@ -447,7 +447,7 @@ fn clip_end(a: &Actor, i: usize, len: f32) -> f32 {
     if let Some(e) = c.end {
         return e;
     }
-    if !c.looping {
+    if !c.effective_looping() {
         if c.hold {
             return f32::INFINITY;
         }
@@ -598,5 +598,31 @@ mod tests {
         let shots = Blocking::shots(&m);
         assert_eq!(shots.len(), 8);
         assert!((shots[1].t - 4.125).abs() < 1e-4);
+    }
+
+    #[test]
+    fn distant_move_caps_yaw_samples() {
+        let mut m = Movie::default();
+        let mut a = Actor::default();
+        a.moves.push(Move {
+            start: 36_001.0,
+            to: Some([440.0, 0.0, 0.0]),
+            ..Default::default()
+        });
+        m.actors.push(a);
+        let b = Blocking::new(&m, &[(Vec3::ZERO, 0.0)]);
+        assert_eq!(b.yaw_tables[0].len(), 2_160_002);
+    }
+
+    #[test]
+    fn held_clip_without_loop_flag_stays_on_last_frame() {
+        let m: Movie =
+            serde_json::from_str(r#"{"actors":[{"anims":[{"name":"DeathB","hold":true}]}]}"#)
+                .unwrap();
+        let b = Blocking::new(&m, &[(Vec3::ZERO, 0.0)]);
+        let state = b.state(&m, 0, 1.25, &|_| Some(1.0));
+        let clip = state.layers.last().unwrap();
+        assert_eq!(clip.time, 1.0);
+        assert!(!clip.looping);
     }
 }

@@ -385,10 +385,16 @@ fn scrub_user_prefixes(text: &str) -> String {
                 && rest[0].is_ascii_alphabetic()
                 && rest[1] == b':'
                 && is_sep(rest[2])
-                && rest[3..8].eq_ignore_ascii_case(b"users")
-                && is_sep(rest[8])
             {
-                prefix_len = 9;
+                let users = 3 + usize::from(is_sep(rest[3]));
+                let sep = users + 5;
+                if rest.len() > sep
+                    && rest[users..sep].eq_ignore_ascii_case(b"users")
+                    && is_sep(rest[sep])
+                {
+                    prefix_len =
+                        sep + 1 + usize::from(rest.get(sep + 1).is_some_and(|&b| is_sep(b)));
+                }
             }
         }
         if prefix_len > 0 {
@@ -439,6 +445,9 @@ fn scrub_with(text: &str, home_dirs: &[String], secrets: &[String]) -> String {
         };
         if flipped != home {
             variants.push(flipped);
+        }
+        if windows_like {
+            variants.push(home.replace('/', "\\").replace('\\', "\\\\"));
         }
         for v in variants {
             out = replace_dir(&out, &v, HOME_TOKEN, windows_like);
@@ -1042,6 +1051,20 @@ mod tests {
         input.game = "🦀".repeat(5000);
         let b = build_bug_report(&input);
         assert!(b.github_url.len() <= MAX_URL_BYTES);
+    }
+
+    #[test]
+    fn a23_escaped_windows_homes_are_scrubbed() {
+        let mut input = sample_input();
+        input.summary = r"c:\\USERS\\Alice\\Games\\Wall.upk".into();
+        let b = build_bug_report(&input);
+        assert!(!b.markdown.contains("Alice"));
+        assert!(!b.github_url.contains("Alice"));
+        assert!(b.markdown.contains(r"<HOME>\\Games"));
+        assert_eq!(
+            scrub_sensitive_text(r"D:\\Profiles\\Bob\\test", &[r"D:\Profiles\Bob".into()]),
+            r"<HOME>\\test"
+        );
     }
 
     #[test]

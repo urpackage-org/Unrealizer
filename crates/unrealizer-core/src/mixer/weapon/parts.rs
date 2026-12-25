@@ -189,7 +189,9 @@ pub fn bone_name_part(name: &str) -> Option<WeaponPart> {
             .iter()
             .any(|t| words.iter().any(|w| t.starts_with(w)))
     };
-    if has(&[
+    if has(&["handle"]) {
+        Some(WeaponPart::Grip)
+    } else if has(&[
         "hand", "arm", "finger", "thumb", "clavicle", "forearm", "palm", "wrist", "elbow", "spine",
         "neck", "head", "pelvis",
     ]) {
@@ -202,7 +204,7 @@ pub fn bone_name_part(name: &str) -> Option<WeaponPart> {
         Some(WeaponPart::Barrel)
     } else if has(&["mag", "clip", "ammo", "drum", "canister", "cylinder"]) {
         Some(WeaponPart::Magazine)
-    } else if has(&["grip", "trigger", "handle"]) {
+    } else if has(&["grip", "trigger"]) {
         Some(WeaponPart::Grip)
     } else {
         None

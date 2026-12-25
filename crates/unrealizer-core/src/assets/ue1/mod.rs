@@ -4,7 +4,7 @@
 //!
 //! Reads the `USkeletalMesh` (packed-int16 vertices, one weight per vertex) and
 //! `UMeshAnimation` (raw keyframes) objects that together form a UE1 character,
-//! applying the UE1 X-mirror at the reader boundary so IR is handedness-clean.
+//! flipping ActorX's right-handed Y at the reader boundary so IR is handedness-clean.
 //! Field order follows UEViewer `UnMesh1.cpp` / `UnAnim2.cpp`.
 
 mod anim;
@@ -35,7 +35,7 @@ pub(super) use crate::assets::common::{
 
 use crate::assets::common::export_class_name;
 use crate::error::{ParseError, Result};
-use crate::ir::IrCharacter;
+use crate::ir::{IrBoneTrack, IrCharacter, IrSkeletalMesh, IrSkeleton};
 use crate::package::{ExportEntry, Package};
 
 /// Find the first export whose class name matches (exact, case-insensitive).
@@ -51,6 +51,19 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
 
 fn is_anim_class(class: &str) -> bool {
     class.eq_ignore_ascii_case("MeshAnimation") || class.eq_ignore_ascii_case("Animation")
+}
+
+// Separate packages can spell the same FName differently.
+fn animation_bone(skeleton: &IrSkeleton, name: &str) -> Option<usize> {
+    skeleton.bone_index(name).or_else(|| {
+        let mut matches = skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, bone)| bone.name.eq_ignore_ascii_case(name));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    })
 }
 
 /// Returns `true` if `pkg` contains a matching UE1 `SkeletalMesh` export
@@ -115,12 +128,9 @@ pub fn read_character_named(
             .ok_or_else(|| ParseError::MissingExport { name: name.into() })?,
         None => find_export(pkg, "SkeletalMesh")?,
     };
-    let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data)?;
+    let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data, true)?;
 
-    let mut character = IrCharacter::new(mesh.name.clone());
-    character.skeleton = mesh.skeleton.clone();
-    character.mesh = mesh.clone();
-    character.sync_mesh_skeleton();
+    let mut character = character_from_mesh(mesh);
 
     // Resolve the referenced UMeshAnimation / UAnimation (positive = 1-based export index).
     if animation_ref > 0 {
@@ -142,7 +152,11 @@ pub fn read_character_named(
         {
             if let Ok(seqs) = anim::parse_animations(pkg, anim_export, data, &character.skeleton) {
                 // `parse_animations` keeps only tracks whose bone name exists in `character.skeleton`.
-                let max_tracks = seqs.iter().map(|s| s.tracks.len()).max().unwrap_or(0);
+                let max_tracks = seqs
+                    .iter()
+                    .map(|s| tracked_bones(&s.tracks))
+                    .max()
+                    .unwrap_or(0);
                 // A set made for another body moves the bones it shares and
                 // leaves the rest behind: take only one that drives every bone.
                 if covers_skeleton(max_tracks, character.skeleton.bone_count())
@@ -157,7 +171,54 @@ pub fn read_character_named(
         }
     }
 
+    // Physical glTF and FBX exports take a scalar unit conversion. Bake unequal
+    // axes once, after loading any animation keys, while leaving origin and
+    // rotation unbaked to match uniform UE1 imports.
+    if character
+        .mesh
+        .legacy_placement
+        .is_some_and(|p| p.nonuniform())
+    {
+        bake_nonuniform_scale(&mut character);
+    }
     Ok(character)
+}
+
+fn bake_nonuniform_scale(out: &mut IrCharacter) {
+    let Some(p) = out.mesh.legacy_placement.filter(|p| p.nonuniform()) else {
+        return;
+    };
+    let scale = p.scale_axes();
+    out.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+        origin: [0.0; 3],
+        rotation: [0; 3],
+        scale,
+    });
+    crate::ut2004_port::precision::bake_pawn_placement(out);
+    out.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+        origin: [
+            p.origin[0] * scale[0],
+            p.origin[1] * scale[1],
+            p.origin[2] * scale[2],
+        ],
+        rotation: p.rotation,
+        scale: [1.0, 1.0, 1.0],
+    });
+}
+
+fn character_from_mesh(mesh: IrSkeletalMesh) -> IrCharacter {
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character
+}
+
+fn tracked_bones(tracks: &[IrBoneTrack]) -> usize {
+    tracks
+        .iter()
+        .map(|t| t.bone)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 /// True when a borrowed animation set has a track for every bone of a
@@ -167,10 +228,42 @@ fn covers_skeleton(tracks: usize, bones: usize) -> bool {
 }
 
 /// Read just the skeletal mesh (for standalone mesh export).
-pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
+pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<IrSkeletalMesh> {
     let export = find_export(pkg, "SkeletalMesh")?;
-    let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data)?;
-    Ok(mesh)
+    read_skeletal_mesh_export(pkg, export, data)
+}
+
+/// Read the selected UE1 `SkeletalMesh` export.
+pub fn read_skeletal_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<IrSkeletalMesh> {
+    read_mesh_export(pkg, export, data, true)
+}
+
+pub(crate) fn read_static_skeletal_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<IrSkeletalMesh> {
+    read_mesh_export(pkg, export, data, false)
+}
+
+fn read_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    skinned: bool,
+) -> Result<IrSkeletalMesh> {
+    let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data, skinned)?;
+    if mesh.legacy_placement.is_some_and(|p| p.nonuniform()) {
+        let mut character = character_from_mesh(mesh);
+        bake_nonuniform_scale(&mut character);
+        Ok(character.mesh)
+    } else {
+        Ok(mesh)
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +276,14 @@ mod tests {
         // 87 of 89 bone names match: another body's set.
         assert!(!covers_skeleton(87, 89));
         assert!(!covers_skeleton(0, 0));
+    }
+
+    #[test]
+    fn duplicate_tracks_do_not_cover_missing_bones() {
+        let covers =
+            |indices: [usize; 3]| covers_skeleton(tracked_bones(&indices.map(IrBoneTrack::new)), 3);
+        assert!(!covers([0, 1, 1]));
+        assert!(covers([0, 1, 2]));
     }
 
     #[test]

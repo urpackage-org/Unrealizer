@@ -139,6 +139,16 @@ pub struct InlinePicker {
 }
 
 impl InlinePicker {
+    /// Discard the result when the document that requested it has changed.
+    pub fn cancel(&mut self, slot: u64) {
+        if self.pending.as_ref().is_some_and(|(id, _)| *id == slot) {
+            self.pending = None;
+        }
+        if self.ready.as_ref().is_some_and(|(id, _, _)| *id == slot) {
+            self.ready = None;
+        }
+    }
+
     fn poll_internal(&mut self, frame_nr: u64) {
         if let Some((_, _, born)) = self.ready {
             if frame_nr > born.saturating_add(1) {
@@ -198,6 +208,13 @@ impl InlinePicker {
     /// Take a finished dialog result for `slot`, if one arrived this frame.
     pub fn poll_slot(&mut self, ctx: &egui::Context, slot: u64) -> Option<PathBuf> {
         self.take_ready(slot, ctx.cumulative_frame_nr())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_test_result(&mut self, slot: u64, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(Ok(Some(path)));
+        self.pending = Some((slot, rx));
     }
 
     /// Draw a compact `📂` button that picks a folder and writes it into `target`.
@@ -473,6 +490,18 @@ mod tests {
             Some(DialogOutcome::Picked(DialogKind::OpenFile, target))
         );
         assert!(!picker.is_busy());
+    }
+
+    #[test]
+    fn a23_cancel_discards_late_and_ready_save_paths() {
+        let mut picker = InlinePicker::default();
+        let (tx, rx) = mpsc::channel();
+        picker.pending = Some((3, rx));
+        picker.cancel(3);
+        assert!(tx.send(Ok(Some("old.movie".into()))).is_err());
+        picker.ready = Some((3, "old.movie".into(), 10));
+        picker.cancel(3);
+        assert_eq!(picker.take_ready(3, 10), None);
     }
 
     #[test]

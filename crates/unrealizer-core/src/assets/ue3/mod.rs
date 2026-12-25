@@ -66,9 +66,40 @@ pub fn read_character_named(
     character.mesh = mesh;
     character.sync_mesh_skeleton();
 
-    if let Ok(animset_export) = find_export(pkg, "AnimSet") {
-        character.animations =
-            anim::parse_animations(pkg, animset_export, data, &character.skeleton)?;
+    let skeleton = &character.skeleton;
+    let mut first = None;
+    let mut matched = false;
+    for set in pkg
+        .exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("AnimSet"))
+    {
+        first.get_or_insert(set);
+        // Match load_ue3_closure, including early sets with extra finger bones.
+        let fits = anim_set_track_bones(pkg, set, data).is_ok_and(|bones| {
+            !bones.is_empty()
+                && (bones.iter().all(|b| skeleton.bone_index(b).is_some())
+                    || (pkg.header.is_early_ue3_proto()
+                        && skeleton.bone_index(&bones[0]) == Some(0)))
+        });
+        if fits {
+            matched = true;
+            let sequences = read_anim_set(pkg, set, data, skeleton)?;
+            let repeated = sequences
+                .iter()
+                .filter(|s| character.animations.iter().any(|a| a.name == s.name))
+                .count();
+            if repeated > 0 {
+                tracing::warn!(
+                    "UE3 AnimSet {} repeats {repeated} clip name(s) of an earlier set; both are kept",
+                    set.object_name
+                );
+            }
+            character.animations.extend(sequences);
+        }
+    }
+    if let Some(set) = first.filter(|_| !matched) {
+        character.animations = read_anim_set(pkg, set, data, skeleton)?;
     }
 
     Ok(character)

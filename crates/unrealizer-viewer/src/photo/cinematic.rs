@@ -853,6 +853,7 @@ mod tests {
             name: "Hero".into(),
             kind: AssetKind::Character,
             source: String::new(),
+            meters_per_unit: 0.01,
             positions: vec![[-20.0, -20.0, 0.0], [20.0, 20.0, 180.0]],
             normals: vec![[0.0, 0.0, 1.0]; 2],
             uvs: vec![[0.0; 2]; 2],

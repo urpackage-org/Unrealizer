@@ -173,7 +173,6 @@ function bool Resolve(name Slot, out U2AnimRules.ActionRule A)
 function SetWeight(int Ch, float W, bool bPreMasked)
 {
     local float A, B, C;
-    local int I;
 
     if (Ch == UpperChannel)
     {
@@ -189,8 +188,10 @@ function SetWeight(int Ch, float W, bool bPreMasked)
         // Global pose: the gun stays on the aim while the hips swing under it.
         Subject.AnimBlendParams(Ch, A, 0, 0, Roots[0], Rules.bStockArms);
         Subject.AnimBlendParams(Ch+1, B, 0, 0, Roots[1], Rules.bStockArms);
-        for (I = 2; I < 5; ++I)
-            Subject.AnimBlendParams(Ch+I, C, 0, 0, Roots[I], Rules.bStockArms);
+        // Both clavicles already inherit the neck blend on Golem bipeds.
+        Subject.AnimBlendParams(Ch+2, C, 0, 0, Roots[2], Rules.bStockArms);
+        Subject.AnimBlendParams(Ch+3, 0, 0, 0, Roots[3], Rules.bStockArms);
+        Subject.AnimBlendParams(Ch+4, 0, 0, 0, Roots[4], Rules.bStockArms);
     }
     else if (Ch == HitChannel)
         Subject.AnimBlendParams(Ch, W, 0, 0, Roots[0]);
@@ -393,7 +394,10 @@ function UpdateTurn(float DT, bool Moving)
     {
         FootYaw = PreviousYaw;
         if (bTurning)
+        {
             Body.bLeaving = true;
+            bTurning = Body.Spec.Clip != '';
+        }
         return;
     }
     if (bTurning && Body.Spec.Clip != '')
@@ -503,7 +507,8 @@ function UpdateAir(name BaseSeq, bool NewBase, float Speed)
         }
     }
     // AnimAction and channel zero can report the same edge on adjacent ticks.
-    if (Slot != '' && !(Slot == Body.Spec.Slot && Body.Age < 0.1) && Resolve(Slot, A))
+    if (Slot != '' && !(Body.Spec.Clip != '' && Slot == Body.Spec.Slot && Body.Age < 0.1) &&
+        Resolve(Slot, A))
     {
         StartLayer(Body, BodyChannel, A);
         bTurning = false;
@@ -587,7 +592,8 @@ function bool UpdateWeapon(bool Moving)
     // A dodge or lateral run can end mid-burst. Do not restart the loop
     // every tick while GAL is clearing the upper channel.
     Suppressed = bDodging || (GroundSlot != '' && Ground.Spec.bClearUpper);
-    if (bMuted && !Suppressed && (Upper.Spec.Clip == '' || Upper.Spec.Slot == '') && Sustained)
+    if (bMuted && !Suppressed && Sustained && (Upper.Spec.Clip == '' || Upper.Spec.Slot == '' ||
+        (Upper.bLeaving && Upper.Spec.Slot == Seq)))
         Changed = true;
     Still = !Moving && !bAirborne && !bDodging;
     // The native clip ignores stance, so a held burst must swap its own.

@@ -22,8 +22,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::files::write_atomic;
 use crate::games::{Game, GameInstall};
 
+use super::source::TextEncoding;
 use super::Dialect;
 
 /// Steam app ids, for finding each game's Proton prefix.
@@ -62,12 +64,6 @@ const STOCK_PACKAGES: &[&str] = &[
     "xplayersL2",
     "xaplayersl3",
     "ECEPlayerPictures",
-    "Alien",
-    "Bot",
-    "Human",
-    "Skaarj",
-    "jugg",
-    "intro",
     "Manifest",
     "Setup",
     "Window",
@@ -96,10 +92,15 @@ const STOCK_PACKAGES: &[&str] = &[
     "UTEditor",
 ];
 
-fn is_reserved_package(package: &str) -> bool {
+fn is_reserved_package(game: Game, package: &str) -> bool {
+    const UT2004_RAGDOLLS: &[&str] = &["Alien", "Bot", "Human", "Skaarj", "jugg", "intro"];
     STOCK_PACKAGES
         .iter()
         .any(|s| s.eq_ignore_ascii_case(package))
+        || (game == Game::Ut2004
+            && UT2004_RAGDOLLS
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(package)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,9 +157,26 @@ impl CompilePlan {
 
 /// Check the package name before staging any files into a game install.
 pub fn check_package_name(package: &str) -> Result<(), String> {
-    if is_reserved_package(package) {
+    check_name_for(Game::Ut2004, package)
+}
+
+fn check_name_for(game: Game, package: &str) -> Result<(), String> {
+    if is_reserved_package(game, package) {
         return Err(format!(
             "Refusing to compile over stock game package `{package}` — choose a custom mod name."
+        ));
+    }
+    Ok(())
+}
+
+/// UT2004 resolves package imports by name across file extensions.
+pub(crate) fn check_package_conflicts(root: &Path, package: &str) -> Result<(), String> {
+    let dirs =
+        ["Animations", "Textures", "StaticMeshes", "Sounds", "Maps"].map(|dir| root.join(dir));
+    if let Some(path) = crate::convert::map::find_package_file(&dirs, package) {
+        return Err(format!(
+            "Package `{package}` would shadow {}. Choose another name.",
+            path.display()
         ));
     }
     Ok(())
@@ -182,6 +200,7 @@ pub fn check_package_owner(root: &Path, package: &str) -> Result<(), String> {
         }
         Ok(None)
     };
+    check_package_conflicts(root, package)?;
     let target_uc = format!("{package}.uc");
     let entry_uc = find(&root.join(package).join("Classes"), &target_uc)?;
     let generated = entry_uc.as_ref().is_some_and(|p| {
@@ -231,13 +250,14 @@ pub fn check_package_owner(root: &Path, package: &str) -> Result<(), String> {
 
 /// Plan a compile of `package` for an installed game.
 pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String> {
-    check_package_name(package)?;
-    let root = &install.root;
+    check_name_for(install.game, package)?;
+    let root = &std::path::absolute(&install.root).map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
     // OldUnreal 3374 includes a native Linux UCC alongside UCC.exe.
-    let native = cfg!(target_os = "linux")
-        && install.game == Game::Ut2004
-        && root.join("System/UCC").is_file();
+    let native_compiler = (cfg!(target_os = "linux") && install.game == Game::Ut2004)
+        .then(|| find_file(&root.join("System"), &["UCC", "ucc-bin"]))
+        .flatten();
+    let native = native_compiler.is_some();
     // UT3 under Proton must use the prefix the game itself runs in. UT99 and
     // UT2004 keep everything in the install folder, so system Wine is fine;
     // their Proton build is the fallback when Wine isn't installed.
@@ -278,12 +298,10 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
             } else {
                 (system.join("UT2004.ini"), Dialect::Ue2)
             };
-            let compiler = if native {
-                system.join("UCC")
-            } else {
+            let compiler = native_compiler.unwrap_or_else(|| {
                 find_file(&system, &["UCC.exe", "ucc.exe"])
                     .unwrap_or_else(|| system.join("UCC.exe"))
-            };
+            });
             if !compiler.is_file() {
                 problems.push(format!("No UCC.exe in {}.", system.display()));
             }
@@ -357,9 +375,23 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
 
 /// Is the package listed in the plan's ini section?
 pub fn is_registered(plan: &CompilePlan) -> bool {
-    std::fs::read_to_string(&plan.ini)
-        .map(|t| ini_section_has(&t, plan.ini_section, &plan.ini_line))
-        .unwrap_or(false)
+    std::fs::read(&plan.ini).is_ok_and(|b| ini_has_line(&b, plan.ini_section, &plan.ini_line))
+}
+
+/// An ini's text, and how to write it back. UT2004 saves UTF-16 when a value
+/// needs it, so the raw bytes can't be searched or appended to.
+fn decode_ini(bytes: &[u8]) -> (TextEncoding, String) {
+    let encoding = match TextEncoding::of(bytes) {
+        // The games read a plain file as one byte per character.
+        TextEncoding::Utf8 if bytes.is_ascii() => TextEncoding::Latin1,
+        other => other,
+    };
+    (encoding, encoding.decode(bytes))
+}
+
+/// Is `line` in `[section]` of an ini holding `bytes`?
+pub(crate) fn ini_has_line(bytes: &[u8], section: &str, line: &str) -> bool {
+    ini_section_has(&decode_ini(bytes).1, section, line)
 }
 
 /// Add the package line, keeping the first .bak. Returns false if already listed.
@@ -374,18 +406,17 @@ struct IniEdit {
 
 fn add_registration(plan: &CompilePlan) -> io::Result<Option<IniEdit>> {
     let bytes = std::fs::read(&plan.ini)?;
-    let text: String = bytes.iter().map(|&b| b as char).collect();
+    let (encoding, text) = decode_ini(&bytes);
     if ini_section_has(&text, plan.ini_section, &plan.ini_line) {
         return Ok(None);
     }
     let updated = ini_add_line(&text, plan.ini_section, &plan.ini_line);
-    match std::fs::File::create_new(plan.ini.with_extension("ini.bak")) {
-        Ok(mut backup) => backup.write_all(&bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+    let backup = plan.ini.with_extension("ini.bak");
+    if backup.symlink_metadata().is_err() {
+        write_atomic(&backup, &bytes)?;
     }
-    let out: Vec<u8> = updated.chars().map(|c| c as u32 as u8).collect();
-    std::fs::write(&plan.ini, &out)?;
+    let out = encoding.encode(&updated);
+    write_atomic(&plan.ini, &out)?;
     Ok(Some(IniEdit {
         before: bytes,
         after: out,
@@ -394,16 +425,26 @@ fn add_registration(plan: &CompilePlan) -> io::Result<Option<IniEdit>> {
 
 /// Keep this registration only if the compiler succeeds.
 pub fn run_registered(plan: &CompilePlan) -> io::Result<CompileResult> {
+    run_registered_with(plan, || Ok(()))
+}
+
+pub(crate) fn run_registered_with(
+    plan: &CompilePlan,
+    finish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<CompileResult> {
     let edit = add_registration(plan)?;
-    let result = run(plan);
+    let result = run_with(plan, finish);
     if let Some(edit) = edit.filter(|_| !result.as_ref().is_ok_and(|res| res.success)) {
-        let mut current = std::fs::read(&plan.ini)?;
+        let current = std::fs::read(&plan.ini)?;
         if current == edit.after {
-            std::fs::write(&plan.ini, edit.before)?;
-        } else if let Some(range) = ini_line_range(&current, plan.ini_section, &plan.ini_line) {
+            write_atomic(&plan.ini, &edit.before)?;
+        } else {
             // Preserve unrelated changes made while UCC was running.
-            current.drain(range);
-            std::fs::write(&plan.ini, current)?;
+            let (encoding, mut text) = decode_ini(&current);
+            if let Some(range) = ini_line_range(text.as_bytes(), plan.ini_section, &plan.ini_line) {
+                text.drain(range);
+                write_atomic(&plan.ini, &encoding.encode(&text))?;
+            }
         }
     }
     result
@@ -415,13 +456,27 @@ fn ini_section_has(text: &str, section: &str, line: &str) -> bool {
 
 fn ini_line_range(bytes: &[u8], section: &str, line: &str) -> Option<std::ops::Range<usize>> {
     let header = format!("[{section}]");
+    let matches_line = |raw: &[u8]| {
+        let parts = |s: &[u8]| s.iter().position(|&b| b == b'=');
+        match (parts(raw), parts(line.as_bytes())) {
+            (Some(i), Some(j)) => {
+                raw[..i]
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(&line.as_bytes()[..j])
+                    && raw[i + 1..]
+                        .trim_ascii()
+                        .eq_ignore_ascii_case(&line.as_bytes()[j + 1..])
+            }
+            _ => raw.eq_ignore_ascii_case(line.as_bytes()),
+        }
+    };
     let mut inside = false;
     let mut start = 0;
     for raw in bytes.split_inclusive(|&b| b == b'\n') {
         let trimmed = raw.trim_ascii();
         if trimmed.starts_with(b"[") {
             inside = trimmed.eq_ignore_ascii_case(header.as_bytes());
-        } else if inside && trimmed.eq_ignore_ascii_case(line.as_bytes()) {
+        } else if inside && matches_line(trimmed) {
             return Some(start..start + raw.len());
         }
         start += raw.len();
@@ -433,7 +488,7 @@ fn ini_line_range(bytes: &[u8], section: &str, line: &str) -> Option<std::ops::R
 /// section if missing. Keeps the file's line endings.
 fn ini_add_line(text: &str, section: &str, line: &str) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = text.split(nl).collect();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let start = lines.iter().position(|l| {
         l.trim().starts_with('[')
             && l.trim()
@@ -453,10 +508,15 @@ fn ini_add_line(text: &str, section: &str, line: &str) -> String {
         .rev()
         .find(|&i| !lines[i].trim().is_empty())
         .unwrap_or(start);
-    let mut out: Vec<&str> = lines[..=last].to_vec();
-    out.push(line);
-    out.extend_from_slice(&lines[last + 1..]);
-    out.join(nl)
+    let offset = lines[..=last].iter().map(|l| l.len()).sum();
+    let mut out = text.to_string();
+    let insert = if lines[last].ends_with('\n') {
+        format!("{line}{nl}")
+    } else {
+        format!("{nl}{line}")
+    };
+    out.insert_str(offset, &insert);
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,7 +545,14 @@ pub struct CompileResult {
 
 /// Run the plan. Blocking; call it off the UI thread.
 pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
-    if is_reserved_package(&plan.package) {
+    run_with(plan, || Ok(()))
+}
+
+fn run_with(
+    plan: &CompilePlan,
+    finish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<CompileResult> {
+    if is_reserved_package(plan.game, &plan.package) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
@@ -502,7 +569,12 @@ pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
     if backup.is_some() {
         std::fs::remove_file(&plan.output)?;
     }
-    let result = invoke_compiler(plan);
+    let result = invoke_compiler(plan).and_then(|result| {
+        if result.success {
+            finish()?;
+        }
+        Ok(result)
+    });
     if !result.as_ref().is_ok_and(|res| res.success) {
         // UCC can leave a partial package even when it reports an error.
         match std::fs::remove_file(&plan.output) {
@@ -540,8 +612,10 @@ fn invoke_compiler(plan: &CompilePlan) -> io::Result<CompileResult> {
         ));
     }
     let diagnostics = parse_diagnostics(&log);
-    let failed_text =
-        log.to_ascii_lowercase().contains("failure") || log.contains("Compile aborted");
+    let failed_text = log.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line == "failure" || line.contains("failure - ") || line.contains("compile aborted")
+    });
     let success = out.success
         && plan.output.is_file()
         && !failed_text
@@ -563,6 +637,15 @@ struct RunOutput {
     stderr: Vec<u8>,
 }
 
+fn drain_log(mut pipe: impl std::io::Read, tx: std::sync::mpsc::Sender<Vec<u8>>) {
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 || tx.send(chunk[..n].to_vec()).is_err() {
+            break;
+        }
+    }
+}
+
 /// Run `cmd`, collecting its output, and kill it if it outlives `limit`.
 fn output_with_timeout(mut cmd: Command, limit: Duration) -> std::io::Result<RunOutput> {
     use std::io::Read;
@@ -577,29 +660,18 @@ fn output_with_timeout(mut cmd: Command, limit: Duration) -> std::io::Result<Run
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let mut chunk = [0u8; 8192];
-                while let Ok(n) = p.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let _ = tx.send(Some(buf.clone()));
-                }
+            if let Some(p) = pipe {
+                drain_log(p, tx);
             }
-            let _ = tx.send(None);
         });
         rx
     };
-    let collect = |rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>, deadline: Instant| {
-        let mut last = Vec::new();
-        while let Ok(Some(buf)) =
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            last = buf;
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>, deadline: Instant| {
+        let mut log = Vec::new();
+        while let Ok(buf) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            log.extend_from_slice(&buf);
         }
-        last
+        log
     };
     let out = drain(
         child
@@ -841,6 +913,176 @@ fn ut3_user_dir(root: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(tag: &str) -> GameInstall {
+        let root = std::env::temp_dir().join(format!("ucc-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("System")).unwrap();
+        std::fs::write(root.join("System/UT2004.ini"), b"[Editor.EditorEngine]\n").unwrap();
+        GameInstall {
+            game: Game::Ut2004,
+            root,
+        }
+    }
+
+    #[test]
+    fn ragdoll_names_are_specific_to_ut2004() {
+        let mut install = fixture("ragdoll");
+        assert!(plan(&install, "Alien").is_err());
+        install.game = Game::Ut99;
+        assert!(plan(&install, "Alien").is_ok());
+        assert!(plan(&install, "Engine").is_err());
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[test]
+    fn registration_reads_latin1_comments() {
+        let install = fixture("latin1");
+        let p = plan(&install, "Hero").unwrap();
+        std::fs::write(
+            &p.ini,
+            b"; \xff\n[Editor.EditorEngine]\nEditPackages=Hero\n",
+        )
+        .unwrap();
+        assert!(is_registered(&p));
+        assert!(!register(&p).unwrap());
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_keeps_utf16_inis() {
+        let install = fixture("utf16");
+        let mut p = plan(&install, "Hero").unwrap();
+        let wide = |s: &str| TextEncoding::Utf16Le.encode(s);
+        std::fs::write(
+            &p.ini,
+            wide("[Editor.EditorEngine]\r\nEditPackages=Hero\r\n"),
+        )
+        .unwrap();
+        assert!(is_registered(&p));
+        assert!(!register(&p).unwrap());
+
+        let original = wide("[Editor.EditorEngine]\r\nEditPackages=Core\r\n");
+        std::fs::write(&p.ini, &original).unwrap();
+        assert!(register(&p).unwrap());
+        assert_eq!(
+            std::fs::read(&p.ini).unwrap(),
+            wide("[Editor.EditorEngine]\r\nEditPackages=Core\r\nEditPackages=Hero\r\n")
+        );
+
+        // A failed build takes the line out of an ini that also changed.
+        std::fs::write(&p.ini, &original).unwrap();
+        p.compiler = "/bin/sh".into();
+        p.launcher = None;
+        p.args = vec![
+            "-c".into(),
+            "printf ';\\000\\n\\000' >> UT2004.ini; exit 1".into(),
+        ];
+        assert!(!run_registered(&p).unwrap().success);
+        assert_eq!(
+            std::fs::read(&p.ini).unwrap(),
+            wide("[Editor.EditorEngine]\r\nEditPackages=Core\r\n;\n")
+        );
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[test]
+    fn registration_sees_past_a_utf8_mark() {
+        let install = fixture("utf8-mark");
+        let p = plan(&install, "Hero").unwrap();
+        std::fs::write(&p.ini, "\u{feff}[Editor.EditorEngine]\nEditPackages=Hero\n").unwrap();
+        assert!(is_registered(&p));
+        assert!(!register(&p).unwrap());
+        std::fs::write(&p.ini, "\u{feff}[Editor.EditorEngine]\nEditPackages=Core\n").unwrap();
+        assert!(register(&p).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&p.ini).unwrap(),
+            "\u{feff}[Editor.EditorEngine]\nEditPackages=Core\nEditPackages=Hero\n"
+        );
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[test]
+    fn registration_preserves_mixed_endings() {
+        let install = fixture("mixed");
+        let p = plan(&install, "Hero").unwrap();
+        std::fs::write(
+            &p.ini,
+            b"[Editor.EditorEngine]\r\nEditPackages=Core\n[Other]\nA=B\r\n",
+        )
+        .unwrap();
+        assert!(register(&p).unwrap());
+        assert!(is_registered(&p));
+        assert!(!register(&p).unwrap());
+        assert_eq!(
+            std::fs::read(&p.ini).unwrap(),
+            b"[Editor.EditorEngine]\r\nEditPackages=Core\nEditPackages=Hero\r\n[Other]\nA=B\r\n"
+        );
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_in_class_name_is_not_a_failed_build() {
+        let install = fixture("summary");
+        let mut p = plan(&install, "Hero").unwrap();
+        p.compiler = "/bin/sh".into();
+        p.launcher = None;
+        p.args = vec!["-c".into(), "echo good > Hero.u; echo Analyzing FailureTest; echo 'Success - 0 error(s), 0 warning(s)'".into()];
+        assert!(run_registered(&p).unwrap().success);
+        assert!(is_registered(&p));
+        p.args[1] = "echo bad > Hero.u; echo 'Failure - 1 error(s), 0 warning(s)'".into();
+        assert!(!run_registered(&p).unwrap().success);
+        assert_eq!(std::fs::read(&p.output).unwrap(), b"good\n");
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[test]
+    fn compiler_log_queues_each_byte_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let log = vec![42; 3 * 8192 + 1];
+        drain_log(&log[..], tx);
+        assert_eq!(rx.into_iter().flatten().collect::<Vec<_>>(), log);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_ucc(root: &Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("System").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\necho package > Hero.u\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_ucc_bin_needs_no_wine() {
+        let install = fixture("ucc-bin");
+        fake_ucc(&install.root, "ucc-bin");
+        let p = plan(&install, "Hero").unwrap();
+        assert_eq!(p.compiler, install.root.join("System/ucc-bin"));
+        assert!(p.can_run() && p.launcher.is_none());
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relative_install_launches_native_compiler() {
+        // A path relative to the working directory that leads to a temp folder.
+        let absolute = std::env::temp_dir().join(format!("ucc-relative-{}", std::process::id()));
+        let cwd = std::env::current_dir().unwrap();
+        let mut root: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        root.push(absolute.strip_prefix("/").unwrap());
+        fake_ucc(&root, "UCC");
+        let install = GameInstall {
+            game: Game::Ut2004,
+            root,
+        };
+        let p = plan(&install, "Hero").unwrap();
+        let result = run(&p);
+        std::fs::remove_dir_all(install.root).unwrap();
+        assert!(result.unwrap().success);
+    }
 
     #[test]
     fn parses_ue2_and_ue1_logs() {

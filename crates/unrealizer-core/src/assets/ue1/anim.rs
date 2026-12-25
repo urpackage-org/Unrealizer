@@ -245,7 +245,7 @@ fn build_sequence(
         let Some(track) = motion.anim_tracks.get(j) else {
             continue;
         };
-        let Some(bone) = skeleton.bone_index(&ref_bone.name) else {
+        let Some(bone) = super::animation_bone(skeleton, &ref_bone.name) else {
             continue;
         };
 
@@ -267,16 +267,17 @@ fn build_sequence(
             };
             times.push(t);
             if !track.key_quat.is_empty() {
-                // Apply the UE1 X-mirror before undoing the child conjugation.
-                let q: [f32; 4] = track.key_quat[k.min(track.key_quat.len() - 1)].into();
-                rotations.push(if bone > 0 {
+                // Flip Y before undoing the child conjugation.
+                let q = flip_rotation(track.key_quat[k.min(track.key_quat.len() - 1)]);
+                rotations.push(if j > 0 {
                     [-q[0], -q[1], -q[2], q[3]]
                 } else {
                     q
                 });
             }
             if !track.key_pos.is_empty() {
-                translations.push(track.key_pos[k.min(track.key_pos.len() - 1)].into());
+                let p = track.key_pos[k.min(track.key_pos.len() - 1)];
+                translations.push([p.x, -p.y, p.z]);
             }
         }
 
@@ -294,24 +295,65 @@ fn build_sequence(
     out
 }
 
-impl From<FQuat> for [f32; 4] {
-    fn from(q: FQuat) -> Self {
-        // UE1 X-mirror for animation quaternions (UEViewer UMeshAnimation::Upgrade).
-        [-q.x, q.y, q.z, -q.w]
-    }
-}
-
-impl From<FVector> for [f32; 3] {
-    fn from(v: FVector) -> Self {
-        // UE1 X-mirror for animation positions.
-        [-v.x, v.y, v.z]
-    }
+/// The Y flip of the reference skeleton (see `mesh.rs`) for a rotation key.
+fn flip_rotation(q: FQuat) -> [f32; 4] {
+    [q.x, -q.y, q.z, -q.w]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::IrBone;
+
+    #[test]
+    fn remapped_child_keeps_source_rotation_convention() {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("Hip", -1));
+        let bones = [("Wrapper", -1), ("Hip", 0)].map(|(name, _parent)| RawNamedBone {
+            name: name.into(),
+            _flags: 0,
+            _parent,
+        });
+        let empty = || RawAnalogTrack {
+            _flags: 0,
+            key_quat: vec![],
+            key_pos: vec![],
+            key_time: vec![],
+        };
+        let hip = RawAnalogTrack {
+            key_quat: vec![FQuat {
+                x: 0.6,
+                y: 0.,
+                z: 0.,
+                w: 0.8,
+            }],
+            key_pos: vec![FVector {
+                x: 1.,
+                y: 2.,
+                z: 3.,
+            }],
+            ..empty()
+        };
+        let motion = RawMotionChunk {
+            track_time: 1.,
+            _start_bone: 0,
+            _flags: 0,
+            _bone_indices: vec![],
+            anim_tracks: vec![empty(), hip],
+            _root_track: empty(),
+        };
+        let seq = RawAnimSeq {
+            name: "Walk".into(),
+            _start_frame: 0,
+            num_frames: 1,
+            rate: 30.,
+            notifies: vec![],
+        };
+        let out = build_sequence(&seq, &motion, &bones, &skeleton);
+        assert_eq!(out.tracks[0].bone, 0);
+        assert_eq!(out.tracks[0].translations, [[1., -2., 3.]]);
+        assert_eq!(out.tracks[0].rotations, [[-0.6, 0., 0., -0.8]]);
+    }
 
     #[test]
     fn build_sequence_generates_uniform_times_when_key_time_is_empty() {
@@ -374,6 +416,12 @@ mod tests {
         assert_eq!(out.tracks.len(), 1);
         assert_eq!(out.tracks[0].times, vec![0.0, 0.1]);
         assert_eq!(out.tracks[0].rotations.len(), 2);
+        let upper = RawNamedBone {
+            name: "ROOT".into(),
+            _flags: 0,
+            _parent: -1,
+        };
+        assert_eq!(build_sequence(&seq, &motion, &[upper], &skeleton), out);
     }
 
     #[test]

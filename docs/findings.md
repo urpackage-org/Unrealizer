@@ -1343,7 +1343,7 @@ Layouts below were worked out from sample bytes of five skeletal meshes stamped 
 ## Viewer facing, posed stills and loose PSK (2026-12-11)
 
 - **UE1 package vertex meshes face +X** once `RotOrigin` is baked (the `lod_mesh` reader does this), like scripted loose models. The viewer's front is +Y, so the viewer turns them a quarter for display only (`loaders::turn_vertex_mesh`); exports stay in engine space. Checked on pre-release `v35` `UnrealI.u` (Krall, Female, Male, Nali, Queen, Skaarjw, Slith, Warlord, BigMan, Cow) and `UPak.u` `marine`: all face the camera now.
-- **UE1 skeletal meshes keep no placement** (`ue1/mesh.rs` skips `RotOrigin`), so early Unreal II-era skeletal meshes open showing their backs. Not changed: `legacy_placement` feeds the UT2004 port path.
+- **UE1 skeletal meshes kept no placement** (`ue1/mesh.rs` skipped `RotOrigin`), so early Unreal II-era skeletal meshes opened showing their backs. Fixed since: see "UE1 rigged meshes: axes, size and facing (2026-12-24)".
 - **Coda (UDK demo game) cast**: `MarekFull`, `GenFull`, `LouFull`, `VivianFull` are stored lying down (`b_Hips` bind rotation differs from stock UT3 by a quarter turn; `RotOrigin` is yaw only, `Origin.z = -56.5`). Every animation keys `b_Hips` absolutely, so any move stands them up. The other "cast" names (Conor, Brezerker, Boomer, Klipsch, Regal, Silhouette, SteelTear) are swords and axes, and `Mule_M` is a horse.
 - **`render --anim` framed the reference pose**, so a posed body far from it (Coda) rendered as an empty frame. `photo::apply_pose` now bakes the pose into the still's mesh (`Scene::bake_pose`), so framing, floor and shadows follow the posed body.
 - **Loose `.psk` files** were offered by the viewer's file dialog and browser but had no loader (`bad package tag`). `assets::psk::load_psk_character` (mesh + the same-named `.psa`) now serves both `convert` and the viewer; a lone `.psa` opens its `.psk` or says which file it needs. No textures: a `.psk` names materials only.
@@ -1509,7 +1509,8 @@ listed only.
 - Rigged meshes in early Unreal II-era UE2 packages are stored
   facing -Y. Their `RotOrigin` is the stock yaw -16384 (Tosc: -15360), but the early reader keeps no placement,
   so the viewer showed all 17 characters from behind. The viewer now gives UE1 rigged meshes a half turn
-  for display only (`from_character_turned`); exports and `legacy_placement` are unchanged.
+  for display only (`from_character_turned`); exports and `legacy_placement` are unchanged. (Replaced on
+  2026-12-24: the reader keeps the placement and the half turn is gone.)
 - UT4's Damien mesh sits in a misspelled folder:
   `UnrealTournament/Content/EpicInternal/Teams/BlackLegion/Char_DamianPA/BL_DamienPA_SKELMESH.uasset`.
 
@@ -1786,3 +1787,23 @@ listed only.
 - **Body tags vs stock:** This supersedes the 2026-12-11 `ut_<tag>` leaf fix for `head`, `spine`, `lthigh`/`rthigh` and `lfarm`/`rfarm`. Stock's `lthigh`/`rthigh` sit on the calves and `spine` on `Bip01 Spine`; the port deliberately uses the thighs and `Bip01 Spine1`. These tags use the port joint's own frame, so headshot and effect offsets on non-Biped rigs are unverified.
 - **Karma collision scope:** Only distal limbs (forearm, hand, calf) are tested to collide with the torso. Direct neighbours and the listed hip, upper-arm, clavicle and neck pairs stay in `NO_COLLISION`.
 - **`.ase` conflict:** `convert --to ut2004` still emits `.ase` `STATICMESH IMPORT` lines. The reported retail 3369 rejection has not been reproduced against that output. Instant Action bot spawning is also unverified.
+
+## UE1 rigged meshes: axes, size and facing (2026-12-24)
+
+- **A UE1 package stores a rigged mesh the way ActorX wrote it**: right-handed, front -Y, left hand at +X. The bones
+  of `NewXan` in UT99's Bonus Pack 4 (`SkeletalChars.u`) equal the source `.psk` number for number. UE2's importer
+  flips Y before it stores the mesh, so UE2 packages hold front +Y. `RotOrigin` is the same in both (yaw -16384,
+  `YAW=192` in the import script) and turns that +Y to the engine's +X.
+- **Bug:** the UE1 reader mirrored X instead. The body had the right shape but was turned 180 degrees against every
+  other rigged character, and `MeshScale` (0.3125 on both robots of the pack), `MeshOrigin` and `RotOrigin` were
+  dropped, so glTF and FBX came out 3.2 times too tall and facing backwards. The reader now flips Y, as the `.psk`
+  reader does, and keeps the placement: `NewXan` is 1.56 m tall instead of 4.99 m, close to the game's vertex-mesh
+  characters (about 1.45 m).
+- The UT2004 port of `NewXan` now writes the source bones back unchanged and `YAW=192`, the value in the pack's own
+  `#exec MESH ORIGIN` line. Its size and every `verify` result are the same as before.
+- `MeshOrigin.Y` is 0 in both samples, so its sign after the flip is not proven. It is used as stored, as for UE2.
+- **UE1 maps:** a placed rigged actor was sent to the UE2 reader, which refused it, so it was left out. It now goes
+  through the UE1 reader, and actor skins go by the skin number in the material, as for vertex meshes. Tested with
+  hand-made bytes only: the 12 maps of the pack place no such actor.
+- `WarMachineBoss` has no skin of its own. `SetMultiSkin` loads `WarRed`, `WarBlue`, `WarGreen` or `WarGold` by team
+  while the game runs, so its slots are reported as unresolved.

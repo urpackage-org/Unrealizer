@@ -470,6 +470,229 @@ mod tests {
         (vm, ref_char)
     }
 
+    fn static_tetrahedron() -> (IrSkeletalMesh, IrCharacter) {
+        let mut reference = IrCharacter::new("Tetrahedron");
+        reference.skeleton.add_bone(IrBone::new("Root", -1));
+        reference.skeleton.add_bone(IrBone::new("Body", 0));
+        reference.sync_mesh_skeleton();
+        for p in [
+            [0.0, -1.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [3.0, 10.0, 0.0],
+            [0.0, 10.0, 4.0],
+        ] {
+            let mut v = IrVertex::new(p, [0.0; 2]);
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            reference.mesh.add_vertex(v);
+        }
+        reference.mesh.indices = vec![0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2];
+        let mut mesh = reference.mesh.clone();
+        mesh.morph_targets.push(IrMorphTarget {
+            name: "frame_1".into(),
+            position_deltas: vec![[0.0; 3]; 4],
+        });
+        (mesh, reference)
+    }
+
+    #[test]
+    fn blank_reference_uvs_preserve_edges() {
+        let (mesh, reference) = static_tetrahedron();
+        let opts = VertexToSkeletalOptions {
+            reference_rig: Some(reference),
+            ..Default::default()
+        };
+        let (baked, report) = bake_with_reference_rig(&mesh, &opts).unwrap();
+        assert!(!report.oracle_metrics.unwrap().shared_uv_atlas);
+        for (i, j) in weld::WeldedMesh::from_mesh(&mesh).unwrap().edges {
+            let length =
+                |m: &IrSkeletalMesh| weld::dist3(m.vertices[i].position, m.vertices[j].position);
+            assert!((length(&baked.mesh) - length(&mesh)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn reference_rotation_is_independent_of_vertex_order() {
+        let (mesh, mut reference) = static_tetrahedron();
+        let welded = weld::WeldedMesh::from_mesh(&mesh).unwrap();
+        let rig = &mut reference.mesh;
+        rig.skeleton.bones[1].bind_rotation = procrustes::mat3_to_quat(&rot_z(90.0));
+        rig.skeleton.add_bone(IrBone::new("Tip", 1));
+        rig.skeleton.bones[2].bind_translation = [10.0, 0.0, 0.0];
+        for v in &mut rig.vertices {
+            v.influences[0].bone = 2;
+        }
+        for _ in 0..2 {
+            let fit = ref_fit::fit_with_reference_rig(&welded, rig, &Default::default()).unwrap();
+            let (r, _) = fit.bind_globals[1];
+            assert!((r[1][0] - 1.0).abs() < 1e-5);
+            assert!(weld::dist3(fit.bind_globals[2].1, [0.0, 10.0, 0.0]) < 1e-4);
+            rig.vertices.swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn degenerate_weapon_triangle_keeps_origin_and_last_rotation() {
+        let (mut mesh, _) = static_tetrahedron();
+        let flat = [[51.0, 0.0, 0.0], [52.0, 0.0, 0.0], [53.0, 0.0, 0.0]];
+        let turned = [[10.0, 0.0, 0.0], [10.0, 1.0, 0.0], [10.0, 0.0, -1.0]];
+        let straight = [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, -1.0]];
+        mesh.weapon_triangle_frames = vec![flat, turned, flat, straight];
+        mesh.morph_targets.resize(3, mesh.morph_targets[0].clone());
+        let (baked, _) = bake_vertex_to_skeletal(&mesh, &Default::default()).unwrap();
+        let weapon = baked.skeleton.bone_index("Bone_weapon").unwrap();
+        for (f, tri) in mesh.weapon_triangle_frames.iter().enumerate() {
+            let locals: Vec<_> = baked.animations[0]
+                .tracks
+                .iter()
+                .map(|t| (t.rotations[f], t.translations[f]))
+                .collect();
+            let (r, t) = eval_fk(&baked.skeleton, Some(&locals))[weapon];
+            assert!(weld::dist3(t, tri[0]) < 1e-4, "frame {f}: {t:?}");
+            let forward = if f == 1 || f == 2 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            assert!(weld::dist3(mat3_mul_vec(&r, [1.0, 0.0, 0.0]), forward) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_reference_data() {
+        let (mesh, reference) = static_tetrahedron();
+        for invalid in [f32::NAN, f32::INFINITY] {
+            for component in 0..10 {
+                let mut rig = reference.clone();
+                let bone = &mut rig.mesh.skeleton.bones[0];
+                match component {
+                    0..=2 => bone.bind_translation[component] = invalid,
+                    3..=6 => bone.bind_rotation[component - 3] = invalid,
+                    _ => rig.mesh.vertices[0].position[component - 7] = invalid,
+                }
+                let opts = VertexToSkeletalOptions {
+                    reference_rig: Some(rig),
+                    ..Default::default()
+                };
+                let err = bake_with_reference_rig(&mesh, &opts).unwrap_err();
+                assert!(matches!(err, ParseError::InvalidData { .. }), "{err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unskinned_attachments_follow_virtual_root() {
+        let (mut mesh, mut reference) = static_tetrahedron();
+        mesh.morph_targets[0].position_deltas.fill([10.0, 0.0, 0.0]);
+        for v in &mut reference.mesh.vertices {
+            v.influences[0].bone = 1;
+        }
+        let skel = &mut reference.mesh.skeleton;
+        skel.add_bone(IrBone::new("Mount", 0));
+        skel.add_bone(IrBone::new("Bone_weapon", 2));
+        skel.bones[2].bind_translation = [1.0, 2.0, 3.0];
+        skel.bones[3].bind_translation = [4.0, 0.0, 0.0];
+        let welded = weld::WeldedMesh::from_mesh(&mesh).unwrap();
+        let mut opts = VertexToSkeletalOptions::for_preset(SkeletalBakePreset::HighFidelity);
+        opts.max_bones = Some(4);
+        let mut rig = ref_fit::fit_with_reference_rig(&welded, &reference.mesh, &opts).unwrap();
+        ssdr::optimize_ssdr(&welded, &mut rig, &opts);
+        let t = rig.bone_poses[3][1].1;
+        assert!(weld::dist3(t, [15.0, 2.0, 3.0]) < 1e-4, "{t:?}");
+    }
+
+    #[test]
+    fn overlapping_sequences_score_each_frame_once() {
+        let (mut mesh, _) = static_tetrahedron();
+        mesh.morph_sequences.push(IrMorphSequence {
+            name: "All".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 30.0,
+        });
+        let opts = VertexToSkeletalOptions::default();
+        let welded = weld::WeldedMesh::from_mesh(&mesh).unwrap();
+        let mut rig = auto_rig::fit_automatic(&welded, &opts).unwrap();
+        rig.bone_poses[0][1].1[0] += 2.0;
+        let mut score = |mesh: &IrSkeletalMesh| {
+            let baked = tracks::build_character(mesh, &welded, &mut rig, &opts);
+            let r = metrics::evaluate_bake_report(mesh, &welded, &baked, &rig, 0);
+            (r.mean_error_uu, r.p95_error_uu, r.max_error_uu)
+        };
+        let baseline = score(&mesh);
+        assert_eq!(baseline, (1.0, 2.0, 2.0));
+        mesh.morph_sequences.push(IrMorphSequence {
+            name: "Idle".into(),
+            start_frame: 0,
+            num_frames: 1,
+            rate: 30.0,
+        });
+        assert_eq!(score(&mesh), baseline);
+    }
+
+    #[test]
+    fn sided_suffixes_detect_mixed_hand_weights() {
+        let (mesh, reference) = static_tetrahedron();
+        let mut baked = reference.clone();
+        for name in ["hand_l", "hand_r", "upperarm_L", "upperarm_R"] {
+            baked.skeleton.add_bone(IrBone::new(name, 0));
+        }
+        baked.sync_mesh_skeleton();
+        baked.mesh.vertices[0].influences = [2, 3]
+            .map(|bone| IrInfluence { bone, weight: 0.5 })
+            .to_vec();
+        let oracle = evaluate_against_oracle(&mesh, &baked, &reference).unwrap();
+        assert_eq!(oracle.cross_limb_violations, 1);
+        assert_eq!(
+            ref_fit::classify_bone_sides(&baked.skeleton),
+            [0, 0, -1, 1, -1, 1]
+        );
+    }
+
+    #[test]
+    fn equal_raw_weights_prefer_lower_bone_index() {
+        let (mesh, mut reference) = synthetic_3bone_mesh_and_ref();
+        let welded = weld::WeldedMesh::from_mesh(&mesh).unwrap();
+        reference.mesh.indices.clear();
+        reference.mesh.vertices[0].position[0] += 0.5;
+        let [first, reversed] = [[0, 1], [1, 0]].map(|pair| {
+            for v in &mut reference.mesh.vertices {
+                v.influences = pair.map(|bone| IrInfluence { bone, weight: 0.5 }).to_vec();
+            }
+            let transfer =
+                ref_fit::transfer_oracle_correspondence(&welded, &reference.mesh, 4, false)
+                    .unwrap();
+            assert_eq!(transfer.weld_target_raw_bone, vec![0; welded.vert_count()]);
+            ref_fit::fit_with_reference_rig(&welded, &reference.mesh, &Default::default())
+                .unwrap()
+                .bind_positions
+        });
+        assert_eq!(first, reversed);
+    }
+
+    #[test]
+    fn character_bakes_keep_source_units_and_placement() {
+        let (mesh, reference) = static_tetrahedron();
+        let mut source = reference.clone();
+        source.mesh = mesh;
+        source.mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
+        source.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [1.0, 2.0, 3.0],
+            rotation: [0, 0, 16384],
+            scale: [0.5; 3],
+        });
+        let mut opts = VertexToSkeletalOptions::default();
+        let (auto, _) = bake_character_vertex_to_skeletal(&source, &opts).unwrap();
+        opts.reference_rig = Some(reference);
+        let (fitted, _) = bake_character_with_reference_rig(&source, &opts).unwrap();
+        for baked in [auto, fitted] {
+            assert_eq!(baked.mesh.meters_per_uu, source.mesh.meters_per_uu);
+            assert_eq!(baked.mesh.legacy_placement, source.mesh.legacy_placement);
+        }
+    }
+
     #[test]
     fn weight_inpainting_bakes_synthetic_reference_without_flips() {
         let (vm, ref_char) = synthetic_3bone_mesh_and_ref();
@@ -1520,8 +1743,29 @@ mod tests {
             "expected pre-skinning delta to differ from post-skinning under 65-deg rotation, got {max_pre_vs_post}"
         );
 
-        // Verify glTF export produces both skeletal and morph weight animations cleanly.
+        // The correction must play in the same clip as the bone motion.
         let doc = crate::export::gltf::export_character(&baked, "test.bin").expect("gltf export");
-        assert_eq!(doc.stats.animation_count, 2);
+        assert_eq!(doc.stats.animation_count, 1);
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let clips = json["animations"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["name"], "SwingSquish");
+        let channels = clips[0]["channels"].as_array().unwrap();
+        for path in ["rotation", "translation", "weights"] {
+            assert!(channels.iter().any(|c| c["target"]["path"] == path));
+        }
+        let weights = channels
+            .iter()
+            .find(|c| c["target"]["path"] == "weights")
+            .unwrap();
+        let sampler = &clips[0]["samplers"][weights["sampler"].as_u64().unwrap() as usize];
+        let output = &json["accessors"][sampler["output"].as_u64().unwrap() as usize];
+        assert_eq!(
+            output["count"],
+            frames.len() * baked.mesh.morph_targets.len()
+        );
+        let view = &json["bufferViews"][output["bufferView"].as_u64().unwrap() as usize];
+        let at = view["byteOffset"].as_u64().unwrap() as usize + (2 * 3 + 1) * 4;
+        assert_eq!(&doc.bin[at..at + 4], &1.0f32.to_le_bytes());
     }
 }

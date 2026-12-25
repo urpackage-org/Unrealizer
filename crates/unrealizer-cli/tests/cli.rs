@@ -21,6 +21,109 @@ fn temp_file(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+#[test]
+fn ue45_write_failure_never_announces_success() {
+    let dir = temp_file("ue45-write-failure");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("T.utx"), build_texture_package(1)).unwrap();
+    std::fs::create_dir(dir.join("blocked")).unwrap();
+    for (output, report) in [("blocked", "report.json"), ("out.uasset", "blocked")] {
+        let result = Command::new(bin())
+            .current_dir(&dir)
+            .args([
+                "--json", "convert", "T.utx", "--to", "ue45", "--asset", "Tex0", "-o", output,
+                "--report", report,
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("failed to write"));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("\"ok\""));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn outputs_never_replace_what_a_command_reads() {
+    let dir = temp_file("keep-inputs");
+    std::fs::create_dir(&dir).unwrap();
+    // A Dreamcast picture of 2x1 pixels, without an extension.
+    let pvr = b"PVRT\x0c\0\0\0\0\x09\0\0\x02\0\x01\0\0\xfc\0\xfc";
+    std::fs::write(dir.join("Picture"), pvr).unwrap();
+    std::fs::write(dir.join("Hero.recipe.json"), "{}").unwrap();
+    std::fs::write(dir.join("T.utx"), build_texture_package(1)).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(bin());
+        command.current_dir(&dir).args(args).output().unwrap()
+    };
+    let refused = |args: &[&str]| {
+        let result = run(args);
+        let text = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(!result.status.success(), "{args:?}");
+        assert!(text.contains("refusing to overwrite"), "{args:?}: {text}");
+    };
+    let ok = run(&["export-texture", "Picture", "-o", "Picture.png"]);
+    assert!(ok.status.success(), "{ok:?}");
+    refused(&["export-texture", "Picture", "-o", "Picture"]);
+    refused(&["recipe", "gallery", ".", "-o", "Hero.recipe.json"]);
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(dir.join("out")).unwrap();
+        let link = |name: &str| std::os::unix::fs::symlink("../T.utx", dir.join(name)).unwrap();
+        link("out/batch-report.json");
+        link("out/T.png");
+        refused(&["batch", "T.utx", "-o", "out"]);
+        refused(&["export-texture", "T.utx", "-o", "out/T.png"]);
+    }
+    assert_eq!(std::fs::read(dir.join("Picture")).unwrap(), pvr);
+    assert_eq!(std::fs::read(dir.join("Hero.recipe.json")).unwrap(), b"{}");
+    assert_eq!(
+        std::fs::read(dir.join("T.utx")).unwrap(),
+        build_texture_package(1)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn modern_map_prints_one_json_result() {
+    let dir = temp_file("map-json");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("City.umap"),
+        minimal_ue4_5_package(-7, 522, 0, "Level", "PersistentLevel"),
+    )
+    .unwrap();
+    let result = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "--json",
+            "convert",
+            "City.umap",
+            "-o",
+            "out",
+            "--report",
+            "report.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    for key in ["source", "target", "asset", "output", "status"] {
+        assert_eq!(out[key], report[key]);
+    }
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["asset"], "City");
+    assert!(dir.join(out["output"].as_str().unwrap()).is_file());
+    assert!(dir.join("out/map.json").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Minimal UE1 package: header + one import (class "Texture") + one export
 /// ("MyTex"). Enough for `info`/`list` and to exercise `export`'s
 /// dispatch-and-fail path without a full character payload.
@@ -1605,4 +1708,149 @@ fn mix_installs_character_and_weapon_into_ut2004_folder() {
         .join("InstallCAR/Classes/InstallCARPickup.uc")
         .is_file());
     assert!(game_dir.join("InstallCAR/Models/InstallCAR.psk").is_file());
+}
+
+#[test]
+fn batch_tries_ue3_static_meshes() {
+    let dir = temp_file("ue3-batch");
+    std::fs::create_dir(&dir).unwrap();
+    // The mesh has no data, so reading it must fail.
+    let bytes = unrealizer_core::package::fixtures::minimal_ue3_package(512, "StaticMesh", "Rock");
+    std::fs::write(dir.join("Rocks.upk"), bytes).unwrap();
+    let out = dir.join("out");
+    let args = [
+        "batch".as_ref(),
+        dir.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+    ];
+    Command::new(bin()).args(args).output().unwrap();
+    let report = std::fs::read_to_string(out.join("batch-report.json")).unwrap();
+    assert!(
+        report.contains("Couldn't convert static mesh Rock"),
+        "{report}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A UE2 package with one triangle `StaticMesh` per width, all called "Rock"
+/// as if they sat in different groups.
+fn rocks(widths: &[f32]) -> Vec<u8> {
+    let names = ["None", "Engine", "Class", "StaticMesh", "Rock"];
+    let mesh = |width: f32| {
+        let mut b = Vec::new();
+        fname(&mut b, 0); // no properties
+        fbox(&mut b);
+        fsphere(&mut b);
+        ci(&mut b, 1); // one section
+        i32(&mut b, 0);
+        for v in [0, 0, 2, 3, 1] {
+            u16(&mut b, v);
+        }
+        fbox(&mut b);
+        ci(&mut b, 3); // vertices
+        for (x, y) in [(0.0, 0.0), (width, 0.0), (0.0, 10.0)] {
+            vec3(&mut b, x, y, 0.0);
+            vec3(&mut b, 0.0, 0.0, 1.0);
+        }
+        i32(&mut b, 0);
+        for _ in 0..2 {
+            ci(&mut b, 0); // no colours, no alphas
+            i32(&mut b, 0);
+        }
+        ci(&mut b, 0); // no UV sets
+        ci(&mut b, 3); // indices
+        for v in [0, 1, 2] {
+            u16(&mut b, v);
+        }
+        i32(&mut b, 0);
+        ci(&mut b, 0); // no wireframe
+        i32(&mut b, 0);
+        ci(&mut b, 0); // no collision model
+        b
+    };
+    const HEADER: usize = 56;
+    let mut body = Vec::new();
+    for name in names {
+        fstring(&mut body, name);
+        u32(&mut body, 0);
+    }
+    let import_offset = HEADER + body.len();
+    ci(&mut body, 1);
+    ci(&mut body, 2);
+    i32(&mut body, 0);
+    ci(&mut body, 3);
+    let mut spans = Vec::new();
+    for &width in widths {
+        let data = mesh(width);
+        spans.push((data.len(), HEADER + body.len()));
+        body.extend(data);
+    }
+    let export_offset = HEADER + body.len();
+    for (size, offset) in spans {
+        ci(&mut body, -1);
+        ci(&mut body, 0);
+        i32(&mut body, 0);
+        ci(&mut body, 4);
+        u32(&mut body, 0);
+        ci(&mut body, size as i32);
+        ci(&mut body, offset as i32);
+    }
+    let mut out = Vec::new();
+    u32(&mut out, 0x9E2A_83C1);
+    u16(&mut out, 128);
+    u16(&mut out, 0);
+    u32(&mut out, 0);
+    for (count, offset) in [
+        (names.len(), HEADER),
+        (widths.len(), export_offset),
+        (1, import_offset),
+    ] {
+        i32(&mut out, count as i32);
+        i32(&mut out, offset as i32);
+    }
+    out.extend([0; 20]); // guid, generations
+    assert_eq!(out.len(), HEADER);
+    out.extend(body);
+    out
+}
+
+#[test]
+fn batch_writes_every_static_mesh_of_one_name() {
+    let dir = std::env::temp_dir().join(format!("unrealizer-rocks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("Rocks.usx");
+    std::fs::write(&src, rocks(&[100.0, 300.0])).unwrap();
+    let out = dir.join("out");
+    let run = Command::new(bin())
+        .args(["batch".as_ref(), src.as_os_str(), "-o".as_ref()])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mut found = Vec::new();
+    let mut folders = vec![out];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "gltf") {
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let at = doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"].clone();
+                let max = &doc["accessors"][at.as_u64().unwrap() as usize]["max"];
+                found.push(max.to_string());
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_ne!(found[0], found[1], "the same rock was written twice");
+    std::fs::remove_dir_all(dir).unwrap();
 }

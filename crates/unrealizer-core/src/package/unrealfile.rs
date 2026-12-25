@@ -297,12 +297,14 @@ fn table_count(r: &mut BinaryReader, file_len: usize, what: &str) -> Result<usiz
 }
 
 fn read_cstring(r: &mut BinaryReader) -> Result<String> {
+    let offset = r.position();
     let mut bytes = Vec::new();
     loop {
         match r.read_u8()? {
             0 => break,
             b => bytes.push(b),
         }
+        super::name_table::check_name_len(bytes.len(), offset)?;
     }
     Ok(bytes.iter().map(|&b| b as char).collect())
 }
@@ -397,6 +399,16 @@ pub(crate) mod tests {
             out[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn limits_names_before_copying_object_fields() {
+        let name = "A".repeat(1024);
+        let data = build_unrealfile(23, &[&name], &[(&name, &name, None)]);
+        assert!(matches!(
+            Unrealfile::parse(&data),
+            Err(ParseError::InvalidStringLength { .. })
+        ));
     }
 
     #[test]

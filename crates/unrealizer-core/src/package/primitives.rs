@@ -53,7 +53,7 @@ fn read_fstring_body(r: &mut BinaryReader, offset: u64, count: i32) -> Result<St
 
     if count > 0 {
         let bytes = r.read_bytes(count as usize)?;
-        let text = &bytes[..bytes.len().saturating_sub(1)];
+        let text = bytes.strip_suffix(&[0]).unwrap_or(bytes);
         Ok(String::from_utf8_lossy(text).into_owned())
     } else {
         let units = count.checked_neg().ok_or(ParseError::InvalidStringLength {
@@ -251,6 +251,16 @@ fn from_utf16_lossy_with_detailed_surrogates(units: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_fstring_keeps_unterminated_last_byte() {
+        for bytes in [b"\x03abc".as_slice(), b"\x04abc\0"] {
+            assert_eq!(
+                read_fstring_compact(&mut BinaryReader::new(bytes)).unwrap(),
+                "abc"
+            );
+        }
+    }
 
     #[test]
     fn ascii_fstring_round_trips_through_compact_length() {

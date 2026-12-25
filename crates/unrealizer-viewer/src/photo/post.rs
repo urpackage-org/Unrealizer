@@ -28,7 +28,7 @@ pub struct Canvas {
     pub px: Vec<[f32; 4]>,
 }
 
-fn srgb_to_linear(c: f32) -> f32 {
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -36,7 +36,7 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-fn linear_to_srgb(c: f32) -> f32 {
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     let c = c.max(0.0);
     if c <= 0.003_130_8 {
         c * 12.92
@@ -488,17 +488,25 @@ impl Hdri {
     }
 }
 
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(path: &Path) -> anyhow::Result<Stamp> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok((meta.modified()?, meta.len()))
+}
+
 /// Images, panoramas and fonts by path, so live previews don't reload them.
 #[derive(Default)]
 pub struct Cache {
-    images: HashMap<PathBuf, Arc<image::RgbaImage>>,
-    hdris: HashMap<PathBuf, Arc<Hdri>>,
-    fonts: HashMap<PathBuf, FontArc>,
+    images: HashMap<PathBuf, (Stamp, Arc<image::RgbaImage>)>,
+    hdris: HashMap<PathBuf, (Stamp, Arc<Hdri>)>,
+    fonts: HashMap<PathBuf, (Option<Stamp>, FontArc)>,
 }
 
 impl Cache {
     pub fn image(&mut self, path: &Path) -> anyhow::Result<Arc<image::RgbaImage>> {
-        if let Some(img) = self.images.get(path) {
+        let current = stamp(path)?;
+        if let Some((_, img)) = self.images.get(path).filter(|(old, _)| *old == current) {
             return Ok(img.clone());
         }
         let img = Arc::new(
@@ -506,22 +514,25 @@ impl Cache {
                 .with_context(|| format!("reading image {}", path.display()))?
                 .into_rgba8(),
         );
-        self.images.insert(path.to_path_buf(), img.clone());
+        self.images
+            .insert(path.to_path_buf(), (current, img.clone()));
         Ok(img)
     }
 
     pub fn hdri(&mut self, path: &Path) -> anyhow::Result<Arc<Hdri>> {
-        if let Some(h) = self.hdris.get(path) {
+        let current = stamp(path)?;
+        if let Some((_, h)) = self.hdris.get(path).filter(|(old, _)| *old == current) {
             return Ok(h.clone());
         }
         let h = Arc::new(Hdri::load(path)?);
-        self.hdris.insert(path.to_path_buf(), h.clone());
+        self.hdris.insert(path.to_path_buf(), (current, h.clone()));
         Ok(h)
     }
 
     fn font(&mut self, path: Option<&Path>) -> anyhow::Result<FontArc> {
         let key = path.map(Path::to_path_buf).unwrap_or_default();
-        if let Some(f) = self.fonts.get(&key) {
+        let current = path.map(stamp).transpose()?;
+        if let Some((_, f)) = self.fonts.get(&key).filter(|(old, _)| *old == current) {
             return Ok(f.clone());
         }
         let font = match path {
@@ -532,7 +543,7 @@ impl Cache {
             None => FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
                 .context("bundled font")?,
         };
-        self.fonts.insert(key, font.clone());
+        self.fonts.insert(key, (current, font.clone()));
         Ok(font)
     }
 }
@@ -562,6 +573,11 @@ fn sample_image(img: &image::RgbaImage, x: f32, y: f32) -> [f32; 4] {
         lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), fx),
         fy,
     )
+}
+
+fn background_blur_radius(blur: f32, w: u32, h: u32) -> usize {
+    let r = (blur * h as f32 / 1080.0).round() as usize;
+    r.min(4 * w.max(h) as usize)
 }
 
 /// Fill a canvas with the background.
@@ -657,7 +673,7 @@ fn background_with_space(
                     *p = s;
                 }
             });
-            let r = (blur * h as f32 / 1080.0).round() as usize;
+            let r = background_blur_radius(*blur, w, h);
             box_blur(&mut c.px, w as usize, h as usize, r);
         }
         Background::Hdri {
@@ -1146,7 +1162,7 @@ fn finish_composite_and_grade(
                     canvas,
                     &font,
                     text,
-                    *size * h as f32,
+                    text_size(*size, canvas.height)?,
                     *anchor,
                     *color,
                     *shadow,
@@ -1302,6 +1318,14 @@ fn place(canvas: &Canvas, anchor: Anchor, bw: f32, bh: f32) -> (f32, f32) {
     (mx + fx * (w - 2.0 * mx - bw), my + fy * (h - 2.0 * my - bh))
 }
 
+fn text_size(size: f32, height: u32) -> anyhow::Result<f32> {
+    anyhow::ensure!(
+        size.is_finite() && size <= 4.0,
+        "text size must be finite and at most 4"
+    );
+    Ok(size * height as f32)
+}
+
 fn draw_text(
     canvas: &mut Canvas,
     font: &FontArc,
@@ -1439,7 +1463,7 @@ pub fn text_layer(
         &mut layer,
         &font,
         text,
-        size * height as f32,
+        text_size(size, height)?,
         anchor,
         color,
         shadow,
@@ -1450,6 +1474,60 @@ pub fn text_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_text_is_rejected_before_drawing() {
+        let settings: PhotoSettings =
+            serde_json::from_str(r#"{"overlays":[{"type":"text","text":"W","size":50}]}"#).unwrap();
+        let mut cache = Cache::default();
+        let mut canvas = Canvas::new(8, 8, [0.0; 4]);
+        assert!(finish(
+            &mut canvas,
+            Canvas::new(8, 8, [0.0; 4]),
+            &settings,
+            &mut cache
+        )
+        .is_err());
+        assert!(text_layer(
+            8,
+            8,
+            &mut cache,
+            "W",
+            50.0,
+            Anchor::BottomLeft,
+            Rgb::hex(0),
+            false
+        )
+        .is_err());
+        assert!(text_size(f32::NAN, 8).is_err());
+        assert_eq!(text_size(4.0, 8).unwrap(), 32.0);
+    }
+
+    #[test]
+    fn background_blur_work_is_bounded() {
+        assert_eq!(background_blur_radius(1e12, 1920, 1080), 7680);
+        assert_eq!(background_blur_radius(15.0, 1920, 1080), 15);
+    }
+
+    #[test]
+    fn replaced_image_refreshes_cache() {
+        super::super::tests::with_dir(|dir| {
+            let path = dir.join("logo.png");
+            let mut cache = Cache::default();
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+                .save(&path)
+                .unwrap();
+            let old = cache.image(&path).unwrap();
+            assert!(Arc::ptr_eq(&old, &cache.image(&path).unwrap()));
+            image::RgbaImage::from_pixel(3, 1, image::Rgba([0, 0, 255, 255]))
+                .save(&path)
+                .unwrap();
+            assert_eq!(
+                cache.image(&path).unwrap().get_pixel(0, 0).0,
+                [0, 0, 255, 255]
+            );
+        });
+    }
 
     #[test]
     fn parallel_box_blur_matches_a_plain_loop() {

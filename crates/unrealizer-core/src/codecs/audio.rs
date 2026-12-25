@@ -108,6 +108,26 @@ pub fn write_pcm_wav(channels: u16, sample_rate: u32, bits: u16, samples: &[u8])
     out
 }
 
+fn append_vorbis_pcm(pcm: &mut Vec<u8>, packet: &[i16], channels: u16) {
+    // Vorbis channel index for each WAV speaker, in WAV order.
+    let order: &[usize] = match channels {
+        3 => &[0, 2, 1],
+        5 => &[0, 2, 1, 3, 4],
+        6 => &[0, 2, 1, 5, 3, 4],
+        7 => &[0, 2, 1, 6, 5, 3, 4],
+        8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+        _ => {
+            pcm.extend(packet.iter().flat_map(|s| s.to_le_bytes()));
+            return;
+        }
+    };
+    for frame in packet.chunks_exact(order.len()) {
+        for &i in order {
+            pcm.extend_from_slice(&frame[i].to_le_bytes());
+        }
+    }
+}
+
 /// Decode an Ogg Vorbis stream to a 16-bit PCM WAV.
 pub fn ogg_vorbis_to_wav(bytes: &[u8]) -> Result<Vec<u8>> {
     let err = |e: lewton::VorbisError| bad(format!("Ogg Vorbis decode failed: {e}"));
@@ -116,8 +136,27 @@ pub fn ogg_vorbis_to_wav(bytes: &[u8]) -> Result<Vec<u8>> {
     let channels = reader.ident_hdr.audio_channels as u16;
     let sample_rate = reader.ident_hdr.audio_sample_rate;
     let mut pcm = Vec::new();
-    while let Some(packet) = reader.read_dec_packet_itl().map_err(err)? {
-        pcm.extend(packet.iter().flat_map(|s| s.to_le_bytes()));
+    let mut paged = false;
+    loop {
+        let previous = reader.get_last_absgp();
+        let Some(packet) = reader.read_dec_packet_itl().map_err(err)? else {
+            break;
+        };
+        paged |= previous.is_some();
+        if reader.ident_hdr.audio_channels as u16 != channels
+            || reader.ident_hdr.audio_sample_rate != sample_rate
+        {
+            return Err(ParseError::Unsupported(
+                "chained Vorbis streams change channel count or sample rate".into(),
+            ));
+        }
+        append_vorbis_pcm(&mut pcm, &packet, channels);
+    }
+    // Lewton trims the last packet only when it has a previous audio page.
+    if let Some(frames) = reader.get_last_absgp().filter(|_| !paged) {
+        if let Ok(len) = usize::try_from(frames.saturating_mul(u64::from(channels) * 2)) {
+            pcm.truncate(len);
+        }
     }
     Ok(write_pcm_wav(channels, sample_rate, 16, &pcm))
 }
@@ -149,6 +188,7 @@ struct ExtendedWav<'a> {
     info: WavInfo,
     block_align: u16,
     fmt_bytes: &'a [u8],
+    fact_frames: Option<usize>,
 }
 
 fn parse_wav_extended(bytes: &[u8]) -> Result<ExtendedWav<'_>> {
@@ -158,12 +198,16 @@ fn parse_wav_extended(bytes: &[u8]) -> Result<ExtendedWav<'_>> {
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
     let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
     let mut fmt = None;
+    let mut data = None;
+    let mut fact_frames = None;
     let mut pos = 12;
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
         let size = u32_at(pos + 4) as usize;
         let body = pos + 8;
-        if id == b"fmt " && size >= 16 && body + 16 <= bytes.len() {
+        if id == b"fact" && size >= 4 && body + 4 <= bytes.len() {
+            fact_frames = Some(u32_at(body) as usize);
+        } else if id == b"fmt " && data.is_none() && size >= 16 && body + 16 <= bytes.len() {
             let fmt_end = body.saturating_add(size).min(bytes.len());
             fmt = Some((
                 u16_at(body),
@@ -173,28 +217,43 @@ fn parse_wav_extended(bytes: &[u8]) -> Result<ExtendedWav<'_>> {
                 u16_at(body + 14),
                 &bytes[body..fmt_end],
             ));
-        } else if id == b"data" {
-            let (format_tag, channels, sample_rate, block_align, bits_per_sample, fmt_bytes) =
-                fmt.ok_or_else(|| bad("WAV data chunk before fmt chunk"))?;
+        } else if id == b"data" && data.is_none() {
             let end = body.saturating_add(size).min(bytes.len());
-            return Ok(ExtendedWav {
-                info: WavInfo {
-                    format_tag,
-                    channels,
-                    sample_rate,
-                    bits_per_sample,
-                    data: body..end,
-                },
-                block_align,
-                fmt_bytes,
-            });
+            data = Some(body..end);
+        }
+        if data.is_some() && fact_frames.is_some() {
+            break;
         }
         let Some(next) = body.checked_add(size).and_then(|p| p.checked_add(size & 1)) else {
             break;
         };
         pos = next;
     }
-    Err(bad("WAV has no data chunk"))
+    let data = data.ok_or_else(|| bad("WAV has no data chunk"))?;
+    let (format_tag, channels, sample_rate, block_align, bits_per_sample, fmt_bytes) =
+        fmt.ok_or_else(|| bad("WAV data chunk before fmt chunk"))?;
+    Ok(ExtendedWav {
+        info: WavInfo {
+            format_tag,
+            channels,
+            sample_rate,
+            bits_per_sample,
+            data,
+        },
+        block_align,
+        fmt_bytes,
+        fact_frames,
+    })
+}
+
+fn trim_adpcm_padding(pcm: &mut Vec<u8>, ch: usize, block_frames: usize, fact: Option<usize>) {
+    let frames = pcm.len() / (ch * 2);
+    if let Some(n) = fact {
+        // A larger mismatch cannot be padding in the last block.
+        if n > 0 && n < frames && frames - n < block_frames {
+            pcm.truncate(n * ch * 2);
+        }
+    }
 }
 
 #[inline]
@@ -339,6 +398,11 @@ fn decode_ue_adpcm_blocks(
         }
     } else {
         let group = block_align * ch;
+        if data.len() < group {
+            return Err(bad(
+                "UE interleaved ADPCM data smaller than one block per channel",
+            ));
+        }
         for grp in data.chunks(group) {
             if grp.len() < group {
                 break;
@@ -370,6 +434,7 @@ fn decode_standard_ms_adpcm_blocks(
     block_align: usize,
     coef1_tbl: &[i32],
     coef2_tbl: &[i32],
+    fact_frames: Option<usize>,
 ) -> Result<Vec<u8>> {
     let ch = channels as usize;
     if ch == 0 || ch > 16 || sample_rate == 0 || block_align < 7 * ch {
@@ -437,6 +502,8 @@ fn decode_standard_ms_adpcm_blocks(
             }
         }
     }
+    let block_frames = 2 + (block_align - header_len) * 2 / ch;
+    trim_adpcm_padding(&mut pcm, ch, block_frames, fact_frames);
     Ok(write_pcm_wav(channels, sample_rate, 16, &pcm))
 }
 
@@ -496,7 +563,9 @@ pub fn decode_ms_adpcm_wav(bytes: &[u8], planar_hint: Option<bool>) -> Result<Ve
         || (samples_per_block > 0 && samples_per_block as usize == ue_per_ch_samples)
         || (cb_size >= 36 && block_align == 512);
 
-    if is_ue_per_ch_block_align {
+    // Mono blocks have the same layout. Keep Unreal's explicit count when present.
+    let standard_mono = ch == 1 && samples_per_channel.is_none() && ext.fact_frames.is_some();
+    if is_ue_per_ch_block_align && !standard_mono {
         let planar = planar_hint.unwrap_or(ch > 1);
         decode_ue_adpcm_blocks(
             data,
@@ -516,6 +585,7 @@ pub fn decode_ms_adpcm_wav(bytes: &[u8], planar_hint: Option<bool>) -> Result<Ve
             block_align,
             &coef1,
             &coef2,
+            ext.fact_frames,
         )
     }
 }
@@ -541,7 +611,9 @@ pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
             info.sample_rate
         )));
     }
-    let pcm = decode_ima_blocks(&bytes[info.data], ch, block_align, false)?;
+    let mut pcm = decode_ima_blocks(&bytes[info.data], ch, block_align, false)?;
+    let block_frames = 1 + (block_align / (4 * ch) - 1) * 8;
+    trim_adpcm_padding(&mut pcm, ch, block_frames, ext.fact_frames);
     Ok(write_pcm_wav(info.channels, info.sample_rate, 16, &pcm))
 }
 
@@ -666,7 +738,7 @@ pub fn ue_opus_to_ogg_opus(bytes: &[u8]) -> Result<Vec<u8>> {
                 "invalid UEOPUS header (ch={channels}, rate={sample_rate}, enc_rate={encoded_rate})"
             )));
         }
-        if num_frames > 10_000_000 {
+        if num_frames > 10_000_000 || (num_frames == 0 && active_samples > 0) {
             return Err(bad(format!("implausible UEOPUS frame count {num_frames}")));
         }
         let mut pos = 42usize;
@@ -676,6 +748,9 @@ pub fn ue_opus_to_ogg_opus(bytes: &[u8]) -> Result<Vec<u8>> {
                 return Err(bad("truncated UEOPUS frame length"));
             }
             let sz = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if sz == 0 {
+                return Err(bad("empty UEOPUS frame"));
+            }
             pos += 2;
             let end = pos
                 .checked_add(sz)
@@ -1153,6 +1228,9 @@ pub fn adx_to_wav(bytes: &[u8]) -> Result<Vec<u8>> {
         decoded_frames += take;
     }
 
+    if pcm.len() / (channels * 2) < total_samples {
+        return Err(bad("CRI ADX ended before the declared sample count"));
+    }
     Ok(write_pcm_wav(channels as u16, sample_rate, 16, &pcm))
 }
 
@@ -1209,11 +1287,12 @@ pub fn wrap_ue3_xma2_to_riff(bytes: &[u8]) -> Result<Vec<u8>> {
         let stride = ((fmt_raw.len() - 40) / num_streams as usize).max(4);
         let mut sum = 0u16;
         for s in 0..num_streams as usize {
-            if let Some(&c) = fmt_raw.get(40 + s * stride) {
-                sum = sum
-                    .checked_add(c as u16)
-                    .ok_or_else(|| bad("UE3 XMA2 channel count overflow"))?;
-            }
+            let &c = fmt_raw
+                .get(40 + s * stride)
+                .ok_or_else(|| bad("missing UE3 XMA2 stream descriptor"))?;
+            sum = sum
+                .checked_add(c as u16)
+                .ok_or_else(|| bad("UE3 XMA2 channel count overflow"))?;
         }
         sum.max(1)
     };
@@ -1275,23 +1354,17 @@ pub fn wrap_ue3_xma2_to_riff(bytes: &[u8]) -> Result<Vec<u8>> {
 /// RADA, tracker modules, and unknown payloads return `ParseError::Unsupported`.
 pub fn to_wav(sound: &IrSound) -> Result<Vec<u8>> {
     match sound.format {
-        AudioFormat::Wav => {
-            if let Ok(info) = parse_wav(&sound.data) {
-                match info.format_tag {
-                    WAVE_FORMAT_AICA_ADPCM => decode_aica_wav(&sound.data),
-                    WAVE_FORMAT_MS_ADPCM => decode_ms_adpcm_wav(&sound.data, sound.adpcm_planar),
-                    WAVE_FORMAT_IMA_ADPCM => decode_ima_adpcm_wav(&sound.data),
-                    WAVE_FORMAT_OODLE_WAVE => Err(ParseError::Unsupported(format!(
-                        "{}: WAV uses proprietary Oodle Wave compression (wFormatTag=0xFFFF)",
-                        sound.name
-                    ))),
-                    // Pass PCM (0x0001), IEEE float (0x0003), and other standard WAV tags through.
-                    _ => Ok(sound.data.clone()),
-                }
-            } else {
-                Ok(sound.data.clone())
-            }
-        }
+        AudioFormat::Wav => match parse_wav(&sound.data)?.format_tag {
+            WAVE_FORMAT_AICA_ADPCM => decode_aica_wav(&sound.data),
+            WAVE_FORMAT_MS_ADPCM => decode_ms_adpcm_wav(&sound.data, sound.adpcm_planar),
+            WAVE_FORMAT_IMA_ADPCM => decode_ima_adpcm_wav(&sound.data),
+            WAVE_FORMAT_OODLE_WAVE => Err(ParseError::Unsupported(format!(
+                "{}: WAV uses proprietary Oodle Wave compression (wFormatTag=0xFFFF)",
+                sound.name
+            ))),
+            // Pass PCM (0x0001), IEEE float (0x0003), and other standard WAV tags through.
+            _ => Ok(sound.data.clone()),
+        },
         AudioFormat::Adpcm => {
             if let Ok(info) = parse_wav(&sound.data) {
                 match info.format_tag {
@@ -1349,6 +1422,192 @@ pub fn to_wav(sound: &IrSound) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vorbis_frames_use_wav_speaker_order() {
+        let samples = [1, 2, 3, 4, 5, 6, 7, 8];
+        for expected in [
+            &[1i16][..],
+            &[1, 2],
+            &[1, 3, 2],
+            &[1, 2, 3, 4],
+            &[1, 3, 2, 4, 5],
+            &[1, 3, 2, 6, 4, 5],
+            &[1, 3, 2, 7, 6, 4, 5],
+            &[1, 3, 2, 8, 6, 7, 4, 5],
+        ] {
+            let mut pcm = Vec::new();
+            let n = expected.len();
+            append_vorbis_pcm(&mut pcm, &samples[..n].repeat(2), n as u16);
+            let want: Vec<_> = expected.iter().flat_map(|s| s.to_le_bytes()).collect();
+            assert_eq!(pcm, want.repeat(2));
+        }
+    }
+
+    // Two silent 256-sample blocks, the first for priming.
+    fn silent_vorbis(serial: u32, rate: u32, channels: u8, split: bool) -> Vec<u8> {
+        let mut ogg = Vec::new();
+        let mut page = |seq: u32, flags: u8, granule: u64, packets: &[&[u8]]| {
+            let start = ogg.len();
+            ogg.extend(b"OggS\0");
+            ogg.push(flags);
+            ogg.extend(granule.to_le_bytes());
+            ogg.extend(serial.to_le_bytes());
+            ogg.extend(seq.to_le_bytes());
+            ogg.extend([0; 4]);
+            ogg.push(packets.len() as u8);
+            ogg.extend(packets.iter().map(|p| p.len() as u8));
+            for p in packets {
+                ogg.extend_from_slice(p);
+            }
+            let crc = ogg_crc32(&ogg[start..]);
+            ogg[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+        };
+        let mut id = [0; 30];
+        id[..7].copy_from_slice(b"\x01vorbis");
+        id[11] = channels;
+        id[12..16].copy_from_slice(&rate.to_le_bytes());
+        id[28..].copy_from_slice(&[0x88, 1]);
+        page(0, 2, 0, &[&id]);
+        let mut setup = [0; 51];
+        setup[..16].copy_from_slice(b"\x05vorbis\0BCV\x01\0\x01\0\0"); // one codeword
+        setup[20] = 0x80; // floor type 1, no partitions
+        setup[23..25].copy_from_slice(&[0xc0, 1]); // 7 range bits
+        setup[50] = 8; // framing bit after empty residue, mapping and short mode
+        page(1, 0, 0, &[b"\x03vorbis\0\0\0\0\0\0\0\0\x01", &setup]);
+        if split {
+            page(2, 0, 0, &[&[0]]);
+            page(3, 4, 100, &[&[0]]);
+        } else {
+            page(2, 4, 100, &[&[0], &[0]]);
+        }
+        ogg
+    }
+
+    #[test]
+    fn vorbis_single_audio_page_stops_at_final_granule() {
+        for split in [false, true] {
+            let wav = ogg_vorbis_to_wav(&silent_vorbis(1, 22050, 1, split)).unwrap();
+            assert_eq!(parse_wav(&wav).unwrap().data.len(), 200);
+        }
+    }
+
+    #[test]
+    fn vorbis_chain_requires_matching_rate_and_channels() {
+        let first = silent_vorbis(1, 22050, 1, true);
+        let chain = |rate, ch| [first.clone(), silent_vorbis(2, rate, ch, true)].concat();
+        let wav = ogg_vorbis_to_wav(&chain(22050, 1)).unwrap();
+        assert_eq!(parse_wav(&wav).unwrap().data.len(), 400);
+        assert!(ogg_vorbis_to_wav(&chain(44100, 1)).is_err());
+        assert!(ogg_vorbis_to_wav(&chain(22050, 2)).is_err());
+    }
+
+    #[test]
+    fn wav_conversion_rejects_missing_data_chunk() {
+        let mut wav = write_pcm_wav(1, 22050, 16, &[0, 0]);
+        wav.truncate(36);
+        let sound = IrSound::new("Broken", "Sound", wav);
+        assert_eq!(sound.format, AudioFormat::Wav);
+        assert!(to_wav(&sound).is_err());
+    }
+
+    #[test]
+    fn adpcm_fact_trims_only_last_block_padding() {
+        // Two blocks of eight bytes per channel.
+        for (tag, channels, frames) in [
+            (WAVE_FORMAT_IMA_ADPCM, 1u16, 9u16),
+            (WAVE_FORMAT_MS_ADPCM, 1, 4),
+            (WAVE_FORMAT_MS_ADPCM, 2, 4),
+        ] {
+            let mut wav = write_pcm_wav(channels, 8000, 4, &vec![0; 16 * channels as usize]);
+            wav[20..22].copy_from_slice(&tag.to_le_bytes());
+            let rate = 8000 * u32::from(8 * channels) / u32::from(frames);
+            wav[28..32].copy_from_slice(&rate.to_le_bytes());
+            wav[32..34].copy_from_slice(&(8 * channels).to_le_bytes());
+            let mut extra = vec![0, 0];
+            extra.extend(frames.to_le_bytes());
+            if tag == WAVE_FORMAT_MS_ADPCM {
+                extra.extend(7u16.to_le_bytes());
+                for (a, b) in UE_ADPCM_COEF1.into_iter().zip(UE_ADPCM_COEF2) {
+                    extra.extend((a as i16).to_le_bytes());
+                    extra.extend((b as i16).to_le_bytes());
+                }
+            }
+            extra[0] = (extra.len() - 2) as u8;
+            wav[16..20].copy_from_slice(&(16 + extra.len() as u32).to_le_bytes());
+            // Exercise fact both before and after the data chunk.
+            let offset = if channels == 1 { 36 } else { wav.len() } + extra.len();
+            wav.splice(36..36, extra);
+            wav.splice(offset..offset, *b"fact\x04\0\0\0\0\0\0\0");
+            let size = wav.len() as u32 - 8;
+            wav[4..8].copy_from_slice(&size.to_le_bytes());
+            for fact in [frames + 1, frames, 0, 2 * frames + 1] {
+                wav[offset + 8..offset + 12].copy_from_slice(&u32::from(fact).to_le_bytes());
+                let sound = IrSound::new("Test", "Sound", wav.clone());
+                let decoded = to_wav(&sound).unwrap();
+                let expected = if fact == frames + 1 { fact } else { 2 * frames };
+                assert_eq!(
+                    parse_wav(&decoded).unwrap().data.len(),
+                    usize::from(expected * channels * 2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_adpcm_needs_one_complete_group() {
+        let decode = |len| decode_raw_ue_adpcm(&vec![0; len], 2, 22050, 512, false);
+        assert!(decode(512).is_err());
+        let wav = decode(1024).unwrap();
+        assert!(!parse_wav(&wav).unwrap().data.is_empty());
+        assert_eq!(decode(1536).unwrap(), wav);
+    }
+
+    #[test]
+    fn adx_rejects_short_stream_and_early_terminator() {
+        let mut adx = [0; 54];
+        adx[..8].copy_from_slice(&[0x80, 0, 0, 32, 3, 18, 4, 1]);
+        adx[8..12].copy_from_slice(&7400u32.to_be_bytes());
+        adx[30..36].copy_from_slice(b"(c)CRI");
+        adx[15] = 33;
+        assert!(adx_to_wav(&adx).is_err());
+        adx[15] = 32;
+        assert_eq!(adx_to_wav(&adx).unwrap().len(), 44 + 64);
+        adx[36..38].copy_from_slice(&0x8001u16.to_be_bytes());
+        assert!(adx_to_wav(&adx).is_err());
+    }
+
+    #[test]
+    fn ue5_opus_rejects_empty_packets() {
+        let mut opus = vec![0; 42];
+        opus[..8].copy_from_slice(b"UEOPUS\0\0");
+        opus[9] = 1;
+        opus[10..14].copy_from_slice(&48000u32.to_le_bytes());
+        opus[14..18].copy_from_slice(&48000u32.to_le_bytes());
+        opus[18..26].copy_from_slice(&960u64.to_le_bytes());
+        assert!(ue_opus_to_ogg_opus(&opus).is_err());
+        opus[26] = 1;
+        opus.extend([0, 0]);
+        assert!(ue_opus_to_ogg_opus(&opus).is_err());
+        opus[42] = 3;
+        opus.extend([0xf8, 0xff, 0xfe]);
+        assert!(ue_opus_to_ogg_opus(&opus).is_ok());
+    }
+
+    #[test]
+    fn xma2_requires_each_stream_descriptor() {
+        let mut xma = [0; 12 + 44 + 1];
+        xma[3] = 44;
+        xma[11] = 1;
+        xma[12] = 4;
+        xma[13] = 1;
+        xma[24..28].copy_from_slice(&44100u32.to_be_bytes());
+        xma[36..40].copy_from_slice(&2048u32.to_be_bytes());
+        xma[52] = 2;
+        assert!(wrap_ue3_xma2_to_riff(&xma).is_ok());
+        xma[13] = 2;
+        assert!(wrap_ue3_xma2_to_riff(&xma).is_err());
+    }
 
     #[test]
     fn pcm_wav_round_trips_through_parser() {

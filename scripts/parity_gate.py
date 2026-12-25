@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = REPO / "target/release/unrealizer"
+DEFAULT_SANDBOX = REPO / ".unrealizer-scratch/parity-gate-sb"
 DEFAULT_AUDIT_BIN = REPO / "target/release/examples/u2_frame_audit"
 
 DEFAULT_UT2004 = Path.home() / ".local/share/Steam/steamapps/common/Unreal Tournament 2004"
@@ -171,7 +172,13 @@ def discover_rosters(
 
 
 def prepare_sandbox(ut2004_root: Path, sandbox: Path) -> None:
-    if sandbox.exists() or sandbox.is_symlink():
+    live, dest = ut2004_root.resolve(), sandbox.resolve()
+    if dest.is_relative_to(live) or live.is_relative_to(dest) or sandbox.is_symlink():
+        raise SystemExit(f"Refusing unsafe sandbox path: {sandbox}")
+    marker = sandbox / ".unrealizer_parity_gate"
+    if sandbox.exists():
+        if dest != DEFAULT_SANDBOX.resolve() and any(sandbox.iterdir()) and not marker.is_file():
+            raise SystemExit(f"Refusing to wipe an unmarked directory: {sandbox}")
         shutil.rmtree(sandbox)
     res = subprocess.run(
         ["bash", str(REPO / "scripts/make_ut2004_sandbox.sh"), str(ut2004_root), str(sandbox)],
@@ -181,6 +188,7 @@ def prepare_sandbox(ut2004_root: Path, sandbox: Path) -> None:
     )
     if res.returncode != 0:
         raise RuntimeError(f"make_ut2004_sandbox.sh failed:\n{res.stdout}\n{res.stderr}")
+    marker.touch()
 
 
 def check_righthand_uc(sandbox: Path, pkg_name: str) -> bool:
@@ -422,7 +430,7 @@ def main() -> int:
     ap.add_argument("--ut99", type=Path, default=DEFAULT_UT99)
     ap.add_argument("--uc2", type=Path, default=DEFAULT_UC2)
     ap.add_argument("--ut3", type=Path, default=DEFAULT_UT3)
-    ap.add_argument("--sandbox", type=Path, default=REPO / ".unrealizer-scratch/parity-gate-sb")
+    ap.add_argument("--sandbox", type=Path, default=DEFAULT_SANDBOX)
     ap.add_argument("--out-dir", type=Path, default=REPO / ".unrealizer-scratch/parity-gate-out")
     ap.add_argument("--skip-visual", action="store_true")
     ap.add_argument("--reuse-sandbox", action="store_true")

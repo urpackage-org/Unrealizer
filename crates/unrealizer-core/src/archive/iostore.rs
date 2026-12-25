@@ -152,11 +152,11 @@ pub fn parse_container_header(data: &[u8]) -> Option<ContainerHeader> {
     if version < 2 {
         // Initial (v0) & LocalizedPackages (v1) serialize a u32 PackageCount before PackageIds.
         let _pkg_count = c.u32().ok()?;
-        read_pkg_ids_and_entries(&mut c, data, version, &mut imported_packages)?;
+        read_pkg_ids_and_entries(&mut c, version, &mut imported_packages)?;
     } else {
-        read_pkg_ids_and_entries(&mut c, data, version, &mut imported_packages)?;
+        read_pkg_ids_and_entries(&mut c, version, &mut imported_packages)?;
         if c.pos + 12 <= data.len() {
-            let _ = read_pkg_ids_and_entries(&mut c, data, version, &mut imported_packages);
+            let _ = read_pkg_ids_and_entries(&mut c, version, &mut imported_packages);
         }
     }
     Some(ContainerHeader { imported_packages })
@@ -164,7 +164,6 @@ pub fn parse_container_header(data: &[u8]) -> Option<ContainerHeader> {
 
 fn read_pkg_ids_and_entries(
     c: &mut Cursor<'_>,
-    data: &[u8],
     version: i32,
     out: &mut HashMap<u64, Vec<u64>>,
 ) -> Option<()> {
@@ -177,11 +176,9 @@ fn read_pkg_ids_and_entries(
     if store_entries_size < 0 {
         return None;
     }
-    let entries_start = c.pos;
-    let entries_end = entries_start.checked_add(store_entries_size as usize)?;
-    if entries_end > data.len() {
-        return None;
-    }
+    // Both the fixed records and their relative views live in this section.
+    let data = c.bytes(store_entries_size as usize).ok()?;
+    let mut c = Cursor::new(data);
     for pkg_id in pkg_ids {
         if version < 3 {
             // ExportCount (i32) + ExportBundleCount (i32)
@@ -210,7 +207,6 @@ fn read_pkg_ids_and_entries(
             out.entry(pkg_id).or_default();
         }
     }
-    c.pos = entries_end;
     Some(())
 }
 
@@ -531,8 +527,14 @@ impl IoStore {
                 };
                 let toc_index = file[2] as usize;
                 if let Some(&(chunk, _, size)) = self.chunks.get(toc_index) {
-                    if let Some(safe) =
-                        super::sanitize_archive_path(&format!("{prefix}{}", name(file[0])))
+                    let filename = name(file[0]);
+                    if filename.is_empty() {
+                        return Err(ParseError::InvalidData {
+                            offset: 0,
+                            message: format!("invalid IoStore filename index {}", file[0]),
+                        });
+                    }
+                    if let Some(safe) = super::sanitize_archive_path(&format!("{prefix}{filename}"))
                     {
                         self.entries.push(IoEntry {
                             name: safe,
@@ -680,11 +682,13 @@ impl IoStore {
                     })
                 }
             };
-            let available = data.len().saturating_sub(skip);
-            let want = (length as usize).saturating_sub(out.len()).min(available);
-            if want > 0 {
-                out.extend_from_slice(&data[skip..skip + want]);
-            }
+            let limit = if bi == last { end % bs + 1 } else { bs } as usize;
+            let bytes = data.get(skip..limit).ok_or(ParseError::UnexpectedEof {
+                offset: b.offset,
+                needed: limit - skip,
+                available: data.len().saturating_sub(skip),
+            })?;
+            out.extend_from_slice(bytes);
             skip = 0;
         }
         if (out.len() as u64) < length {
@@ -748,6 +752,24 @@ mod tests {
             );
         }
         assert!(parse_container_header(&[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn import_views_stay_inside_store_entries() {
+        for size in [8i32, 16] {
+            let mut d = Vec::new();
+            d.extend(CONTAINER_HEADER_SIGNATURE.to_le_bytes());
+            d.extend(3i32.to_le_bytes());
+            d.extend(0u64.to_le_bytes());
+            d.extend(1i32.to_le_bytes());
+            d.extend(42u64.to_le_bytes());
+            d.extend(size.to_le_bytes());
+            d.extend(1i32.to_le_bytes());
+            d.extend(16i32.to_le_bytes());
+            d.extend(0u64.to_le_bytes());
+            d.extend(99u64.to_le_bytes()); // outside the declared section
+            assert!(parse_container_header(&d).is_none());
+        }
     }
 
     struct SyntheticContainer {
@@ -1521,6 +1543,45 @@ mod tests {
         toc[88..96].copy_from_slice(&u64::MAX.to_le_bytes());
         toc[104..108].copy_from_slice(&spec.header_iv_count.to_le_bytes());
         toc
+    }
+
+    #[test]
+    fn short_block_cannot_borrow_from_next_block() {
+        let mut toc = minimal_toc_header(HeaderSpec {
+            block_count: 2,
+            compression_block_size: 8,
+            ..Default::default()
+        });
+        for (offset, size) in [(0u64, 4u32), (4, 8)] {
+            toc.extend((offset | ((size as u64) << 40)).to_le_bytes());
+            toc.extend(size.to_le_bytes());
+        }
+        let bytes = [vec![1u8; 4], vec![2; 8]].concat();
+        let store =
+            IoStore::from_parts("short.utoc".into(), &toc, vec![Arc::new(bytes)], None).unwrap();
+        assert!(matches!(
+            store.read_range(0, 10),
+            Err(ParseError::UnexpectedEof { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_filename_index() {
+        let syn = build_synthetic_container(
+            &[0; 32],
+            &SyntheticConfig {
+                flags: FLAG_INDEXED,
+                encryption_method: ENC_NONE,
+                ..Default::default()
+            },
+        );
+        let mut store =
+            IoStore::from_parts("plain.utoc".into(), &syn.toc, syn.partitions, None).unwrap();
+        let mut index = build_dir_index();
+        let first_file = 4 + "../../../Game/Content/".len() + 1 + 4 + 3 * 16 + 4;
+        index[first_file..first_file + 4].copy_from_slice(&99u32.to_le_bytes());
+        assert!(store.read_directory_index(&index).is_err());
+        assert!(store.find("Game/Content/Meshes").is_none());
     }
 
     #[test]

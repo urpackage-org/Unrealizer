@@ -7,7 +7,7 @@
 //! glTF folders load through the `gltf` crate and are mapped back to Unreal
 //! space (the exporter writes `(x, z, y) * 0.01`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,10 +15,10 @@ use anyhow::{anyhow, bail, Context};
 use glam::{Mat4, Vec3};
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue1;
-use unrealizer_core::convert::character::load_ue2_closure;
+use unrealizer_core::convert::character::{load_ue2_closure_at, load_ue3_closure_at};
 use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::ir::IrCharacter;
-use unrealizer_core::package::{EngineGeneration, Package};
+use unrealizer_core::package::{EngineGeneration, ExportEntry, Package};
 
 use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
 
@@ -27,7 +27,7 @@ pub const BROWSABLE_EXTENSIONS: &[&str] = &[
     // Unreal packages & archives
     "u", "ucx", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
     "uasset", "umap", "pak", "utoc", "uz", "uz2", "gem", // 3D
-    "gltf", "glb", "3d", "mac", // Images
+    "gltf", "glb", "3d", "mac", "psk", "psa", // Images
     "png", "tga", "jpg", "jpeg", "hdr", "exr", // Audio
     "wav", "ogg", "mp3", "flac", "opus", // Scripts & configs
     "uc", "uci", "ini", "int", "upl", "t3d", "json",
@@ -77,6 +77,13 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "Class",
 ];
 
+pub(crate) fn is_mesh_or_map_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "level" | "skeletalmesh" | "ecamesh" | "staticmesh" | "lodmesh" | "mesh"
+    )
+}
+
 /// True when `class` is a texture export class.
 pub fn is_texture_class(class: &str) -> bool {
     matches!(
@@ -99,7 +106,10 @@ pub fn is_material_class(class: &str) -> bool {
     unrealizer_core::assets::ue2::material::is_ue2_material_class(class)
         || matches!(
             class.to_ascii_lowercase().as_str(),
-            "material" | "materialinstance" | "materialinstanceconstant"
+            "material"
+                | "materialinstance"
+                | "materialinstanceconstant"
+                | "materialinstancetimevarying"
         )
 }
 
@@ -217,6 +227,8 @@ pub struct ViewAudio {
     pub format: String,
     pub extension: String,
     pub bytes: Vec<u8>,
+    /// Optional PCM WAV bytes decoded off the UI thread when `bytes` is compressed or non-PCM.
+    pub playback_wav: Option<Vec<u8>>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub duration_secs: Option<f32>,
@@ -372,6 +384,21 @@ fn extension(path: &Path) -> String {
 pub struct PackageEntry {
     pub name: String,
     pub class: String,
+    /// Where the package lists it. Groups can hold objects of the same name.
+    pub export_index: Option<usize>,
+}
+
+impl PackageEntry {
+    /// The listed export while it still fits, else the first with this name and class.
+    fn find(&self, pkg: &Package) -> Option<usize> {
+        let fits = |e: &ExportEntry| {
+            e.object_name.eq_ignore_ascii_case(&self.name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case(&self.class)
+        };
+        self.export_index
+            .filter(|&i| pkg.exports.get(i).is_some_and(fits))
+            .or_else(|| pkg.exports.iter().position(fits))
+    }
 }
 
 fn selects_map(object: Option<&PackageEntry>) -> bool {
@@ -399,7 +426,8 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
     let mut viewable: Vec<PackageEntry> = pkg
         .exports
         .iter()
-        .filter_map(|e| {
+        .enumerate()
+        .filter_map(|(i, e)| {
             let class = export_class_name(&pkg, e);
             VIEWABLE_CLASSES
                 .iter()
@@ -407,6 +435,7 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
                 .then(|| PackageEntry {
                     name: e.object_name.clone(),
                     class,
+                    export_index: Some(i),
                 })
         })
         .collect();
@@ -447,6 +476,9 @@ pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<
         }
         "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => load_image_asset(path, &ext),
         "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
+        "lin" if object.is_none() && unrealizer_core::assets::linear::is_ps2_linear_path(path) => {
+            Ok(LoadedAsset::Mesh(load(path, object)?))
+        }
         "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
         "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path, None)?)),
         "psk" | "psa" => Ok(LoadedAsset::Mesh(load_psk(path)?)),
@@ -500,7 +532,7 @@ pub(crate) fn load_asset_from_archive_with_key(
         .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
     let source = format!("{} · {entry_path}", file_label(archive_path));
     let ext_actors = archive_actors(&vfs, entry_path);
-    load_ue45_asset_from_loaded(&lp, None, source, Some(&ext_actors), |rel| {
+    load_ue45_asset_from_loaded(&lp, None, source, Some(&ext_actors), None, |rel| {
         vfs.load_package(rel)
     })
 }
@@ -636,6 +668,7 @@ fn view_audio_from_ir(sound: unrealizer_core::ir::sound::IrSound, source: String
         format: format_label,
         extension: ext,
         bytes,
+        playback_wav: None,
         sample_rate,
         channels,
         duration_secs,
@@ -668,14 +701,28 @@ fn load_image_asset(path: &Path, ext: &str) -> anyhow::Result<LoadedAsset> {
 fn load_audio_file_asset(path: &Path, ext: &str) -> anyhow::Result<LoadedAsset> {
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read audio {}", path.display()))?;
-    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&bytes);
     let name = file_label(path);
+    let is_pcm_wav = ext.eq_ignore_ascii_case("wav")
+        && unrealizer_core::codecs::audio::parse_wav(&bytes).is_ok_and(|i| i.format_tag == 1);
+    let playback_wav = (!is_pcm_wav)
+        .then(|| {
+            let sound =
+                unrealizer_core::ir::sound::IrSound::new(name.clone(), "Sound", bytes.clone());
+            unrealizer_core::codecs::audio::to_wav(&sound).ok()
+        })
+        .flatten();
+    let (sample_rate, channels, duration_secs, waveform) = playback_wav
+        .as_deref()
+        .map(parse_wav_info)
+        .filter(|(_, _, _, w)| !w.is_empty())
+        .unwrap_or_else(|| parse_wav_info(&bytes));
     Ok(LoadedAsset::Audio(ViewAudio {
         name: name.clone(),
         source: format!("Audio · {name}"),
         format: ext.to_ascii_uppercase(),
         extension: ext.to_string(),
         bytes,
+        playback_wav,
         sample_rate,
         channels,
         duration_secs,
@@ -808,6 +855,27 @@ fn view_material_from_ir_parts(
     }
 }
 
+fn ue3_slot_material(
+    name: &str,
+    res: unrealizer_core::convert::map::ResolvedUe3Material,
+) -> ResolvedSlotMaterial {
+    let mut slot = view_material_from_ir_parts(
+        name,
+        &res.material,
+        res.diffuse.as_ref(),
+        res.emissive.as_ref(),
+        None,
+        Some(res.summary),
+    );
+    slot.material.normal_map = res
+        .normal
+        .and_then(|n| n.to_gltf_normal())
+        .as_ref()
+        .and_then(ViewImage::from_ir)
+        .map(Arc::new);
+    slot
+}
+
 fn view_material_from_legacy_texture(
     tex: &unrealizer_core::ir::IrTexture,
     summary: Option<String>,
@@ -846,11 +914,16 @@ where
     use unrealizer_core::ir::material::BlendMode;
 
     let find_by_class = |want_classes: &[&str]| {
-        lp.package.exports.iter().find(|e| {
+        let fits = |e: &ExportEntry| {
             let class = export_class_name(&lp.package, e);
             want_classes.iter().any(|w| class.eq_ignore_ascii_case(w))
                 && object.is_none_or(|o| e.object_name.eq_ignore_ascii_case(&o.name))
-        })
+        };
+        object
+            .and_then(|o| o.export_index)
+            .and_then(|i| lp.package.exports.get(i))
+            .filter(|e| fits(e))
+            .or_else(|| lp.package.exports.iter().find(|e| fits(e)))
     };
 
     let resolve_mat =
@@ -891,12 +964,7 @@ where
                                 })?
                             });
                         if let Some(exp) = found {
-                            if let Ok(tex) = ue45::texture::read_texture(
-                                &tp.package,
-                                exp,
-                                &tp.data,
-                                tp.bulk.as_deref(),
-                            ) {
+                            if let Ok(tex) = tp.read_texture(exp) {
                                 diffuse = Some(tex);
                             } else {
                                 tex_note = Some("diffuse texture failed to decode".into());
@@ -937,7 +1005,7 @@ where
                 "Texture",
             ])
             .with_context(|| format!("texture {} not found", obj.name))?;
-            let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            let tex = lp.read_texture(exp)?;
             let image = ViewImage::from_ir(&tex)
                 .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
             return Ok(ResolvedSlotMaterial {
@@ -970,7 +1038,7 @@ where
         "Cubemap",
         "Texture",
     ]) {
-        let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        let tex = lp.read_texture(exp)?;
         let image = ViewImage::from_ir(&tex)
             .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
         return Ok(ResolvedSlotMaterial {
@@ -1067,21 +1135,14 @@ pub fn load_slot_material(
         if !is_material_or_texture_class(&obj.class) {
             bail!("{} ({}) is not a texture or material", obj.name, obj.class);
         }
-        let idx = pkg
-            .exports
-            .iter()
-            .position(|e| {
-                e.object_name.eq_ignore_ascii_case(&obj.name)
-                    && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-            })
-            .with_context(|| {
-                format!(
-                    "{} ({}) not found in {}",
-                    obj.name,
-                    obj.class,
-                    path.display()
-                )
-            })?;
+        let idx = obj.find(&pkg).with_context(|| {
+            format!(
+                "{} ({}) not found in {}",
+                obj.name,
+                obj.class,
+                path.display()
+            )
+        })?;
         (idx, obj.name.clone(), obj.class.clone())
     } else {
         pkg.exports
@@ -1156,12 +1217,7 @@ pub fn load_slot_material(
         }
     }
 
-    if generation == EngineGeneration::Ue3
-        && matches!(
-            obj_class.to_ascii_lowercase().as_str(),
-            "material" | "materialinstance" | "materialinstanceconstant"
-        )
-    {
+    if generation == EngineGeneration::Ue3 && is_material_class(&obj_class) {
         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
         if let Some(res) = unrealizer_core::convert::map::resolve_ue3_material_export(
@@ -1170,14 +1226,7 @@ pub fn load_slot_material(
             idx,
             &mut search,
         ) {
-            return Ok(view_material_from_ir_parts(
-                &obj_name,
-                &res.material,
-                res.diffuse.as_ref(),
-                None,
-                None,
-                Some(res.summary),
-            ));
+            return Ok(ue3_slot_material(&obj_name, res));
         }
     }
 
@@ -1318,9 +1367,7 @@ where
                         .as_deref()
                         .is_none_or(|o| e.object_name.eq_ignore_ascii_case(o))
             }) {
-                if let Ok(tex) =
-                    ue45::texture::read_texture(&tp.package, exp, &tp.data, tp.bulk.as_deref())
-                {
+                if let Ok(tex) = tp.read_texture(exp) {
                     let mut vt = view_texture_from_ir(
                         &tex,
                         format!("{source} › {}", res.material.name),
@@ -1376,6 +1423,7 @@ fn load_ue45_asset_from_loaded<F>(
     object: Option<&PackageEntry>,
     source: String,
     external_actors: Option<&[String]>,
+    anims: Option<Ue45Anims<'_>>,
     load_pkg: F,
 ) -> anyhow::Result<LoadedAsset>
 where
@@ -1384,11 +1432,16 @@ where
     use unrealizer_core::assets::ue45;
 
     let find_by_class = |want_classes: &[&str]| {
-        lp.package.exports.iter().find(|e| {
+        let fits = |e: &ExportEntry| {
             let class = export_class_name(&lp.package, e);
             want_classes.iter().any(|w| class.eq_ignore_ascii_case(w))
                 && object.is_none_or(|o| e.object_name.eq_ignore_ascii_case(&o.name))
-        })
+        };
+        object
+            .and_then(|o| o.export_index)
+            .and_then(|i| lp.package.exports.get(i))
+            .filter(|e| fits(e))
+            .or_else(|| lp.package.exports.iter().find(|e| fits(e)))
     };
 
     if let Some(obj) = object {
@@ -1407,17 +1460,14 @@ where
                 "Texture",
             ])
             .with_context(|| format!("texture {} not found in {source}", obj.name))?;
-            let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            let tex = lp.read_texture(exp)?;
             return Ok(LoadedAsset::Texture(view_texture_from_ir(
                 &tex,
                 source,
                 ue45_texture_label(&lp.package, exp),
             )?));
         }
-        if matches!(
-            obj.class.to_ascii_lowercase().as_str(),
-            "material" | "materialinstanceconstant"
-        ) {
+        if is_material_class(&obj.class) {
             return load_ue45_material_asset(lp, Some(&obj.name), source, load_pkg);
         }
         if obj.class.eq_ignore_ascii_case("SoundWave") {
@@ -1436,12 +1486,13 @@ where
                 || c.eq_ignore_ascii_case("StaticMesh")
         });
     if has_mesh_or_map {
-        return Ok(LoadedAsset::Mesh(load_ue45_loaded_with_actors(
+        return Ok(LoadedAsset::Mesh(load_ue45_inner(
             lp,
             object,
             source,
             external_actors,
             load_pkg,
+            anims,
         )?));
     }
     if let Some(exp) = find_by_class(&[
@@ -1452,7 +1503,7 @@ where
         "Cubemap",
         "Texture",
     ]) {
-        let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        let tex = lp.read_texture(exp)?;
         return Ok(LoadedAsset::Texture(view_texture_from_ir(
             &tex,
             source,
@@ -1490,7 +1541,10 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("content"))
         });
-        return load_ue45_asset_from_loaded(&lp, object, source, None, |rel| {
+        let mut anims = loose_ue45_anims(content_root, |root, skeleton| {
+            content_animations(&lp, object, root, skeleton)
+        });
+        return load_ue45_asset_from_loaded(&lp, object, source, None, Some(&mut anims), |rel| {
             unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
         });
     }
@@ -1505,13 +1559,8 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 });
             }
             "texture" | "texture2d" | "texturecube" | "cubemap" => {
-                let idx = pkg
-                    .exports
-                    .iter()
-                    .position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    })
+                let idx = obj
+                    .find(&pkg)
                     .with_context(|| format!("texture {} not found in {source}", obj.name))?;
                 let tex = unrealizer_core::assets::read_texture(&data, &pkg, idx)?;
                 return Ok(LoadedAsset::Texture(view_texture_from_ir(
@@ -1521,13 +1570,8 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 )?));
             }
             "sound" | "soundnodewave" | "soundwave" | "music" => {
-                let idx = pkg
-                    .exports
-                    .iter()
-                    .position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    })
+                let idx = obj
+                    .find(&pkg)
                     .with_context(|| format!("sound {} not found in {source}", obj.name))?;
                 let snd =
                     unrealizer_core::assets::sound::read_sound_export(&pkg, idx, &data, None)?;
@@ -1536,20 +1580,12 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     format!("{source} › {}", obj.name),
                 )));
             }
-            c if unrealizer_core::assets::ue2::material::is_ue2_material_class(c)
-                || matches!(
-                    c,
-                    "material" | "materialinstance" | "materialinstanceconstant"
-                ) =>
-            {
+            c if is_material_class(c) => {
                 if generation == EngineGeneration::Ue1 && c == "scriptedtexture" {
                     use unrealizer_core::assets::common::{
                         export_reader, object_name, read_property_list_ue12, skip_state_frame,
                     };
-                    if let Some(exp) = pkg.exports.iter().find(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case("ScriptedTexture")
-                    }) {
+                    if let Some(exp) = obj.find(&pkg).map(|i| &pkg.exports[i]) {
                         if let Some(src_name) = (|| -> Option<String> {
                             let mut r = export_reader(&pkg, exp, &data).ok()?;
                             skip_state_frame(&mut r, exp).ok()?;
@@ -1575,10 +1611,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     }
                 }
                 if generation == EngineGeneration::Ue2 {
-                    if let Some(idx) = pkg.exports.iter().position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    }) {
+                    if let Some(idx) = obj.find(&pkg) {
                         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
                         if let Some(res) =
@@ -1620,10 +1653,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     }
                 }
                 if generation == EngineGeneration::Ue3 {
-                    if let Some(idx) = pkg.exports.iter().position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    }) {
+                    if let Some(idx) = obj.find(&pkg) {
                         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
                         if let Some(res) =
@@ -1691,13 +1721,10 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
     }
 
     // Default double-click on a UE1–UE3 package: pick the richest viewer automatically.
-    let has_mesh_or_map = pkg.exports.iter().any(|e| {
-        let c = export_class_name(&pkg, e).to_ascii_lowercase();
-        matches!(
-            c.as_str(),
-            "level" | "skeletalmesh" | "staticmesh" | "lodmesh" | "mesh"
-        )
-    });
+    let has_mesh_or_map = pkg
+        .exports
+        .iter()
+        .any(|e| is_mesh_or_map_class(&export_class_name(&pkg, e)));
     if has_mesh_or_map {
         return Ok(LoadedAsset::Mesh(load_package(path, None)?));
     }
@@ -1891,9 +1918,8 @@ fn stand_up_turn(skeleton: &unrealizer_core::ir::IrSkeleton) -> Mat4 {
     face * stand
 }
 
-/// `turn` spins the model for display after its own placement: rigged meshes
-/// in UE1-era packages (Unreal II 2000-2001 builds) are stored facing -Y,
-/// away from the viewer's front, and take a [`half_turn`].
+/// `turn` spins the model for display after its own placement (a loose model
+/// that needs a [`stand_up_turn`]).
 fn from_character_turned(
     character: &IrCharacter,
     kind: AssetKind,
@@ -2001,18 +2027,11 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 // baked in), facing +X.
                 turn_vertex_mesh(&mut closure.character.mesh, quarter_turn);
             }
-            // A mesh that kept its placement (`ecaMesh`) already faces front.
-            let turn = if skeletal && closure.character.mesh.legacy_placement.is_none() {
-                half_turn()
-            } else {
-                Mat4::IDENTITY
-            };
-            let mut view = from_character_turned(
+            let mut view = from_character(
                 &closure.character,
                 AssetKind::Character,
                 source,
                 &closure.textures,
-                turn,
             );
             view.apply_ir_materials(&closure.materials, &closure.textures);
             // UE1 packages have no separate normal/emissive slot maps (`apply_slot_maps` skipped).
@@ -2029,7 +2048,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 .collect();
             let mut skin_refs: Vec<(&Package, &[u8])> = vec![(&pkg, data.as_slice())];
             skin_refs.extend(skins.iter().map(|(p, d)| (p, d.as_slice())));
-            let closure = load_ue2_closure(
+            let closure = load_ue2_closure_at(
                 CharacterSource::Ue2Package {
                     path: path.display().to_string(),
                     package_name: file_label(path),
@@ -2038,6 +2057,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 &pkg,
                 &data,
                 object.map(|o| o.name.as_str()),
+                object.and_then(|o| o.export_index),
                 &skin_refs,
             );
             match closure {
@@ -2055,13 +2075,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 }
                 // Neither kind of mesh: keep the character error in the chain
                 // so callers can tell "nothing here" from a failed read.
-                Err(char_err)
-                    if unrealizer_core::assets::common::find_static_mesh_export(
-                        &pkg,
-                        object.map(|o| o.name.as_str()),
-                    )
-                    .is_none() =>
-                {
+                Err(char_err) if static_mesh_index(&pkg, object).is_none() => {
                     Err(anyhow::Error::new(char_err)
                         .context(format!("no readable mesh in {}", path.display())))
                 }
@@ -2074,15 +2088,19 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
         }
         EngineGeneration::Ue3 if wants_static => load_ue3_static(path, &pkg, &data, object, source),
         EngineGeneration::Ue3 => {
-            use unrealizer_core::convert::character::{
-                load_ue3_closure, resolve_ue3_slots_from_search,
-            };
+            use unrealizer_core::convert::character::resolve_ue3_slots_from_search;
             let src = CharacterSource::Ue3Package {
                 path: path.display().to_string(),
                 package_name: file_label(path),
                 object_name: object.map(|o| o.name.clone()),
             };
-            let closure = load_ue3_closure(src, &pkg, &data, object.map(|o| o.name.as_str()));
+            let closure = load_ue3_closure_at(
+                src,
+                &pkg,
+                &data,
+                object.map(|o| o.name.as_str()),
+                object.and_then(|o| o.export_index),
+            );
             match closure {
                 Ok(mut c) => {
                     let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
@@ -2095,13 +2113,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 }
                 // Neither kind of mesh: keep the character error in the chain
                 // so callers can tell "nothing here" from a failed read.
-                Err(char_err)
-                    if unrealizer_core::assets::common::find_static_mesh_export(
-                        &pkg,
-                        object.map(|o| o.name.as_str()),
-                    )
-                    .is_none() =>
-                {
+                Err(char_err) if static_mesh_index(&pkg, object).is_none() => {
                     Err(anyhow::Error::new(char_err)
                         .context(format!("no readable mesh in {}", path.display())))
                 }
@@ -2123,6 +2135,19 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
     Ok(view)
 }
 
+/// The static mesh `object` stands for, or the package's first one.
+fn static_mesh_index(pkg: &Package, object: Option<&PackageEntry>) -> Option<usize> {
+    let is_static = |e: &ExportEntry| export_class_name(pkg, e).eq_ignore_ascii_case("StaticMesh");
+    object
+        .and_then(|o| o.find(pkg))
+        .filter(|&i| is_static(&pkg.exports[i]))
+        .or_else(|| {
+            pkg.exports.iter().position(|e| {
+                is_static(e) && object.is_none_or(|o| e.object_name.eq_ignore_ascii_case(&o.name))
+            })
+        })
+}
+
 fn load_ue2_static(
     path: &Path,
     pkg: &Package,
@@ -2130,14 +2155,14 @@ fn load_ue2_static(
     object: Option<&PackageEntry>,
     source: String,
 ) -> anyhow::Result<ViewMesh> {
-    use unrealizer_core::assets::common::find_static_mesh_export;
-    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh, PackageSearch};
+    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh_at, PackageSearch};
 
-    let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
+    let index = static_mesh_index(pkg, object)
         .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
+    let name = &pkg.exports[index].object_name;
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
-    let closure = load_static_mesh(pkg, data, &sm_export.object_name, &mut search)
-        .with_context(|| format!("failed to load StaticMesh {}", sm_export.object_name))?;
+    let closure = load_static_mesh_at(pkg, data, index, &mut search)
+        .with_context(|| format!("failed to load StaticMesh {name}"))?;
     let mut view = ViewMesh::from_ir(
         &closure.mesh,
         AssetKind::StaticMesh,
@@ -2155,15 +2180,16 @@ fn load_ue3_static(
     object: Option<&PackageEntry>,
     source: String,
 ) -> anyhow::Result<ViewMesh> {
-    use unrealizer_core::assets::common::find_static_mesh_export;
-    use unrealizer_core::convert::map::{default_search_dirs, load_ue3_static_mesh, PackageSearch};
+    use unrealizer_core::convert::map::{
+        default_search_dirs, load_ue3_static_mesh_at, PackageSearch,
+    };
 
-    let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
+    let index = static_mesh_index(pkg, object)
         .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
-    let sm_name = sm_export.object_name.clone();
+    let name = &pkg.exports[index].object_name;
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
-    let closure = load_ue3_static_mesh(pkg, data, &sm_name, &mut search)
-        .with_context(|| format!("failed to read StaticMesh {sm_name} in {}", path.display()))?;
+    let closure = load_ue3_static_mesh_at(pkg, data, index, &mut search)
+        .with_context(|| format!("failed to read StaticMesh {name} in {}", path.display()))?;
     let mut view = ViewMesh::from_ir(
         &closure.mesh,
         AssetKind::StaticMesh,
@@ -2171,6 +2197,7 @@ fn load_ue3_static(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
+    view.apply_slot_maps(&closure.materials, &closure.normal_textures, &[]);
     Ok(view)
 }
 
@@ -2223,6 +2250,19 @@ where
 pub type Ue45Anims<'a> =
     &'a mut dyn FnMut(&unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence>;
 
+fn ue45_character(
+    mesh: unrealizer_core::ir::IrSkeletalMesh,
+    anims: Option<Ue45Anims<'_>>,
+) -> IrCharacter {
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    if let Some(anims) = anims {
+        character.animations = anims(&character.skeleton);
+    }
+    character
+}
+
 fn load_ue45_inner<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     object: Option<&PackageEntry>,
@@ -2253,20 +2293,21 @@ where
         return Ok(view);
     }
 
-    let export = lp
-        .package
-        .exports
-        .iter()
-        .find(|e| {
-            let class = export_class_name(&lp.package, e);
-            let is_mesh = class.eq_ignore_ascii_case("StaticMesh")
-                || class.eq_ignore_ascii_case("SkeletalMesh");
-            is_mesh
-                && object.is_none_or(|o| {
-                    e.object_name.eq_ignore_ascii_case(&o.name)
-                        && (o.class.is_empty() || class.eq_ignore_ascii_case(&o.class))
-                })
-        })
+    let fits_mesh = |e: &ExportEntry| {
+        let class = export_class_name(&lp.package, e);
+        let is_mesh =
+            class.eq_ignore_ascii_case("StaticMesh") || class.eq_ignore_ascii_case("SkeletalMesh");
+        is_mesh
+            && object.is_none_or(|o| {
+                e.object_name.eq_ignore_ascii_case(&o.name)
+                    && (o.class.is_empty() || class.eq_ignore_ascii_case(&o.class))
+            })
+    };
+    let export = object
+        .and_then(|o| o.export_index)
+        .and_then(|i| lp.package.exports.get(i))
+        .filter(|e| fits_mesh(e))
+        .or_else(|| lp.package.exports.iter().find(|e| fits_mesh(e)))
         .with_context(|| format!("no static or skeletal mesh in {source}"))?;
 
     let is_skeletal = export_class_name(&lp.package, export).eq_ignore_ascii_case("SkeletalMesh");
@@ -2281,12 +2322,7 @@ where
         ue45::material::resolve_mesh_materials_cached(lp, &mesh, &mut mat_cache, &mut load_pkg);
 
     let mut view = if is_skeletal {
-        let mut character = IrCharacter::new(mesh.name.clone());
-        character.skeleton = mesh.skeleton.clone();
-        character.mesh = mesh;
-        if let Some(anims) = anims {
-            character.animations = anims(&character.skeleton);
-        }
+        let character = ue45_character(mesh, anims);
         from_character(
             &character,
             AssetKind::Character,
@@ -2344,6 +2380,29 @@ fn apply_ue45_materials(
     }
 }
 
+/// The merged texture slot of a placed material. Short names repeat across
+/// packages, so the whole material and its image must match.
+fn map_slot(
+    dedup: &mut HashMap<String, Vec<usize>>,
+    materials: &mut Vec<unrealizer_core::ir::material::IrMaterial>,
+    textures: &mut Vec<Option<unrealizer_core::ir::IrTexture>>,
+    mat: unrealizer_core::ir::material::IrMaterial,
+    tex: Option<unrealizer_core::ir::IrTexture>,
+) -> usize {
+    fn image(t: &Option<unrealizer_core::ir::IrTexture>) -> Option<(u32, u32, &[u8])> {
+        let mip = t.as_ref()?.base()?;
+        Some((mip.width, mip.height, &mip.pixels))
+    }
+    let same = dedup.entry(format!("{mat:?}")).or_default();
+    if let Some(&i) = same.iter().find(|&&i| image(&textures[i]) == image(&tex)) {
+        return i;
+    }
+    same.push(textures.len());
+    materials.push(mat);
+    textures.push(tex);
+    textures.len() - 1
+}
+
 fn load_ue45_map<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     source: String,
@@ -2394,9 +2453,10 @@ where
 
     for tile in &level.landscapes {
         let hm = if let Some(exp_idx) = tile.heightmap_export {
-            lp.package.exports.get(exp_idx).and_then(|e| {
-                ue45::texture::read_texture(&lp.package, e, &lp.data, lp.bulk.as_deref()).ok()
-            })
+            lp.package
+                .exports
+                .get(exp_idx)
+                .and_then(|e| lp.read_texture(e).ok())
         } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
             let loaded = if from_disk && Path::new(pkg_path).is_file() {
                 unrealizer_core::archive::LoadedPackage::open(Path::new(pkg_path)).ok()
@@ -2408,7 +2468,7 @@ where
                     export_class_name(&hp.package, e).eq_ignore_ascii_case("Texture2D")
                         && e.object_name.eq_ignore_ascii_case(obj_name)
                 })?;
-                ue45::texture::read_texture(&hp.package, exp, &hp.data, hp.bulk.as_deref()).ok()
+                hp.read_texture(exp).ok()
             })
         } else {
             None
@@ -2427,14 +2487,7 @@ where
     }
 
     const MAX_VIEWER_MAP_VERTS: usize = 4_000_000;
-    #[derive(Hash, PartialEq, Eq)]
-    struct MapSlotKey {
-        name: String,
-        base_map: Option<String>,
-        tint: [u32; 4],
-        blend: u8,
-    }
-    let mut slot_dedup: HashMap<MapSlotKey, usize> = HashMap::new();
+    let mut slot_dedup = HashMap::new();
     let mut mesh_cache: HashMap<(String, String), Option<IrSkeletalMesh>> = HashMap::new();
     for p in &level.placements {
         if p.actor.hidden {
@@ -2509,19 +2562,13 @@ where
                 }
                 let mut slot_remap = Vec::with_capacity(res.materials.len());
                 for (mat, dtex) in res.materials.into_iter().zip(res.diffuse_textures) {
-                    let skey = MapSlotKey {
-                        name: mat.name.clone(),
-                        base_map: mat.base_color_map.clone(),
-                        tint: mat.base_color_tint.map(f32::to_bits),
-                        blend: mat.blend_mode as u8,
-                    };
-                    let global_idx = *slot_dedup.entry(skey).or_insert_with(|| {
-                        let idx = merged_textures.len();
-                        merged_materials.push(mat);
-                        merged_textures.push(dtex);
-                        idx
-                    });
-                    slot_remap.push(global_idx);
+                    slot_remap.push(map_slot(
+                        &mut slot_dedup,
+                        &mut merged_materials,
+                        &mut merged_textures,
+                        mat,
+                        dtex,
+                    ));
                 }
                 for s in &mut m.sections {
                     let local = usize::try_from(s.material_index).unwrap_or(0);
@@ -2569,6 +2616,25 @@ where
     Ok(view)
 }
 
+fn loose_ue45_anims<'a>(
+    root: Option<&'a Path>,
+    mut search: impl FnMut(&Path, &unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence>
+        + 'a,
+) -> impl FnMut(&unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence> + 'a {
+    move |skeleton| root.map_or_else(Vec::new, |dir| search(dir, skeleton))
+}
+
+fn content_animations(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    root: &Path,
+    skeleton: &unrealizer_core::ir::IrSkeleton,
+) -> Vec<unrealizer_core::ir::IrAnimSequence> {
+    use unrealizer_core::convert::character::{load_ue45_content_animations, UE45_AUTO_ANIMATIONS};
+    let name = object.map(|o| o.name.as_str());
+    load_ue45_content_animations(lp, name, root, skeleton, None, UE45_AUTO_ANIMATIONS).0
+}
+
 /// A cooked UE4/UE5 static or skeletal mesh (the named export, else the
 /// first mesh). Unversioned files need UNREALIZER_UE_VERSION (and
 /// UNREALIZER_USMAP for unversioned properties).
@@ -2584,18 +2650,10 @@ fn load_ue45(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("content"))
     });
-    use unrealizer_core::convert::character::{
-        load_ue45_content_animations, open_relative_content_package, UE45_AUTO_ANIMATIONS,
-    };
-    // A loose mesh brings the first animations its Content folder holds for
-    // its skeleton.
-    let mut anims = |skeleton: &unrealizer_core::ir::IrSkeleton| match content_root {
-        Some(root) => {
-            let name = object.map(|o| o.name.as_str());
-            load_ue45_content_animations(&lp, name, root, skeleton, None, UE45_AUTO_ANIMATIONS).0
-        }
-        None => Vec::new(),
-    };
+    use unrealizer_core::convert::character::open_relative_content_package;
+    let mut anims = loose_ue45_anims(content_root, |root, skeleton| {
+        content_animations(&lp, object, root, skeleton)
+    });
     load_ue45_loaded_animated(
         &lp,
         object,
@@ -2660,7 +2718,7 @@ pub(crate) fn missing_material_packages(
     let Ok((pkg, _)) = Package::open(path) else {
         return (None, Vec::new());
     };
-    let game = unrealizer_core::games::game_for_package_version(pkg.header.version);
+    let game = unrealizer_core::games::package_game(path);
     let found: Vec<String> = imported_texture_packages(path, &pkg)
         .iter()
         .filter_map(|p| p.file_stem())
@@ -2802,6 +2860,11 @@ fn append_mesh(
         dst.vertices.push(v);
     }
     dst.indices.extend(src.indices.iter().map(|i| i + base));
+    if xf.determinant() < 0.0 {
+        for tri in dst.indices[first as usize..].as_chunks_mut::<3>().0 {
+            tri.swap(1, 2);
+        }
+    }
     if src.sections.is_empty() {
         dst.sections.push(unrealizer_core::ir::IrMeshSection {
             material_index: 0,
@@ -2854,6 +2917,7 @@ fn list_unreal_resource(path: &Path) -> anyhow::Result<PackageListing> {
         .map(|r| PackageEntry {
             name: r.name.clone(),
             class: type_name(r.type_id).to_string(),
+            export_index: None,
         })
         .collect();
     viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
@@ -2991,6 +3055,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 emissive_map: m
                     .emissive_texture()
                     .and_then(|t| image_of(t.texture().source().index())),
+                single_sided: !m.double_sided(),
                 ..Default::default()
             };
             ViewMaterial {
@@ -3032,7 +3097,9 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        world.insert(node.index(), m);
+        if world.insert(node.index(), m).is_some() {
+            bail!("glTF node hierarchy is cyclic or shared");
+        }
         for child in node.children() {
             parent_of.insert(child.index(), node.index());
             stack.push((child, m));
@@ -3047,6 +3114,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         kind: AssetKind::Gltf,
         game: None,
         source: format!("glTF · {}", file_label(path)),
+        meters_per_unit: 0.01,
         positions: Vec::new(),
         normals: Vec::new(),
         uvs: Vec::new(),
@@ -3067,52 +3135,134 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         morph_target_count: 0,
         skin: None,
     };
-    let primary_skin = doc.skins().next();
-    let primary_skin_idx = primary_skin.as_ref().map(|s| s.index());
-    let joint_slot: HashMap<usize, usize> = primary_skin
-        .as_ref()
-        .map(|s| {
-            s.joints()
-                .enumerate()
-                .map(|(i, j)| (j.index(), i))
-                .collect()
-        })
-        .unwrap_or_default();
-    let joint_count = joint_slot.len();
+    let nodes: Vec<_> = doc.nodes().collect();
+    // The skins drawn in this scene.
+    let mut skins: Vec<gltf::Skin> = Vec::new();
+    for node in &nodes {
+        if !world.contains_key(&node.index()) || node.mesh().is_none() {
+            continue;
+        }
+        if let Some(skin) = node.skin() {
+            if !skins.iter().any(|s| s.index() == skin.index()) {
+                skins.push(skin);
+            }
+        }
+    }
+    if skins.is_empty() {
+        skins.extend(doc.skins().next());
+    }
+    let all_joints: HashSet<usize> = skins
+        .iter()
+        .flat_map(|s| s.joints().map(|j| j.index()))
+        .collect();
+    let is_top = |mut i: usize| loop {
+        let Some(&p) = parent_of.get(&i) else {
+            break true;
+        };
+        if all_joints.contains(&p) {
+            break false;
+        }
+        i = p;
+    };
+    let above = |i: usize| {
+        parent_of
+            .get(&i)
+            .and_then(|p| world.get(p))
+            .copied()
+            .unwrap_or(Mat4::IDENTITY)
+    };
     // Joints inherit the transform of their non-joint ancestors (an armature
     // object's tilt, or Unrealizer's UE2 RotOrigin tilt on the mesh node);
     // glTF draws the skinned mesh with it, so the bind pose takes it too.
-    let skin_root = primary_skin
-        .as_ref()
-        .and_then(|s| {
-            s.joints().find(|j| {
-                !parent_of
-                    .get(&j.index())
-                    .is_some_and(|p| joint_slot.contains_key(p))
-            })
+    let roots: Vec<Mat4> = skins
+        .iter()
+        .map(|s| {
+            let top = s.joints().map(|j| j.index()).find(|&j| is_top(j));
+            top.map_or(Mat4::IDENTITY, above)
         })
-        .and_then(|j| parent_of.get(&j.index()))
-        .and_then(|p| world.get(p).copied())
-        .unwrap_or(Mat4::IDENTITY);
+        .collect();
+    let first_root = roots.first().copied().unwrap_or(Mat4::IDENTITY);
+    let shared_root = all_joints
+        .iter()
+        .all(|&j| !is_top(j) || above(j).abs_diff_eq(first_root, 1e-4));
+    // Rigs placed differently keep their armatures as bones instead.
+    let skin_root = if shared_root {
+        first_root
+    } else {
+        Mat4::IDENTITY
+    };
 
-    let mut needs_default_material = false;
-    let mut computed_normals = false;
-    let mut vertex_sets: HashMap<(usize, Option<usize>), (u32, u32)> = HashMap::new();
-    let mut vertex_influences: Vec<Vec<(usize, f32)>> = Vec::new();
-
-    for node in doc.nodes() {
-        let Some(mesh) = node.mesh() else { continue };
-        // Skinned meshes are drawn in bind pose: the mesh's own space placed
-        // by the joints' non-joint ancestors; rigid meshes take the node
-        // transform.
-        let xf = if node
-            .skin()
-            .is_some_and(|s| Some(s.index()) == primary_skin_idx)
-        {
-            skin_root
+    // Per skin: the bone of each of its joints, and its armature transform.
+    let mut skin_slots: HashMap<usize, (Vec<usize>, Mat4)> = HashMap::new();
+    let mut joints: Vec<gltf::Node> = Vec::new();
+    let mut inverse_bind: Vec<Mat4> = Vec::new();
+    let mut joint_slot: HashMap<usize, usize> = HashMap::new();
+    for (skin, &root) in skins.iter().zip(&roots) {
+        let reader = skin.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
+        let mut matrices: Vec<Mat4> = reader
+            .read_inverse_bind_matrices()
+            .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_default();
+        matrices.resize(skin.joints().count(), Mat4::IDENTITY);
+        let rebase = if shared_root {
+            Mat4::IDENTITY
         } else {
-            world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY)
+            root.inverse()
         };
+        let start = joints.len();
+        let mut slots = Vec::new();
+        for (joint, matrix) in skin.joints().zip(matrices) {
+            let matrix = matrix * rebase;
+            // Skins of one armature (body, head) share its bones.
+            let shared = joint_slot
+                .get(&joint.index())
+                .copied()
+                .filter(|&s| s < start && inverse_bind[s].abs_diff_eq(matrix, 1e-5));
+            slots.push(shared.unwrap_or_else(|| {
+                joint_slot.insert(joint.index(), joints.len());
+                joints.push(joint);
+                inverse_bind.push(matrix);
+                joints.len() - 1
+            }));
+        }
+        skin_slots.insert(skin.index(), (slots, root));
+    }
+    // Keep helpers between joints in the animated hierarchy.
+    for slot in 0..joints.len() {
+        let mut helpers = Vec::new();
+        let mut ancestor = parent_of.get(&joints[slot].index());
+        while let Some(&idx) = ancestor {
+            if joint_slot.contains_key(&idx) {
+                break;
+            }
+            helpers.push(idx);
+            ancestor = parent_of.get(&idx);
+        }
+        if ancestor.is_none() && shared_root {
+            continue;
+        }
+        for idx in helpers {
+            joint_slot.insert(idx, joints.len());
+            joints.push(nodes[idx].clone());
+            inverse_bind.push(Mat4::IDENTITY);
+        }
+    }
+    let joint_count = joints.len();
+    let mut needs_default_material = false;
+    let mut generated_normals = Vec::new();
+    let mut vertex_sets = HashMap::new();
+    let mut vertex_influences: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut imported_morphs: Vec<(crate::anim::GltfMorphTarget, usize, usize)> = Vec::new();
+
+    for node in &nodes {
+        let Some(&node_world) = world.get(&node.index()) else {
+            continue;
+        };
+        let Some(mesh) = node.mesh() else { continue };
+        let skin = node.skin().and_then(|s| skin_slots.get(&s.index()));
+        // Skinned meshes are drawn in bind pose, placed by the armature;
+        // rigid meshes take the node transform.
+        let xf = skin.map_or(node_world, |&(_, root)| root);
         let nxf = xf.inverse().transpose();
         for prim in mesh.primitives() {
             if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -3121,9 +3271,22 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let reader = prim.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
             // Primitives often share one vertex set (the Unrealizer exporter
             // writes one per mesh); upload each set once per node.
+            use gltf::Semantic;
+            let uv_set = prim
+                .material()
+                .pbr_metallic_roughness()
+                .base_color_texture()
+                .map_or(0, |t| t.tex_coord());
+            let accessor = |semantic| prim.get(&semantic).map(|a| a.index());
+            let normal = accessor(Semantic::Normals);
             let key = (
                 node.index(),
-                prim.get(&gltf::Semantic::Positions).map(|a| a.index()),
+                accessor(Semantic::Positions),
+                normal,
+                uv_set,
+                accessor(Semantic::TexCoords(uv_set)),
+                accessor(Semantic::Joints(0)),
+                accessor(Semantic::Weights(0)),
             );
             let base = match vertex_sets.get(&key) {
                 Some(&(base, _)) => base,
@@ -3145,20 +3308,18 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                             [n.x, n.z, n.y]
                         })),
                         None => {
-                            computed_normals = true;
-                            out.normals
-                                .extend(std::iter::repeat_n([0.0, 0.0, 1.0], count));
+                            generated_normals.push(out.normals.len()..out.normals.len() + count);
+                            out.normals.extend(std::iter::repeat_n([0.0; 3], count));
                         }
                     }
-                    match reader.read_tex_coords(0) {
+                    if out.normals.len() != out.positions.len() {
+                        bail!("glTF normal count differs from position count");
+                    }
+                    match reader.read_tex_coords(uv_set) {
                         Some(uv) => out.uvs.extend(uv.into_f32()),
                         None => out.uvs.extend(std::iter::repeat_n([0.0, 0.0], count)),
                     }
-                    if node
-                        .skin()
-                        .is_some_and(|s| Some(s.index()) == primary_skin_idx)
-                        && joint_count > 0
-                    {
+                    if let Some((slots, _)) = skin {
                         let joints_it = reader.read_joints(0).map(|j| j.into_u16());
                         let weights_it = reader.read_weights(0).map(|w| w.into_f32());
                         if let (Some(ji), Some(wi)) = (joints_it, weights_it) {
@@ -3166,8 +3327,8 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                                 let pairs: Vec<(usize, f32)> = js
                                     .into_iter()
                                     .zip(ws)
-                                    .filter(|&(j, w)| w > 0.0 && (j as usize) < joint_count)
-                                    .map(|(j, w)| (j as usize, w))
+                                    .filter(|&(j, w)| w > 0.0 && (j as usize) < slots.len())
+                                    .map(|(j, w)| (slots[j as usize], w))
                                     .collect();
                                 vertex_influences.push(pairs);
                             }
@@ -3181,10 +3342,45 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 }
             };
             let count = vertex_sets[&key].1;
+            if prim.morph_targets().count() > 0 {
+                imported_morphs.push((
+                    crate::anim::GltfMorphTarget {
+                        node_index: node.index(),
+                        mesh_index: mesh.index(),
+                        prim_index: prim.index(),
+                    },
+                    base as usize,
+                    count as usize,
+                ));
+            }
             let first_index = out.indices.len() as u32;
             match reader.read_indices() {
-                Some(idx) => out.indices.extend(idx.into_u32().map(|i| i + base)),
+                Some(idx) => {
+                    for i in idx.into_u32() {
+                        if i >= count {
+                            bail!("glTF triangle index out of bounds");
+                        }
+                        out.indices.push(i + base);
+                    }
+                }
                 None => out.indices.extend((0..count).map(|i| i + base)),
+            }
+            // A mirrored node turns its triangles inside out.
+            if xf.determinant() < 0.0 {
+                for tri in out.indices[first_index as usize..].as_chunks_mut::<3>().0 {
+                    tri.swap(1, 2);
+                }
+            }
+            if normal.is_none() {
+                // Swapping Y and Z reversed the winding, hence c before b.
+                for tri in out.indices[first_index as usize..].as_chunks::<3>().0 {
+                    let [a, b, c] = tri.map(|i| Vec3::from(out.positions[i as usize]));
+                    let face = (c - a).cross(b - a);
+                    for &i in tri {
+                        let n = &mut out.normals[i as usize];
+                        *n = (Vec3::from(*n) + face).to_array();
+                    }
+                }
             }
             let material = prim.material().index().unwrap_or_else(|| {
                 needs_default_material = true;
@@ -3198,21 +3394,24 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         }
     }
     if needs_default_material {
-        out.materials
-            .push(ViewMaterial::untextured("Default", default_material));
+        let mut material = ViewMaterial::untextured("Default", default_material);
+        material.surface.single_sided = true;
+        out.materials.push(material);
     }
     if out.positions.is_empty() {
         bail!("glTF has no triangle meshes");
     }
-    if computed_normals {
-        out.normals.clear(); // force a rebuild for the whole mesh
-        out.repair_normals();
+    for range in generated_normals {
+        for n in &mut out.normals[range] {
+            *n = Vec3::from(*n).normalize_or(Vec3::Z).to_array();
+        }
     }
 
-    if let Some(skin) = primary_skin {
+    let mut anim_indices = Vec::new();
+    if joint_count > 0 {
         let mut parents = Vec::with_capacity(joint_count);
         let mut bind_local = Vec::with_capacity(joint_count);
-        for j in skin.joints() {
+        for j in &joints {
             let parent = parent_of
                 .get(&j.index())
                 .and_then(|p| joint_slot.get(p).copied());
@@ -3226,13 +3425,6 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let (t, r, s) = j.transform().decomposed();
             bind_local.push((Vec3::from(t), safe_quat(r), Vec3::from(s)));
         }
-        let sreader = skin.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
-        let mut inverse_bind: Vec<Mat4> = sreader
-            .read_inverse_bind_matrices()
-            .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
-            .unwrap_or_else(|| vec![Mat4::IDENTITY; joint_count]);
-        inverse_bind.resize(joint_count, Mat4::IDENTITY);
-
         let mut anims = Vec::new();
         for (ai, anim) in doc.animations().enumerate() {
             let name = anim
@@ -3262,16 +3454,10 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 let entry = tracks[bone].get_or_insert_with(Default::default);
                 match outputs {
                     gltf::animation::util::ReadOutputs::Rotations(r) => {
-                        let raw: Vec<[f32; 4]> = r.into_f32().collect();
-                        let mut rots: Vec<glam::Quat> = if is_cubic {
-                            raw.as_chunks::<3>()
-                                .0
-                                .iter()
-                                .map(|c| safe_quat(c[1]))
-                                .collect()
-                        } else {
-                            raw.into_iter().map(safe_quat).collect()
-                        };
+                        let mut rots: Vec<_> = gltf_keys(&mut times, r.into_f32(), is_cubic)
+                            .into_iter()
+                            .map(safe_quat)
+                            .collect();
                         let n = times.len().min(rots.len());
                         times.truncate(n);
                         rots.truncate(n);
@@ -3283,16 +3469,10 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                         }
                     }
                     gltf::animation::util::ReadOutputs::Translations(t) => {
-                        let raw: Vec<[f32; 3]> = t.collect();
-                        let mut trans: Vec<Vec3> = if is_cubic {
-                            raw.as_chunks::<3>()
-                                .0
-                                .iter()
-                                .map(|c| Vec3::from(c[1]))
-                                .collect()
-                        } else {
-                            raw.into_iter().map(Vec3::from).collect()
-                        };
+                        let mut trans: Vec<_> = gltf_keys(&mut times, t, is_cubic)
+                            .into_iter()
+                            .map(Vec3::from)
+                            .collect();
                         let n = times.len().min(trans.len());
                         times.truncate(n);
                         trans.truncate(n);
@@ -3304,10 +3484,8 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                         }
                     }
                     gltf::animation::util::ReadOutputs::Scales(values) => {
-                        // Cubic keys store an in-tangent, value and out-tangent.
-                        let scales: Vec<Vec3> = values
-                            .skip(usize::from(is_cubic))
-                            .step_by(if is_cubic { 3 } else { 1 })
+                        let scales: Vec<Vec3> = gltf_keys(&mut times, values, is_cubic)
+                            .into_iter()
                             .take(times.len())
                             .map(|[x, y, z]| Vec3::new(x, z, y))
                             .collect();
@@ -3323,6 +3501,13 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 }
             }
             if any {
+                for (slot, node) in joints.iter().enumerate() {
+                    let source = joint_slot[&node.index()];
+                    if slot != source {
+                        tracks[slot] = tracks[source].clone();
+                    }
+                }
+                anim_indices.push(ai);
                 anims.push(crate::anim::ViewAnimation::from_raw_tracks(name, tracks));
             }
         }
@@ -3338,7 +3523,62 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             out.animation_names = sk.animations.iter().map(|a| a.name.clone()).collect();
         }
     }
+    let morph_target = imported_morphs
+        .into_iter()
+        .find(|&(_, base, count)| base == 0 && count == out.positions.len())
+        .map(|(target, _, _)| target);
+    if out.skin.is_none() && doc.animations().next().is_some() {
+        if let Some(target) = morph_target {
+            let base = world
+                .get(&target.node_index)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let prev_names = std::mem::take(&mut out.animation_names);
+            out.skin = Some(Arc::new(crate::anim::Skin::for_gltf_morph(base)));
+            if crate::anim::load_gltf_morphs(&mut out, &doc, &buffers, target, &[]).is_none() {
+                out.skin = None;
+                out.animation_names = prev_names;
+            }
+        }
+    } else if let Some(target) = morph_target {
+        crate::anim::load_gltf_morphs(&mut out, &doc, &buffers, target, &anim_indices);
+    }
     Ok(out)
+}
+
+// Viewer tracks interpolate linearly. Sample each cubic Hermite segment
+// before converting axes or normalizing quaternion values.
+fn gltf_keys<const N: usize>(
+    times: &mut Vec<f32>,
+    values: impl Iterator<Item = [f32; N]>,
+    cubic: bool,
+) -> Vec<[f32; N]> {
+    if !cubic {
+        return values.take(times.len()).collect();
+    }
+    let raw: Vec<_> = values.collect();
+    let keys = raw.as_chunks::<3>().0;
+    let mut out = Vec::new();
+    let input = std::mem::take(times);
+    for (i, (&time, key)) in input.iter().zip(keys).enumerate() {
+        times.push(time);
+        out.push(key[1]);
+        let (Some(next), Some(end)) = (keys.get(i + 1), input.get(i + 1)) else {
+            break;
+        };
+        let dt = end - time;
+        for step in 1..8 {
+            let u = step as f32 / 8.0;
+            let v = 1.0 - u;
+            times.push(time + u * dt);
+            out.push(std::array::from_fn(|c| {
+                v * v * (1.0 + 2.0 * u) * key[1][c]
+                    + u * u * (1.0 + 2.0 * v) * next[1][c]
+                    + dt * u * v * (v * key[2][c] - u * next[0][c])
+            }));
+        }
+    }
+    out
 }
 
 fn safe_quat(q: [f32; 4]) -> glam::Quat {
@@ -3354,6 +3594,29 @@ fn safe_quat(q: [f32; 4]) -> glam::Quat {
 fn gltf_image_rgba(img: gltf::image::Data, name: String) -> Option<ViewImage> {
     use gltf::image::Format;
     let pixels = match img.format {
+        Format::R16 | Format::R16G16 | Format::R16G16B16 | Format::R16G16B16A16 => {
+            let format = match img.format {
+                Format::R16 => Format::R8,
+                Format::R16G16 => Format::R8G8,
+                Format::R16G16B16 => Format::R8G8B8,
+                _ => Format::R8G8B8A8,
+            };
+            let pixels = img
+                .pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| (u16::from_ne_bytes(p) >> 8) as u8)
+                .collect();
+            return gltf_image_rgba(
+                gltf::image::Data {
+                    format,
+                    pixels,
+                    ..img
+                },
+                name,
+            );
+        }
         Format::R8G8B8A8 => img.pixels,
         Format::R8G8B8 => img
             .pixels
@@ -3389,11 +3652,108 @@ mod tests {
     }
 
     #[test]
+    fn a23_loose_ue45_resolves_clips_for_the_mesh_skeleton() {
+        use unrealizer_core::ir::{IrAnimSequence, IrBone, IrSkeletalMesh};
+        let mut mesh = IrSkeletalMesh::new("Hero");
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+        let mut resolve = loose_ue45_anims(Some(Path::new("Content")), |root, sk| {
+            assert_eq!(root, Path::new("Content"));
+            assert_eq!(sk.bones[0].name, "root");
+            vec![IrAnimSequence::new("Walk")]
+        });
+        let character = ue45_character(mesh, Some(&mut resolve));
+        let view = from_character(&character, AssetKind::Character, String::new(), &[]);
+        assert_eq!(view.animation_names, ["Walk"]);
+    }
+
+    #[test]
+    fn a23_ecamesh_takes_priority_over_media() {
+        assert_eq!(
+            ["Texture", "ecaMesh", "Texture"]
+                .into_iter()
+                .find(|c| is_mesh_or_map_class(c)),
+            Some("ecaMesh")
+        );
+    }
+
+    #[test]
+    fn a23_linear_maps_reach_the_ps2_decoder() {
+        let dir = std::env::temp_dir().join(format!("linear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("truncated.lin");
+        std::fs::write(&path, 0x1611_fce0u32.to_le_bytes()).unwrap();
+        let err = load_asset(&path, None).err().unwrap();
+        assert_eq!(err.to_string(), "failed to load PS2 linear-load map");
+        assert_eq!(err.to_string(), load(&path, None).unwrap_err().to_string());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a23_mirrored_placements_keep_winding() {
+        use unrealizer_core::ir::{IrSkeletalMesh, IrVertex};
+        let mut src = IrSkeletalMesh::new("tri");
+        src.vertices = [Vec3::ZERO, Vec3::X, Vec3::Y]
+            .map(|p| IrVertex::new(p.to_array(), [0.; 2]))
+            .into();
+        src.indices = vec![0, 1, 2];
+        let mut dst = IrSkeletalMesh::new("map");
+        append_mesh(&mut dst, &src, Mat4::IDENTITY);
+        append_mesh(&mut dst, &src, Mat4::from_scale(Vec3::new(-1., 1., 1.)));
+        assert_eq!(dst.indices, [0, 1, 2, 3, 5, 4]);
+    }
+
+    fn pixel(rgba: [u8; 4]) -> unrealizer_core::ir::IrTexture {
+        let mut tex = unrealizer_core::ir::IrTexture::new("T_Wall");
+        tex.push_mip(unrealizer_core::ir::IrTextureMip::new(1, 1, rgba.to_vec()).unwrap())
+            .unwrap();
+        tex
+    }
+
+    #[test]
+    fn a23_map_slots_distinguish_images_and_surface_settings() {
+        let mut mat = unrealizer_core::ir::material::IrMaterial::new("M_Wall");
+        let red = pixel([255, 0, 0, 255]);
+        let blue = pixel([0, 0, 255, 255]);
+        let (mut dedup, mut mats, mut texs) = Default::default();
+        let mut slot = |mat: &unrealizer_core::ir::material::IrMaterial, tex: &_| {
+            map_slot(
+                &mut dedup,
+                &mut mats,
+                &mut texs,
+                mat.clone(),
+                Some(Clone::clone(tex)),
+            )
+        };
+        assert_eq!(slot(&mat, &red), 0);
+        assert_eq!(slot(&mat, &red), 0);
+        assert_eq!(slot(&mat, &blue), 1);
+        mat.metallic = 0.42;
+        assert_eq!(slot(&mat, &red), 2);
+    }
+
+    #[test]
+    fn a23_ue3_slot_keeps_normal_and_glow() {
+        let res = unrealizer_core::convert::map::ResolvedUe3Material {
+            material: unrealizer_core::ir::material::IrMaterial::new("Wall"),
+            diffuse: Some(pixel([1, 2, 3, 255])),
+            normal: Some(pixel([128, 80, 250, 255])),
+            emissive: Some(pixel([30, 40, 50, 255])),
+            tex_label: None,
+            summary: String::new(),
+        };
+        let mat = ue3_slot_material("Wall", res).material;
+        assert_eq!(mat.texture.unwrap().pixels, [1, 2, 3, 255]);
+        assert_eq!(mat.normal_map.unwrap().pixels[1], 175);
+        assert_eq!(mat.surface.emissive_map.unwrap().pixels, [30, 40, 50, 255]);
+    }
+
+    #[test]
     fn level_rows_select_the_map_but_mesh_rows_do_not() {
         let selects = |name: &str, class: &str| {
             selects_map(Some(&PackageEntry {
                 name: name.into(),
                 class: class.into(),
+                export_index: None,
             }))
         };
         assert!(selects_map(None));
@@ -3436,6 +3796,31 @@ mod tests {
     }
 
     #[test]
+    fn every_row_of_one_name_opens_its_own_object() {
+        use unrealizer_core::codecs::audio::write_pcm_wav;
+        use unrealizer_core::convert::write::uax::{write_uax, UaxSound, UaxTarget};
+        let wavs = [10, 200].map(|v| write_pcm_wav(1, 11025, 8, &[v; 8]));
+        let sounds = [("BoomA", &wavs[0]), ("BoomB", &wavs[1])].map(|(name, wav)| UaxSound {
+            name,
+            wav: wav.as_slice(),
+        });
+        let mut data = write_uax(UaxTarget::Ut99, None, &sounds).unwrap();
+        // Give both the same name, as groups allow.
+        let at = data.windows(5).position(|w| w == b"BoomB").unwrap();
+        data[at + 4] = b'A';
+        let path = std::env::temp_dir().join(format!("twins-{}.uax", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let rows = list_package(&path).unwrap().viewable;
+        assert_eq!(rows.len(), 2);
+        let played = rows.iter().map(|row| match load_asset(&path, Some(row)) {
+            Ok(LoadedAsset::Audio(a)) => a.bytes,
+            other => panic!("expected a sound, got {other:?}"),
+        });
+        assert_eq!(played.collect::<Vec<_>>(), wavs);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn package_family_comes_from_the_header_not_the_extension() {
         // DM-Praxis.unr is an Unreal Championship 2 map; `.unr` alone says UT99.
         let Some(praxis) = asset("DM-Praxis.unr") else {
@@ -3455,6 +3840,280 @@ mod tests {
         let err = list_archive(&tmp).unwrap_err();
         let _ = std::fs::remove_file(&tmp);
         assert!(!err.to_string().is_empty());
+    }
+
+    use serde_json::{json, Value};
+
+    // One triangle, with optional attributes and animation keys.
+    fn triangle() -> Value {
+        json!({
+            "nodes": [{"mesh":0}], "scenes":[{"nodes":[0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+        })
+    }
+
+    fn import_fixture(mut doc: Value) -> anyhow::Result<ViewMesh> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gltf-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let mut bin = Vec::new();
+        let mut views = vec![];
+        let mut accessors = vec![];
+        let mut push = |kind: &str, count: usize, bytes: Vec<u8>, component: u32| {
+            accessors.push(json!({"bufferView":views.len(),"componentType":component,"type":kind,"count":count}));
+            views.push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":bytes.len()}));
+            bin.extend(bytes);
+        };
+        let floats = |data: &[f32]| data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        push(
+            "VEC3",
+            3,
+            floats(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]),
+            5126,
+        );
+        push("VEC3", 3, floats(&[1., 0., 0.].repeat(3)), 5126);
+        push("VEC2", 3, floats(&[0., 0., 1., 0., 0., 1.]), 5126);
+        push("VEC4", 3, vec![0; 12], 5121);
+        push("VEC4", 3, floats(&[1., 0., 0., 0.].repeat(3)), 5126);
+        push("SCALAR", 2, floats(&[0., 1.]), 5126);
+        push("VEC3", 2, floats(&[0., 0., 0., 2., 0., 0.]), 5126);
+        let mut cubic = [0.; 18];
+        cubic[6] = 4.;
+        push("VEC3", 6, floats(&cubic), 5126);
+        accessors[0]["min"] = json!([0, 0, 0]);
+        accessors[0]["max"] = json!([1, 1, 0]);
+        doc["asset"] = json!({"version":"2.0"});
+        doc["buffers"] = json!([{"uri":"mesh.bin","byteLength":bin.len()}]);
+        doc["bufferViews"] = views.into();
+        doc["accessors"] = accessors.into();
+        std::fs::write(dir.join("mesh.bin"), bin)?;
+        std::fs::write(dir.join("scene.gltf"), doc.to_string())?;
+        if doc.get("images").is_some() {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])).save(dir.join("base.png"))?;
+        }
+        let result = load_gltf(&dir.join("scene.gltf"));
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn a23_gltf_rejects_cycles() {
+        for nodes in [
+            json!([{"children":[0]}]),
+            json!([{"children":[1]},{"children":[0]}]),
+        ] {
+            let mut doc = triangle();
+            doc["nodes"] = nodes;
+            assert!(import_fixture(doc)
+                .unwrap_err()
+                .to_string()
+                .contains("cyclic"));
+        }
+    }
+
+    #[test]
+    fn a23_gltf_only_loads_the_selected_scene() {
+        let mut doc = triangle();
+        doc["nodes"] = json!([{"mesh":0},{"mesh":0,"translation":[2,0,0]}]);
+        doc["scenes"] = json!([{"nodes":[0]},{"nodes":[1]}]);
+        doc["scene"] = json!(1);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.positions[0], [200., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_keeps_distinct_vertex_attributes() {
+        let mut doc = triangle();
+        doc["meshes"][0]["primitives"] = json!([
+            {"attributes":{"POSITION":0}}, {"attributes":{"POSITION":0,"TEXCOORD_0":2}},
+            {"attributes":{"POSITION":0,"TEXCOORD_0":2}}
+        ]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2, 3, 4, 5, 3, 4, 5]);
+        assert_eq!(mesh.uvs[1], [0., 0.]);
+        assert_eq!(mesh.uvs[4], [1., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_uses_base_color_uv_set() {
+        let mut doc = triangle();
+        doc["images"] = json!([{"uri":"base.png"}]);
+        doc["textures"] = json!([{"source":0}]);
+        doc["materials"] =
+            json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}}]);
+        doc["meshes"][0]["primitives"] =
+            json!([{"attributes":{"POSITION":0,"TEXCOORD_1":2},"material":0}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+    }
+
+    #[test]
+    fn a23_gltf_generates_only_missing_normals() {
+        let mut doc = triangle();
+        doc["nodes"] = json!([{"mesh":0},{"mesh":0,"scale":[-1,1,1]}]);
+        doc["scenes"] = json!([{"nodes":[0,1]}]);
+        doc["meshes"][0]["primitives"] = json!([
+            {"attributes":{"POSITION":0,"NORMAL":1}}, {"attributes":{"POSITION":0}}
+        ]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.normals[0], Vec3::X.to_array());
+        assert_eq!(mesh.normals[3], Vec3::Y.to_array());
+        assert_eq!(mesh.normals[6], Vec3::NEG_X.to_array());
+        assert_eq!(mesh.normals[9], Vec3::Y.to_array());
+        // The mirrored node's triangles stay wound like the others.
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| Vec3::from(mesh.positions[i as usize]));
+            assert!((c - a).cross(b - a).y > 0.0);
+        }
+    }
+
+    #[test]
+    fn a23_gltf_preserves_material_sidedness() {
+        let mut doc = triangle();
+        doc["materials"] = json!([{"doubleSided":false},{"doubleSided":true}]);
+        doc["meshes"][0]["primitives"] = json!([
+            {"attributes":{"POSITION":0},"material":0},
+            {"attributes":{"POSITION":0},"material":1},
+            {"attributes":{"POSITION":0}}
+        ]);
+        let mut scene = crate::Scene::default();
+        scene.set_single(import_fixture(doc).unwrap());
+        let dir = std::env::temp_dir().join(format!("sided-{}", std::process::id()));
+        let saved = crate::export::export_scene_gltf(&scene, &dir, None).unwrap();
+        let result: Value =
+            serde_json::from_slice(&std::fs::read(saved.gltf_path).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let materials = &result["materials"];
+        assert_eq!(materials[0]["doubleSided"], false);
+        assert_eq!(materials[1]["doubleSided"], true);
+        assert_eq!(materials[2]["doubleSided"], false);
+    }
+
+    #[test]
+    fn a23_gltf_converts_16_bit_samples() {
+        use gltf::image::{Data, Format::*};
+        for (format, channels, expected) in [
+            (R16, 1, [255, 255, 255, 255]),
+            (R16G16, 2, [255, 255, 255, 128]),
+            (R16G16B16, 3, [255, 128, 0, 255]),
+            (R16G16B16A16, 4, [255, 128, 0, 64]),
+        ] {
+            let pixels = [65535u16, 32768, 0, 16384]
+                .into_iter()
+                .take(channels)
+                .flat_map(u16::to_ne_bytes)
+                .collect();
+            let data = Data {
+                pixels,
+                format,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                gltf_image_rgba(data, "image".into()).unwrap().pixels,
+                expected
+            );
+        }
+    }
+
+    fn rigged_triangle() -> Value {
+        let mut doc = triangle();
+        doc["meshes"][0]["primitives"][0]["attributes"] =
+            json!({"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4});
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{}]);
+        doc["scenes"] = json!([{"nodes":[0,1]}]);
+        doc["skins"] = json!([{"joints":[1]}]);
+        doc["animations"] = json!([{"samplers":[{"input":5,"output":6}],
+            "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]);
+        doc
+    }
+
+    fn posed(mesh: &ViewMesh, time: f32) -> crate::anim::Pose {
+        let skin = mesh.skin.as_ref().unwrap();
+        skin.pose(&skin.animations[0], time, &mesh.positions, &mesh.normals)
+    }
+
+    #[test]
+    fn a23_gltf_poses_each_skin_independently() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{},{"mesh":0,"skin":1},{}]);
+        doc["scenes"] = json!([{"nodes":[0,1,2,3]}]);
+        doc["skins"] = json!([{"joints":[1]},{"joints":[3]}]);
+        doc["animations"][0]["channels"][0]["target"]["node"] = json!(3);
+        let mesh = import_fixture(doc).unwrap();
+        let pose = posed(&mesh, 1.);
+        assert_eq!(pose.positions[0], [0.; 3]);
+        assert_eq!(pose.positions[3], [200., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_skins_of_one_armature_share_bones() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{},{"mesh":0,"skin":1}]);
+        doc["scenes"] = json!([{"nodes":[0,1,2]}]);
+        doc["skins"] = json!([{"joints":[1]},{"joints":[1]}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.bones.len(), 1);
+        let pose = posed(&mesh, 1.);
+        assert_eq!(pose.positions[0], [200., 0., 0.]);
+        assert_eq!(pose.positions[3], [200., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_places_rigs_under_their_own_armatures() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{},{"mesh":0,"skin":1},
+            {"translation":[0,0,3],"children":[4]},{}]);
+        doc["scenes"] = json!([{"nodes":[0,1,2,3]}]);
+        doc["skins"] = json!([{"joints":[1]},{"joints":[4]}]);
+        let mesh = import_fixture(doc).unwrap();
+        let pose = posed(&mesh, 0.);
+        assert_eq!(mesh.positions[3], [0., 300., 0.]);
+        assert_eq!(pose.positions[0], [0.; 3]);
+        assert_eq!(pose.positions[3], [0., 300., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_keeps_helpers_between_joints() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{"children":[2]},
+            {"translation":[1,0,0],"children":[3]},{}]);
+        doc["skins"] = json!([{"joints":[3,1]}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.bones[0].parent, Some(2));
+        assert_eq!(posed(&mesh, 1.).positions[0], [300., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_default_pose_survives_reset() {
+        let mut doc = rigged_triangle();
+        doc["nodes"][1] = json!({"translation":[1,0,0]});
+        doc["animations"] = json!([]);
+        let mut scene = crate::Scene::default();
+        scene.set_single(import_fixture(doc).unwrap());
+        for _ in 0..2 {
+            let model = &scene.models()[0];
+            let pose = model.pose.as_ref().unwrap();
+            assert_eq!(model.mesh.positions[0], [0.; 3]);
+            assert_eq!(pose.positions[0], [100., 0., 0.]);
+            assert_eq!(pose.bones[0], Vec3::X * 100.);
+            scene.set_pose(0, None);
+        }
+    }
+
+    #[test]
+    fn a23_gltf_samples_cubic_tangents() {
+        let mut doc = rigged_triangle();
+        doc["animations"][0]["samplers"][0] =
+            json!({"input":5,"output":7,"interpolation":"CUBICSPLINE"});
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(posed(&mesh, 0.5).positions[0], [50., 0., 0.]);
     }
 
     #[test]
@@ -3686,6 +4345,7 @@ mod tests {
         let entry = |name: &str| PackageEntry {
             name: name.into(),
             class: "Mesh".into(),
+            export_index: None,
         };
         assert_eq!(load(&all, Some(&entry("lamp1"))).unwrap().name, "lamp1");
         let err = format!("{:#}", load(&all, None).unwrap_err());
@@ -3792,5 +4452,336 @@ mod tests {
             assert!(is_texture_class(cls), "{cls}");
             assert!(VIEWABLE_CLASSES.contains(&cls), "{cls}");
         }
+    }
+
+    #[test]
+    fn load_gltf_loads_unskinned_morph_only_animation() {
+        use base64::Engine as _;
+        // 3 vertices (triangle), 1 morph target shifting vertex 0 by +2.0 Y (=> +200 Z in UE).
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend(f.to_le_bytes());
+        }
+        let delta_off = bin.len();
+        for f in [0.0f32, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            bin.extend(f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend(i.to_le_bytes());
+        }
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let time_off = bin.len();
+        for f in [0.0f32, 0.1] {
+            bin.extend(f.to_le_bytes());
+        }
+        let weight_off = bin.len();
+        for f in [0.0f32, 1.0] {
+            bin.extend(f.to_le_bytes());
+        }
+        let uri = format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bin)
+        );
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": uri, "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": delta_off, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": time_off, "byteLength": 8 },
+                { "buffer": 0, "byteOffset": weight_off, "byteLength": 8 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 2, 0] },
+                { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [0.1] },
+                { "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1] }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 2, "targets": [{ "POSITION": 1 }] }] }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0,
+            "animations": [{
+                "name": "Wave",
+                "samplers": [{ "input": 3, "output": 4, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "weights" } }]
+            }]
+        });
+        let dir =
+            std::env::temp_dir().join(format!("gltf-morph-only-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("morph.gltf");
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let view = load_gltf(&path).unwrap();
+        assert_eq!(view.animation_names, ["Wave"]);
+        let skin = view
+            .skin
+            .as_ref()
+            .expect("unskinned morph gets identity skin");
+        let posed = skin.pose(&skin.animations[0], 0.1, &view.positions, &view.normals);
+        assert!(
+            (posed.positions[0][2] - 200.0).abs() < 1e-2,
+            "{:?}",
+            posed.positions[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_gltf_preserves_lossless_skeletal_and_morph_animation() {
+        use unrealizer_core::export::gltf::export_character_glb_with_scale;
+        use unrealizer_core::ir::scale::ExportScaleMode;
+        use unrealizer_core::ir::{
+            IrAnimSequence, IrBone, IrBoneTrack, IrCharacter, IrInfluence, IrMeshSection,
+            IrMorphSequence, IrMorphTarget, IrVertex,
+        };
+        let mut ch = IrCharacter::new("lossless");
+        ch.skeleton.bones.push(IrBone::new("root", -1));
+        let mut v = IrVertex::new([0.0, 0.0, 10.0], [0.0, 0.0]);
+        v.influences = vec![IrInfluence {
+            bone: 0,
+            weight: 1.0,
+        }];
+        ch.mesh.vertices.push(v);
+        ch.mesh.indices = vec![0, 0, 0];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let mut up = IrMorphTarget::new("up");
+        up.position_deltas = vec![[0.0, 0.0, 4.0]];
+        ch.mesh.morph_targets.push(up);
+        ch.mesh.morph_sequences.push(IrMorphSequence {
+            name: "Jump".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 10.0,
+        });
+        let mut seq = IrAnimSequence::new("Jump");
+        let mut track = IrBoneTrack::new(0);
+        track.times = vec![0.0, 0.1];
+        track.rotations = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+        track.translations = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 20.0]];
+        seq.tracks.push(track);
+        ch.animations.push(seq);
+        let glb = export_character_glb_with_scale(&ch, ExportScaleMode::RawUu).unwrap();
+        let dir = std::env::temp_dir().join(format!("gltf-lossless-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lossless.glb");
+        std::fs::write(&path, glb).unwrap();
+        let view = load_gltf(&path).unwrap();
+        assert_eq!(view.animation_names, ["Jump"]);
+        let skin = view.skin.as_ref().unwrap();
+        assert_eq!(skin.animations.len(), 1);
+        let posed = skin.pose(&skin.animations[0], 0.1, &view.positions, &view.normals);
+        // Base z=10, bone moves +20, morph target adds +4 => z=34.
+        assert!(
+            (posed.positions[0][2] - 34.0).abs() < 1e-2,
+            "{:?}",
+            posed.positions[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_audio_file_asset_prepares_playback_wav_off_ui_thread() {
+        use unrealizer_core::codecs::audio::{parse_wav, write_pcm_wav};
+        let dir = std::env::temp_dir().join(format!("audio-prep-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // PCM WAV needs no duplicate playback buffer.
+        let pcm = write_pcm_wav(1, 8000, 16, &[0, 0, 10, 0]);
+        let pcm_path = dir.join("pcm.wav");
+        std::fs::write(&pcm_path, &pcm).unwrap();
+        let LoadedAsset::Audio(pcm_view) = load_audio_file_asset(&pcm_path, "wav").unwrap() else {
+            panic!("expected audio");
+        };
+        assert!(pcm_view.playback_wav.is_none());
+
+        // MS-ADPCM WAV is decoded once on the loader thread while preserving original bytes.
+        let mut adpcm = write_pcm_wav(1, 8000, 4, &[0u8; 8]);
+        adpcm[20..22].copy_from_slice(&2u16.to_le_bytes()); // WAVE_FORMAT_MS_ADPCM
+        adpcm[28..32].copy_from_slice(&16000u32.to_le_bytes());
+        adpcm[32..34].copy_from_slice(&8u16.to_le_bytes());
+        let mut extra = vec![0u8, 0];
+        extra.extend(4u16.to_le_bytes());
+        extra.extend(7u16.to_le_bytes());
+        for (a, b) in [
+            (256i16, 0i16),
+            (512, -256),
+            (0, 0),
+            (192, 64),
+            (240, 0),
+            (460, -208),
+            (392, -232),
+        ] {
+            extra.extend(a.to_le_bytes());
+            extra.extend(b.to_le_bytes());
+        }
+        extra[0] = (extra.len() - 2) as u8;
+        adpcm[16..20].copy_from_slice(&(16 + extra.len() as u32).to_le_bytes());
+        adpcm.splice(36..36, extra);
+        let riff_size = adpcm.len() as u32 - 8;
+        adpcm[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        let adpcm_path = dir.join("adpcm.wav");
+        std::fs::write(&adpcm_path, &adpcm).unwrap();
+        let LoadedAsset::Audio(adpcm_view) = load_audio_file_asset(&adpcm_path, "wav").unwrap()
+        else {
+            panic!("expected audio");
+        };
+        assert_eq!(adpcm_view.bytes, adpcm);
+        let prepared = adpcm_view
+            .playback_wav
+            .as_deref()
+            .expect("loader must pre-decode non-PCM WAV");
+        assert_eq!(parse_wav(prepared).unwrap().format_tag, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_ue45_asset_from_loaded_prefers_export_index_on_duplicate_names() {
+        use unrealizer_core::archive::LoadedPackage;
+        use unrealizer_core::package::fixtures::minimal_ue4_5_package;
+        use unrealizer_core::package::{ExportEntry, ObjectRef};
+        let bytes = minimal_ue4_5_package(-7, 522, 0, "SoundWave", "Dup");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let mut second = pkg.exports[0].clone();
+        second.outer = ObjectRef::Export(99);
+        second.object_name = "Dup".into();
+        // Make export 0 fail with negative offset so choosing index 1 produces a distinct error.
+        pkg.exports[0].serial_offset = -1;
+        pkg.exports[0].serial_size = 10;
+        let mut third: ExportEntry = second;
+        third.serial_offset = 0;
+        third.serial_size = 10;
+        pkg.exports.push(third);
+        let lp = LoadedPackage {
+            path: "Dup.uasset".into(),
+            package: pkg,
+            data: bytes,
+            bulk: None,
+            optional: None,
+            legacy_offset_delta: 0,
+            zen: false,
+            slot_materials: Vec::new(),
+        };
+        let entry0 = PackageEntry {
+            name: "Dup".into(),
+            class: "SoundWave".into(),
+            export_index: Some(0),
+        };
+        let err0 = load_ue45_asset_from_loaded(
+            &lp,
+            Some(&entry0),
+            "Dup.uasset".into(),
+            None,
+            None,
+            |_| Err(unrealizer_core::error::ParseError::MissingExport { name: "x".into() }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err0.contains("negative serial offset"), "err0: {err0}");
+        let entry1 = PackageEntry {
+            name: "Dup".into(),
+            class: "SoundWave".into(),
+            export_index: Some(1),
+        };
+        let err1 = load_ue45_asset_from_loaded(
+            &lp,
+            Some(&entry1),
+            "Dup.uasset".into(),
+            None,
+            None,
+            |_| Err(unrealizer_core::error::ParseError::MissingExport { name: "x".into() }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err1.contains("negative serial offset"), "err1: {err1}");
+    }
+
+    #[test]
+    fn load_gltf_ignores_morph_mesh_outside_default_scene() {
+        use unrealizer_core::ir::{
+            ExportScaleMode, IrCharacter, IrMeshSection, IrMorphSequence, IrMorphTarget, IrVertex,
+        };
+        let mut ch = IrCharacter::new("morph");
+        ch.mesh.vertices = vec![
+            IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+            IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let mut up = IrMorphTarget::new("up");
+        up.position_deltas = vec![[0.0, 0.0, 4.0]; 3];
+        ch.mesh.morph_targets.push(up);
+        ch.mesh.morph_sequences.push(IrMorphSequence {
+            name: "Blink".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 10.0,
+        });
+        let glb = unrealizer_core::export::gltf::export_character_glb_with_scale(
+            &ch,
+            ExportScaleMode::RawUu,
+        )
+        .unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let mut json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let bin = &glb[20 + json_len + 8..];
+
+        // Node 0 stays outside the default scene with morph targets; node 1 is the
+        // visible non-morph mesh with the exact same vertex count.
+        let mut plain_prim = json["meshes"][0]["primitives"][0].clone();
+        plain_prim.as_object_mut().unwrap().remove("targets");
+        json["meshes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "Visible",
+                "primitives": [plain_prim]
+            }));
+        json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "Visible",
+                "mesh": 1
+            }));
+        json["scenes"][0]["nodes"] = serde_json::json!([1]);
+
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut rebuilt = Vec::with_capacity(total);
+        rebuilt.extend_from_slice(b"glTF");
+        rebuilt.extend_from_slice(&2u32.to_le_bytes());
+        rebuilt.extend_from_slice(&(total as u32).to_le_bytes());
+        rebuilt.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(b"JSON");
+        rebuilt.extend_from_slice(&json_bytes);
+        rebuilt.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(b"BIN\0");
+        rebuilt.extend_from_slice(bin);
+
+        let dir = std::env::temp_dir().join(format!("gltf-morph-scene-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.glb");
+        std::fs::write(&path, rebuilt).unwrap();
+        let mesh = load_gltf(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mesh.morph_target_count, 0);
+        assert!(mesh.skin.is_none());
     }
 }

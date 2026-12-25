@@ -7,14 +7,15 @@
 //! `(x, z, y) * 0.01` (cm to m) and rotations to `(-x, -z, -y, w)` uniformly
 //! for all bones, animation tracks and sockets.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
 use super::anim_resample::{oversample_rotation_track, MAX_ROTATION_STEP_RAD};
 use super::curve_resample::{resample_float_curve, sample_float_curve};
 use crate::error::Result;
-use crate::ir::animation::is_identity_scale;
+use crate::ir::animation::{is_identity_scale, IrBoneTrack};
 use crate::ir::closure::CharacterClosure;
 use crate::ir::material::{BlendMode, IrMaterial};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
@@ -35,7 +36,8 @@ thread_local! {
     static DEFAULT_SCALE: std::cell::Cell<ExportScaleMode> = const { std::cell::Cell::new(ExportScaleMode::Physical) };
 }
 
-fn default_scale_mode() -> ExportScaleMode {
+/// The scale selected by the current `with_default_scale` scope.
+pub fn default_scale_mode() -> ExportScaleMode {
     DEFAULT_SCALE.get()
 }
 
@@ -50,6 +52,35 @@ pub fn with_default_scale<T>(mode: ExportScaleMode, write: impl FnOnce() -> T) -
     }
     let _restore = Restore(DEFAULT_SCALE.replace(mode));
     write()
+}
+
+/// `track` without the keys glTF forbids: times must be finite, not negative
+/// and strictly rising. Repeated or damaged keys must not cost the whole export.
+fn rising_keys(track: &IrBoneTrack) -> Cow<'_, IrBoneTrack> {
+    let mut last = None;
+    let keep: Vec<usize> = (0..track.times.len())
+        .filter(|&i| {
+            let t = track.times[i];
+            let ok = t.is_finite() && t >= 0.0 && last.is_none_or(|l| t > l);
+            if ok {
+                last = Some(t);
+            }
+            ok
+        })
+        .collect();
+    if keep.len() == track.times.len() {
+        return Cow::Borrowed(track);
+    }
+    fn pick<T: Copy>(keys: &[T], keep: &[usize]) -> Vec<T> {
+        keep.iter().filter_map(|&i| keys.get(i).copied()).collect()
+    }
+    Cow::Owned(IrBoneTrack {
+        bone: track.bone,
+        times: pick(&track.times, &keep),
+        rotations: pick(&track.rotations, &keep),
+        translations: pick(&track.translations, &keep),
+        scales: pick(&track.scales, &keep),
+    })
 }
 
 /// A finished glTF document: JSON text + binary payload.
@@ -80,7 +111,7 @@ pub fn export_character_with_scale(
     bin_uri: &str,
     scale_mode: ExportScaleMode,
 ) -> Result<GltfDocument> {
-    let (doc, stats) = build_character_document(character, bin_uri, scale_mode);
+    let (doc, stats) = build_character_document(character, bin_uri, scale_mode)?;
     Ok(doc.finish(stats))
 }
 
@@ -93,7 +124,7 @@ pub fn export_character_glb_with_scale(
     character: &IrCharacter,
     scale_mode: ExportScaleMode,
 ) -> Result<Vec<u8>> {
-    let (doc, stats) = build_character_document(character, "", scale_mode);
+    let (doc, stats) = build_character_document(character, "", scale_mode)?;
     let finished = doc.finish_with(stats, false);
     Ok(pack_glb(finished.json.as_bytes(), &finished.bin))
 }
@@ -116,7 +147,7 @@ pub fn export_closure_with_scale(
     texture_dir: &str,
     scale_mode: ExportScaleMode,
 ) -> Result<GltfDocument> {
-    let (mut doc, stats) = build_character_document(&closure.character, bin_uri, scale_mode);
+    let (mut doc, stats) = build_character_document(&closure.character, bin_uri, scale_mode)?;
     doc.add_slot_materials(
         &closure.materials,
         &closure.textures,
@@ -147,11 +178,17 @@ pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     if trimmed.is_empty() {
         return fallback.to_string();
     }
-    let head = trimmed.split('.').next().unwrap_or("");
-    if is_windows_reserved_name(head) {
-        format!("_{trimmed}")
+    windows_safe_stem(trimmed)
+}
+
+/// `stem` as a name Windows can open: it drops dots at the end and refuses
+/// device names such as `CON` and `nul.txt`.
+pub fn windows_safe_stem(stem: &str) -> String {
+    let stem = stem.trim_end_matches('.');
+    if is_windows_reserved_name(stem.split('.').next().unwrap_or("")) {
+        format!("_{stem}")
     } else {
-        trimmed.to_string()
+        stem.to_string()
     }
 }
 
@@ -203,7 +240,7 @@ impl TextureFileAllocator {
         let base = safe_texture_file_stem(tex_name);
         let mut stem = base.clone();
         let mut suffix = 1usize;
-        while !self.used_stems.insert(stem.to_ascii_lowercase()) {
+        while !self.used_stems.insert(stem.to_lowercase().to_uppercase()) {
             stem = format!("{base}_{suffix}");
             suffix += 1;
         }
@@ -293,46 +330,47 @@ fn build_character_document(
     character: &IrCharacter,
     bin_uri: &str,
     scale_mode: ExportScaleMode,
-) -> (Document, GltfStats) {
+) -> Result<(Document, GltfStats)> {
     let mut doc = Document::for_mesh(bin_uri, &character.mesh, scale_mode);
 
     // Nodes: 0 = mesh node, 1..=N = bone nodes.
     let bone_count = character.skeleton.bone_count();
+    let order = super::bind_order(&character.skeleton)?;
     let joints: Vec<u32> = (1..=bone_count as u32).collect();
 
     // Mesh data.
-    let mesh_index = doc.add_mesh(&character.mesh);
+    let mesh_index = doc.add_mesh_with_skin(&character.mesh, bone_count > 0);
 
     // Skeleton nodes + inverse bind matrices (computed from the node transforms).
     let children = character.skeleton.child_indices();
     let roots = character.skeleton.root_indices();
-    let mut node_translations = Vec::with_capacity(bone_count);
-    let mut node_rotations = Vec::with_capacity(bone_count);
+    let mut node_translations = vec![[0.0; 3]; bone_count];
+    let mut node_rotations = vec![[0.0; 4]; bone_count];
     let mut inverse_bind = Vec::with_capacity(bone_count * 16);
 
     let mut global = vec![IDENTITY; bone_count];
-    for (i, bone) in character.skeleton.bones.iter().enumerate() {
+    for i in order {
+        let bone = &character.skeleton.bones[i];
         let translation = transform_position(bone.bind_translation, doc.scale_to_m);
-        let rotation = transform_rotation(bone.bind_rotation);
-        node_translations.push(translation);
-        node_rotations.push(rotation);
+        let rotation = transform_rotation(super::bind_rotation(bone.bind_rotation));
+        node_translations[i] = translation;
+        node_rotations[i] = rotation;
 
         let local_gltf = compose(translation, rotation, transform_scale(bone.bind_scale));
-        let parent = if bone.parent >= 0 && (bone.parent as usize) < i {
+        let parent = if bone.parent >= 0 {
             global[bone.parent as usize]
         } else {
             IDENTITY
         };
         global[i] = mat4_mul(parent, local_gltf);
-        inverse_bind.extend_from_slice(&mat4_inverse(global[i]));
+    }
+    for matrix in global {
+        inverse_bind.extend_from_slice(&mat4_inverse(matrix));
     }
 
     // Node graph.
     let mut nodes = Vec::with_capacity(bone_count + 1);
-    let mut mesh_children: Vec<u32> = roots.iter().map(|&r| r as u32 + 1).collect();
-    if mesh_children.is_empty() {
-        mesh_children = vec![1];
-    }
+    let mesh_children: Vec<u32> = roots.iter().map(|&r| r as u32 + 1).collect();
     // A UE2 RotOrigin tilt stands the model up: the root bones inherit it
     // from this node (a skinned mesh follows its joints, not its own node).
     let upright = character
@@ -343,8 +381,8 @@ fn build_character_document(
     nodes.push(GltfNode {
         name: Some(character.mesh.name.clone()),
         mesh: Some(mesh_index),
-        skin: Some(0),
-        children: Some(mesh_children),
+        skin: (bone_count > 0).then_some(0),
+        children: (!mesh_children.is_empty()).then_some(mesh_children),
         rotation: upright,
         ..Default::default()
     });
@@ -377,26 +415,29 @@ fn build_character_document(
     doc.nodes = nodes;
 
     // Skin.
-    let ibm_accessor = doc.add_f32_matrix_accessor(&inverse_bind, bone_count, "MAT4");
-    doc.skins.push(GltfSkin {
-        inverse_bind_matrices: Some(ibm_accessor),
-        skeleton: Some(1),
-        joints,
-    });
+    if bone_count > 0 {
+        let ibm_accessor = doc.add_f32_matrix_accessor(&inverse_bind, bone_count, "MAT4");
+        doc.skins.push(GltfSkin {
+            inverse_bind_matrices: Some(ibm_accessor),
+            skeleton: (roots.len() == 1).then(|| roots[0] as u32 + 1),
+            joints,
+        });
+    }
 
     // Animations.
     for seq in &character.animations {
         if seq.tracks.is_empty() && seq.curves.is_empty() {
             continue;
         }
-        doc.add_animation(seq, &character.skeleton, &character.mesh.morph_targets);
+        doc.add_animation(seq, &character.skeleton, &character.mesh.morph_targets)?;
     }
+    let skeletal_count = doc.animations.len();
     for seq in &character.mesh.morph_sequences {
-        doc.add_morph_animation(seq, character.mesh.morph_targets.len());
+        doc.add_morph_animation(seq, character.mesh.morph_targets.len(), skeletal_count);
     }
 
     let animation_count = doc.animations.len();
-    (
+    Ok((
         doc,
         GltfStats {
             vertex_count: character.mesh.vertices.len(),
@@ -404,7 +445,7 @@ fn build_character_document(
             bone_count,
             animation_count,
         },
-    )
+    ))
 }
 
 /// Export a standalone mesh (static or skinned, no animation) as glTF 2.0.
@@ -905,14 +946,14 @@ struct GltfMesh {
 
 #[derive(Serialize)]
 struct GltfPrimitive {
-    attributes: HashMap<String, u32>,
+    attributes: BTreeMap<String, u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     indices: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     material: Option<u32>,
     mode: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    targets: Vec<HashMap<String, u32>>,
+    targets: Vec<BTreeMap<String, u32>>,
     /// The section's material slot index, kept around so `export_closure` can
     /// fill in `material` once the slot materials are known. Not serialized.
     #[serde(skip)]
@@ -1099,7 +1140,7 @@ impl Document {
             nodes: Vec::new(),
             skins: Vec::new(),
             animations: Vec::new(),
-            bin_uri: bin_uri.to_string(),
+            bin_uri: buffer_uri(bin_uri),
             extensions_used: Vec::new(),
             extensions: None,
         }
@@ -1225,6 +1266,11 @@ impl Document {
     }
 
     fn add_mesh(&mut self, mesh: &IrSkeletalMesh) -> u32 {
+        let skinned = mesh.vertices.iter().any(|v| !v.influences.is_empty());
+        self.add_mesh_with_skin(mesh, skinned)
+    }
+
+    fn add_mesh_with_skin(&mut self, mesh: &IrSkeletalMesh, skinned: bool) -> u32 {
         // Vertex attributes (shared across all primitives).
         let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
         let mut normals = Vec::with_capacity(mesh.vertices.len() * 3);
@@ -1250,6 +1296,9 @@ impl Document {
             normals.extend_from_slice(&unit_normal(n));
             // Some shipped meshes carry NaN UVs; glTF forbids non-finite floats.
             uvs.extend(v.uv.map(|c| if c.is_finite() { c } else { 0.0 }));
+            if !skinned {
+                continue;
+            }
             // glTF JOINTS_0/WEIGHTS_0 are VEC4: merge duplicate bones, keep
             // the 4 heaviest influences and renormalize them to sum to 1.
             let mut merged: Vec<(u32, f32)> = Vec::with_capacity(v.influences.len());
@@ -1270,7 +1319,7 @@ impl Document {
                     }
                     _ => {
                         joints.push(0);
-                        weights.push(0.0);
+                        weights.push(if k == 0 { 1.0 } else { 0.0 });
                     }
                 }
             }
@@ -1279,7 +1328,6 @@ impl Document {
         let position_accessor = self.add_f32_vec_accessor(&positions, 3, "VEC3");
         let normal_accessor = self.add_f32_vec_accessor(&normals, 3, "VEC3");
         let uv_accessor = self.add_f32_vec_accessor(&uvs, 2, "VEC2");
-        let skinned = mesh.vertices.iter().any(|v| !v.influences.is_empty());
         let (joints_accessor, weights_accessor) = if skinned {
             (
                 Some(self.add_u16_vec_accessor(&joints, 4, "VEC4")),
@@ -1315,20 +1363,16 @@ impl Document {
                 acc.min = Some(lo.to_vec());
                 acc.max = Some(hi.to_vec());
             }
-            let mut target = HashMap::new();
+            let mut target = BTreeMap::new();
             target.insert("POSITION".to_string(), delta_accessor);
             targets.push(target);
         }
 
         // One primitive per section, each with its own index accessor.
         let mut primitives = Vec::new();
-        for section in &mesh.sections {
-            let start = section.first_index as usize;
-            let end = start + section.index_count as usize;
-            let index_slice =
-                &mesh.indices[start.min(mesh.indices.len())..end.min(mesh.indices.len())];
+        for (material_slot, index_slice) in super::section_indices(mesh) {
             let index_accessor = self.add_u32_scalar_accessor(index_slice);
-            let mut attributes = HashMap::new();
+            let mut attributes = BTreeMap::new();
             attributes.insert("POSITION".to_string(), position_accessor);
             attributes.insert("NORMAL".to_string(), normal_accessor);
             attributes.insert("TEXCOORD_0".to_string(), uv_accessor);
@@ -1342,12 +1386,12 @@ impl Document {
                 material: None,
                 mode: 4,
                 targets: targets.clone(),
-                material_slot: section.material_index,
+                material_slot,
             });
         }
         if primitives.is_empty() {
-            // A mesh with no sections still exports its vertices.
-            let mut attributes = HashMap::new();
+            // No usable indices. Keep the vertices.
+            let mut attributes = BTreeMap::new();
             attributes.insert("POSITION".to_string(), position_accessor);
             primitives.push(GltfPrimitive {
                 attributes,
@@ -1372,7 +1416,7 @@ impl Document {
         seq: &crate::ir::IrAnimSequence,
         skeleton: &IrSkeleton,
         morph_targets: &[crate::ir::IrMorphTarget],
-    ) {
+    ) -> Result<()> {
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
         // glTF allows one channel per node and path. A second track for the
@@ -1384,6 +1428,10 @@ impl Document {
                 continue;
             }
             if std::mem::replace(&mut seen[track.bone], true) {
+                continue;
+            }
+            let track = &*rising_keys(track);
+            if track.times.is_empty() {
                 continue;
             }
             let node = track.bone as u32 + 1;
@@ -1419,10 +1467,15 @@ impl Document {
             }
 
             if !track.translations.is_empty() {
-                let input = *times_accessor
-                    .get_or_insert_with(|| self.add_f32_scalar_accessor(&track.times));
-                let mut translations = Vec::with_capacity(track.translations.len() * 3);
-                for p in &track.translations {
+                let count = track.translations.len().min(track.times.len());
+                let input = if count == track.times.len() {
+                    *times_accessor
+                        .get_or_insert_with(|| self.add_f32_scalar_accessor(&track.times))
+                } else {
+                    self.add_f32_scalar_accessor(&track.times[..count])
+                };
+                let mut translations = Vec::with_capacity(count * 3);
+                for p in &track.translations[..count] {
                     translations.extend_from_slice(&transform_position(*p, self.scale_to_m));
                 }
                 let output = self.add_f32_anim_output(&translations, 3, "VEC3");
@@ -1551,7 +1604,7 @@ impl Document {
 
         // glTF 2.0 requires animations to have at least one channel and sampler.
         if channels.is_empty() {
-            return;
+            return Ok(());
         }
 
         self.animations.push(GltfAnimation {
@@ -1561,13 +1614,19 @@ impl Document {
             extras: (!auxiliary.is_empty())
                 .then(|| serde_json::json!({ "unrealizer_curves": auxiliary })),
         });
+        Ok(())
     }
 
     /// Vertex animation: one `weights` channel on the mesh node (node 0).
     /// Mesh frame `f > 0` is morph target `f - 1` at weight 1 (frame 0 is the
     /// base pose, all weights 0); LINEAR interpolation between one-hot keys
     /// blends neighbouring frames the way the engine does.
-    fn add_morph_animation(&mut self, seq: &crate::ir::IrMorphSequence, target_count: usize) {
+    fn add_morph_animation(
+        &mut self,
+        seq: &crate::ir::IrMorphSequence,
+        target_count: usize,
+        skeletal_count: usize,
+    ) {
         if target_count == 0 || seq.num_frames == 0 {
             return;
         }
@@ -1582,21 +1641,34 @@ impl Document {
         }
         let input = self.add_f32_scalar_accessor(&times);
         let output = self.add_f32_scalar_accessor(&weights);
-        self.animations.push(GltfAnimation {
-            name: seq.name.clone(),
-            extras: None,
-            samplers: vec![GltfAnimationSampler {
-                input,
-                output,
-                interpolation: "LINEAR",
-            }],
-            channels: vec![GltfAnimationChannel {
-                sampler: 0,
-                target: GltfAnimationTarget {
-                    node: 0,
-                    path: "weights",
-                },
-            }],
+        // Lossless bakes pair each bone clip with a same-named correction.
+        let index = self.animations[..skeletal_count]
+            .iter()
+            .position(|anim| {
+                anim.name == seq.name && !anim.channels.iter().any(|c| c.target.path == "weights")
+            })
+            .unwrap_or_else(|| {
+                self.animations.push(GltfAnimation {
+                    name: seq.name.clone(),
+                    extras: None,
+                    samplers: Vec::new(),
+                    channels: Vec::new(),
+                });
+                self.animations.len() - 1
+            });
+        let animation = &mut self.animations[index];
+        let sampler = animation.samplers.len() as u32;
+        animation.samplers.push(GltfAnimationSampler {
+            input,
+            output,
+            interpolation: "LINEAR",
+        });
+        animation.channels.push(GltfAnimationChannel {
+            sampler,
+            target: GltfAnimationTarget {
+                node: 0,
+                path: "weights",
+            },
         });
     }
 
@@ -1804,6 +1876,14 @@ impl Document {
     }
 }
 
+/// `#`, `?` and `%` cut a file name short or change it when read as a URI.
+/// Everything else stays as it is.
+fn buffer_uri(path: &str) -> String {
+    path.replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+}
+
 fn pack_glb(json_bytes: &[u8], bin_bytes: &[u8]) -> Vec<u8> {
     let json_pad = (4 - (json_bytes.len() % 4)) % 4;
     let json_chunk_len = json_bytes.len() + json_pad;
@@ -1853,7 +1933,7 @@ mod tests {
     use super::*;
     use crate::ir::closure::CharacterSource;
     use crate::ir::material::IrMaterial;
-    use crate::ir::{IrMeshMaterial, IrMeshSection, IrTextureMip};
+    use crate::ir::{IrBone, IrMeshMaterial, IrMeshSection, IrTextureMip, IrVertex};
 
     fn animation_document(degrees: f32, times: &[f32], translate: bool) -> Document {
         let mut skeleton = IrSkeleton::new();
@@ -1874,7 +1954,7 @@ mod tests {
             ExportScaleMode::Physical,
             METERS_PER_UU_UE45,
         );
-        doc.add_animation(&seq, &skeleton, &[]);
+        doc.add_animation(&seq, &skeleton, &[]).unwrap();
         doc
     }
 
@@ -1904,6 +1984,52 @@ mod tests {
         let doc = animation_document(120.0, &[0.0, 1.0], false);
         assert_eq!(doc.accessors.len(), 2);
         assert!(doc.accessors[doc.animations[0].samplers[0].input as usize].count > 2);
+    }
+
+    #[test]
+    fn short_translation_has_matching_time_count() {
+        let mut ch = two_slot_character();
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        let mut track = crate::ir::IrBoneTrack::new(0);
+        track.times = vec![0.0, 1.0];
+        track.rotations = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+        track.translations.push([100.0, 0.0, 0.0]);
+        let mut seq = crate::ir::IrAnimSequence::new("Turn");
+        seq.tracks.push(track);
+        ch.animations.push(seq);
+        let (doc, _) =
+            build_character_document(&ch, "turn.bin", ExportScaleMode::Physical).unwrap();
+        let samplers = &doc.animations[0].samplers;
+        assert_eq!(accessor_floats(&doc, samplers[0].input), [0.0, 1.0]);
+        assert_eq!(accessor_floats(&doc, samplers[1].input), [0.0]);
+        assert_eq!(accessor_floats(&doc, samplers[1].output), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn drops_bone_keys_whose_times_do_not_rise() {
+        let mut ch = two_slot_character();
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        ch.mesh.skeleton = ch.skeleton.clone();
+        let mut track = IrBoneTrack::new(0);
+        track.translations = vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let mut seq = crate::ir::IrAnimSequence::new("Move");
+        seq.tracks.push(track);
+        ch.animations.push(seq);
+        for (times, kept) in [
+            ([0.0, 0.0, 1.0], vec![0.0, 1.0]),
+            ([1.0, 0.0, 2.0], vec![1.0, 2.0]),
+            ([-1.0, 0.0, 1.0], vec![0.0, 1.0]),
+            ([0.0, f32::NAN, 1.0], vec![0.0, 1.0]),
+        ] {
+            ch.animations[0].tracks[0].times = times.to_vec();
+            let (doc, _) =
+                build_character_document(&ch, "move.bin", ExportScaleMode::Physical).unwrap();
+            let sampler = &doc.animations[0].samplers[0];
+            assert_eq!(accessor_floats(&doc, sampler.input), kept);
+            assert_eq!(accessor_floats(&doc, sampler.output).len(), kept.len() * 3);
+        }
+        ch.animations[0].tracks[0].times = vec![f32::NAN; 3];
+        assert!(export_character(&ch, "move.bin").is_ok());
     }
 
     #[test]
@@ -1955,17 +2081,23 @@ mod tests {
 
     fn two_slot_character() -> IrCharacter {
         let mut character = IrCharacter::new("Test");
+        for [x, y] in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+            character
+                .mesh
+                .add_vertex(IrVertex::new([x, y, 0.0], [x, y]));
+        }
+        character.mesh.indices = vec![0, 1, 2, 0, 2, 3];
         character.mesh.materials = vec![IrMeshMaterial::default(), IrMeshMaterial::default()];
         character.mesh.sections = vec![
             IrMeshSection {
                 material_index: 0,
                 first_index: 0,
-                index_count: 0,
+                index_count: 3,
             },
             IrMeshSection {
                 material_index: 1,
-                first_index: 0,
-                index_count: 0,
+                first_index: 3,
+                index_count: 3,
             },
         ];
         character
@@ -1991,6 +2123,28 @@ mod tests {
         closure.materials = vec![Some(IrMaterial::new("Mat0")), None];
         closure.textures = vec![Some(one_pixel_texture("Tex0")), None];
         closure
+    }
+
+    #[test]
+    fn unicode_names_use_distinct_png_paths() {
+        let mut closure = two_slot_closure();
+        let mut dark = one_pixel_texture("écran");
+        dark.mips[0].pixels[0] = 0;
+        closure.textures = vec![Some(one_pixel_texture("Écran")), Some(dark)];
+        let files = closure_texture_files(&closure);
+        assert_ne!(files[0].0.to_uppercase(), files[1].0.to_uppercase());
+        let doc = export_closure(&closure, "char.bin", "textures").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        for (i, (name, _)) in files.iter().enumerate() {
+            assert_eq!(json["images"][i]["uri"], format!("textures/{name}"));
+        }
+    }
+
+    #[test]
+    fn buffer_uri_escapes_literal_filenames() {
+        let doc = export_mesh(&two_slot_character().mesh, "dir/Hero(1)+#2 ?%.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        assert_eq!(json["buffers"][0]["uri"], "dir/Hero(1)+%232 %3F%25.bin");
     }
 
     #[test]
@@ -2124,6 +2278,172 @@ mod tests {
     }
 
     #[test]
+    fn sectionless_quad_keeps_both_triangles() {
+        let mut mesh = two_slot_character().mesh;
+        mesh.sections.clear();
+        let doc = export_mesh(&mesh, "quad.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let prim = &json["meshes"][0]["primitives"][0];
+        assert!(prim["attributes"]["TEXCOORD_0"].is_number());
+        assert!(prim["attributes"]["NORMAL"].is_number());
+        let indices = prim["indices"].as_u64().unwrap() as usize;
+        assert_eq!(json["accessors"][indices]["count"], 6);
+        let ase = crate::export::ase::export_ase(&mesh, &[], &[]);
+        assert!(ase.contains("*MESH_NUMFACES 2"));
+        assert!(ase.contains("*MESH_FACE 1:\tA: 0\tB: 2\tC: 3"));
+    }
+
+    #[test]
+    fn empty_sections_do_not_create_accessors() {
+        let mut closure = two_slot_closure();
+        let sections = &mut closure.character.mesh.sections;
+        sections[0].index_count = 0;
+        sections.push(IrMeshSection {
+            first_index: 99,
+            ..sections[1]
+        });
+        let doc = export_closure(&closure, "quad.bin", "textures").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let primitives = json["meshes"][0]["primitives"].as_array().unwrap();
+        assert_eq!(primitives.len(), 1);
+        assert_eq!(primitives[0]["material"], 1);
+        assert!(json["accessors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["count"] != 0));
+        assert!(json["bufferViews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["byteLength"] != 0));
+    }
+
+    #[test]
+    fn skin_names_only_a_unique_root() {
+        let mut ch = two_slot_character();
+        ch.mesh.vertices[0].influences.push(crate::ir::IrInfluence {
+            bone: 0,
+            weight: 1.0,
+        });
+        let scene = |ch: &IrCharacter| {
+            let doc = export_character(ch, "skin.bin").unwrap();
+            serde_json::from_str::<serde_json::Value>(&doc.json).unwrap()
+        };
+        let json = scene(&ch);
+        assert!(json.get("skins").is_none());
+        assert!(json["nodes"][0].get("skin").is_none());
+        assert!(json["nodes"][0].get("children").is_none());
+        let attrs = &json["meshes"][0]["primitives"][0]["attributes"];
+        assert!(attrs.get("JOINTS_0").is_none() && attrs.get("WEIGHTS_0").is_none());
+        ch.skeleton.add_bone(IrBone::new("child", 1));
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        assert_eq!(scene(&ch)["skins"][0]["skeleton"], 2);
+        ch.skeleton.add_bone(IrBone::new("other", -1));
+        let json = scene(&ch);
+        assert!(json["skins"][0].get("skeleton").is_none());
+        assert_eq!(json["nodes"][0]["children"], serde_json::json!([2, 3]));
+    }
+
+    #[test]
+    fn unweighted_vertices_follow_bone_zero() {
+        let mut ch = two_slot_character();
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        ch.skeleton.add_bone(IrBone::new("child", 0));
+        for weighted in [true, false] {
+            ch.mesh.vertices[0].influences = if weighted {
+                vec![crate::ir::IrInfluence {
+                    bone: 1,
+                    weight: 1.0,
+                }]
+            } else {
+                vec![]
+            };
+            let (doc, _) =
+                build_character_document(&ch, "skin.bin", ExportScaleMode::Physical).unwrap();
+            let attrs = &doc.meshes[0].primitives[0].attributes;
+            assert_eq!(
+                accessor_floats(&doc, attrs["WEIGHTS_0"]),
+                [1.0, 0.0, 0.0, 0.0].repeat(4)
+            );
+            let joints = &doc.accessors[attrs["JOINTS_0"] as usize];
+            let start = doc.buffer_views[joints.buffer_view.unwrap() as usize].byte_offset as usize;
+            assert_eq!(doc.bin[start], u8::from(weighted));
+            assert_eq!(&doc.bin[start + 1..start + 32], &[0; 31]);
+        }
+    }
+
+    #[test]
+    fn bind_matrices_follow_later_parents_and_reject_cycles() {
+        let mut ch = two_slot_character();
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        ch.skeleton.add_bone(IrBone::new("tip", 2));
+        ch.skeleton.add_bone(IrBone::new("arm", 0));
+        ch.skeleton.bones[1].bind_translation[0] = 1.0;
+        ch.skeleton.bones[2].bind_translation[0] = 10.0;
+        ch.mesh.vertices[0].influences.push(crate::ir::IrInfluence {
+            bone: 1,
+            weight: 1.0,
+        });
+        let (doc, _) =
+            build_character_document(&ch, "bind.bin", ExportScaleMode::Physical).unwrap();
+        let matrices = accessor_floats(&doc, doc.skins[0].inverse_bind_matrices.unwrap());
+        assert!((matrices[16 + 12] + 0.11).abs() < 1e-6);
+        let fbx = |ch: &IrCharacter| {
+            crate::export::fbx::export_character(
+                ch,
+                &[],
+                false,
+                crate::export::fbx::FbxFormat::Ascii,
+            )
+        };
+        let text = String::from_utf8(fbx(&ch).unwrap()).unwrap();
+        assert!(text.contains("C: \"OO\",4,5"));
+        assert!(text
+            .split_once("TransformLink:")
+            .unwrap()
+            .1
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with(",11,0,0,1"));
+        for invalid in [1, 99] {
+            ch.skeleton.bones[2].parent = invalid;
+            assert!(export_character(&ch, "bind.bin").is_err());
+            assert!(fbx(&ch).is_err());
+        }
+    }
+
+    #[test]
+    fn nonunit_bind_rotations_match_normalized_binds() {
+        let mut ch = two_slot_character();
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        ch.mesh.vertices[0].influences.push(crate::ir::IrInfluence {
+            bone: 0,
+            weight: 1.0,
+        });
+        let mut bind = |q| {
+            ch.skeleton.bones[0].bind_rotation = q;
+            let (doc, _) =
+                build_character_document(&ch, "bind.bin", ExportScaleMode::Physical).unwrap();
+            let matrices = accessor_floats(&doc, doc.skins[0].inverse_bind_matrices.unwrap());
+            let fbx = crate::export::fbx::export_character(
+                &ch,
+                &[],
+                false,
+                crate::export::fbx::FbxFormat::Ascii,
+            )
+            .unwrap();
+            (doc.nodes[1].rotation, matrices, fbx)
+        };
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(bind([0.0, 0.0, 1.0, 1.0]), bind([0.0, 0.0, h, h]));
+        assert_eq!(bind([0.0; 4]), bind([0.0, 0.0, 0.0, 1.0]));
+        let near_unit = [0.0, 0.0, 0.0, 0.999999];
+        assert_eq!(bind(near_unit).0, Some(transform_rotation(near_unit)));
+    }
+
+    #[test]
     fn bind_scale_matches_inverse_bind_matrix() {
         let mut character = two_slot_character();
         let mut root = crate::ir::IrBone::new("root", -1);
@@ -2132,7 +2452,8 @@ mod tests {
         character
             .skeleton
             .add_bone(crate::ir::IrBone::new("child", 0));
-        let (doc, _) = build_character_document(&character, "char.bin", ExportScaleMode::Physical);
+        let (doc, _) =
+            build_character_document(&character, "char.bin", ExportScaleMode::Physical).unwrap();
         assert_eq!(doc.nodes[1].scale, Some([1.0, 0.5, 2.0]));
         assert_eq!(doc.nodes[2].scale, None);
         let matrices = accessor_floats(&doc, doc.skins[0].inverse_bind_matrices.unwrap());
@@ -2159,7 +2480,8 @@ mod tests {
             track.times.resize(count, 2.0);
             track.translations.resize(count, [0.0; 3]);
             let (doc, _) =
-                build_character_document(&character, "char.bin", ExportScaleMode::Physical);
+                build_character_document(&character, "char.bin", ExportScaleMode::Physical)
+                    .unwrap();
             let anim = &doc.animations[0];
             let channel = anim
                 .channels
@@ -2175,7 +2497,8 @@ mod tests {
             );
         }
         character.animations[0].tracks[0].scales.fill([1.0; 3]);
-        let (doc, _) = build_character_document(&character, "char.bin", ExportScaleMode::Physical);
+        let (doc, _) =
+            build_character_document(&character, "char.bin", ExportScaleMode::Physical).unwrap();
         assert_eq!(doc.animations[0].channels.len(), 1);
     }
 
@@ -2248,7 +2571,7 @@ mod tests {
     fn character_distances_share_one_scale() {
         use crate::ir::{IrAnimSequence, IrBone, IrBoneTrack, IrMorphTarget, IrSocket, IrVertex};
 
-        let mut character = two_slot_character();
+        let mut character = IrCharacter::new("Test");
         character.mesh.meters_per_uu = 0.02;
         let offset = [100.0, 0.0, 0.0];
         let mut root = IrBone::new("root", -1);
@@ -2276,7 +2599,7 @@ mod tests {
             (ExportScaleMode::Physical, 2.0),
             (ExportScaleMode::RawUu, 1.0),
         ] {
-            let (doc, _) = build_character_document(&character, "c.bin", mode);
+            let (doc, _) = build_character_document(&character, "c.bin", mode).unwrap();
             let value = |index: u32, component: usize| {
                 let accessor = &doc.accessors[index as usize];
                 let view = &doc.buffer_views[accessor.buffer_view.unwrap() as usize];
@@ -2651,6 +2974,9 @@ mod tests {
         assert_eq!(sanitize_file_stem("nul.txt", "x"), "_nul.txt");
         assert_eq!(sanitize_file_stem("COM1", "x"), "_COM1");
         assert_eq!(sanitize_file_stem("lpt9", "x"), "_lpt9");
+        assert_eq!(windows_safe_stem("Rock..1.."), "Rock..1");
+        assert_eq!(windows_safe_stem("Con.01"), "_Con.01");
+        assert_eq!(windows_safe_stem("Console"), "Console");
         assert_eq!(sanitize_file_stem("...", "fallback"), "_");
         assert_eq!(sanitize_file_stem(".", "fallback"), "fallback");
     }

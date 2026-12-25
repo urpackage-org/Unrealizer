@@ -1684,7 +1684,8 @@ fn synthetic_user_sections_data_matches_original_data_section_index() {
         mesh.sections[0].material_index, 1,
         "sections[1] (OriginalDataSectionIndex=0, bDisabled=false) must be kept"
     );
-    assert_eq!(mesh.sections[0].first_index, 3);
+    assert_eq!(mesh.sections[0].first_index, 0);
+    assert_eq!(mesh.indices, [3, 4, 5]);
     assert_valid_mesh_invariants(&mesh, "orig_data_section_index");
 }
 

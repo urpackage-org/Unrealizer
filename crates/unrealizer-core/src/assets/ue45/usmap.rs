@@ -330,7 +330,8 @@ impl Usmap {
 }
 
 static DEFAULT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static LOADED: OnceLock<Mutex<HashMap<PathBuf, Arc<Usmap>>>> = OnceLock::new();
+type CachedMapping = ((std::time::SystemTime, u64), Arc<Usmap>);
+static LOADED: OnceLock<Mutex<HashMap<PathBuf, CachedMapping>>> = OnceLock::new();
 thread_local! {
     static THREAD_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -362,19 +363,24 @@ pub fn default_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("UNREALIZER_USMAP").map(PathBuf::from))
 }
 
-/// The effective `.usmap` mappings, cached by path.
+/// The effective `.usmap` mappings, cached until the file changes.
 pub fn default_mappings() -> Option<Result<Arc<Usmap>>> {
     let path = default_path()?;
+    let stamp = std::fs::metadata(&path)
+        .and_then(|meta| Ok((meta.modified()?, meta.len())))
+        .ok();
     let cache = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(m) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
-        return Some(Ok(m.clone()));
+    if let Some((cached, m)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        if Some(*cached) == stamp {
+            return Some(Ok(m.clone()));
+        }
     }
     let loaded = Usmap::open(&path).map(Arc::new);
-    if let Ok(m) = &loaded {
+    if let (Some(stamp), Ok(m)) = (stamp, &loaded) {
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(path, m.clone());
+            .insert(path, (stamp, m.clone()));
     }
     Some(loaded)
 }
@@ -382,6 +388,44 @@ pub fn default_mappings() -> Option<Result<Arc<Usmap>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloads_mappings_when_time_or_length_changes() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-usmap-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.usmap");
+        for (name, seconds) in [("Old", 10), ("New", 20), ("Longer", 20)] {
+            let mut body = 1u32.to_le_bytes().to_vec();
+            body.push(name.len() as u8);
+            body.extend(name.as_bytes());
+            body.extend(1u32.to_le_bytes()); // one empty enum
+            body.extend([0; 9]); // name index, value count, struct count
+            let mut data = MAGIC.to_le_bytes().to_vec();
+            data.extend([0, 0]); // version 0, uncompressed
+            data.extend((body.len() as u32).to_le_bytes().repeat(2));
+            data.extend(body);
+            std::fs::write(&path, data).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+            set_thread_path(Some(path.clone()));
+            let loaded = default_mappings().unwrap().unwrap();
+            let cached = default_mappings().unwrap().unwrap();
+            set_thread_path(None);
+            assert!(Arc::ptr_eq(&loaded, &cached));
+            assert!(loaded.enums.contains_key(name));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reads_real_usmap_if_present() {

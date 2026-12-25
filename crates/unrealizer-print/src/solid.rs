@@ -39,6 +39,26 @@ impl Default for SolidOptions {
 /// Grids above this many voxels get a coarser voxel automatically.
 const MAX_VOXELS: u64 = 160_000_000;
 
+fn grid_size(ext: Vec3, v: f32, thicken: f32) -> (UVec3, u32, u64) {
+    let pad = 3 + (thicken / v).ceil().clamp(0.0, 1024.0) as u32;
+    let n = (ext / v)
+        .ceil()
+        .as_uvec3()
+        .saturating_add(UVec3::splat(2 * pad + 1));
+    let cells = (n.x as u64)
+        .saturating_mul(n.y as u64)
+        .saturating_mul(n.z as u64);
+    (n, pad, cells)
+}
+
+fn thickness(opts: &SolidOptions) -> f32 {
+    if opts.thicken_mm.is_finite() {
+        opts.thicken_mm.clamp(0.0, 1e6)
+    } else {
+        0.0
+    }
+}
+
 /// The voxel size [`solidify`] uses for `mesh` with these options.
 pub fn voxel_size(mesh: &Mesh, opts: &SolidOptions) -> f32 {
     let (lo, hi) = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ONE));
@@ -46,25 +66,14 @@ pub fn voxel_size(mesh: &Mesh, opts: &SolidOptions) -> f32 {
     if !ext.is_finite() {
         return 0.12;
     }
-    let thicken = if opts.thicken_mm.is_finite() && opts.thicken_mm > 0.0 {
-        opts.thicken_mm.min(1e6)
-    } else {
-        0.0
-    };
+    let thicken = thickness(opts);
     let mut v = opts
         .voxel_mm
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| (ext.max_element() / 400.0).max(0.12))
         .clamp(1e-4, 1e6);
     for _ in 0..256 {
-        let pad = 3.0 + thicken / v;
-        let n = (ext / v + Vec3::splat(2.0 * pad + 1.0)).ceil();
-        if n.is_finite()
-            && (n.x as u64)
-                .saturating_mul(n.y as u64)
-                .saturating_mul(n.z as u64)
-                <= MAX_VOXELS
-        {
+        if grid_size(hi - lo, v, thicken).2 <= MAX_VOXELS {
             return v;
         }
         let next = v * 1.25;
@@ -111,23 +120,11 @@ pub fn solidify(mesh: &Mesh, materials: &[Material], opts: &SolidOptions) -> Mes
     let Some((lo, hi)) = mesh.bounds() else {
         return Mesh::default();
     };
-    let thicken = if opts.thicken_mm.is_finite() && opts.thicken_mm > 0.0 {
-        opts.thicken_mm
-    } else {
-        0.0
-    };
-    let pad = 3 + (thicken / v).ceil().clamp(0.0, 1024.0) as u32;
-    let ext_cells = ((hi - lo) / v).ceil();
-    if !ext_cells.is_finite() {
+    if !(hi - lo).is_finite() {
         return Mesh::default();
     }
-    let n = ext_cells
-        .as_uvec3()
-        .saturating_add(UVec3::splat(2 * pad + 1))
-        .max(UVec3::ONE);
-    let total_cells = (n.x as u64)
-        .saturating_mul(n.y as u64)
-        .saturating_mul(n.z as u64);
+    let thicken = thickness(opts);
+    let (n, pad, total_cells) = grid_size(hi - lo, v, thicken);
     if total_cells == 0 || total_cells > MAX_VOXELS {
         return Mesh::default();
     }
@@ -145,7 +142,11 @@ pub fn solidify(mesh: &Mesh, materials: &[Material], opts: &SolidOptions) -> Mes
     for t in 0..mesh.triangles.len() {
         let (a, b, c) = (mesh.corner(t, 0), mesh.corner(t, 1), mesh.corner(t, 2));
         let longest = (b - a).length().max((c - a).length()).max((c - b).length());
-        let m = ((longest / step).ceil() as u32).clamp(1, 4096);
+        // Past 4096 steps, still take one per voxel, or a long triangle
+        // misses whole slices.
+        let m = ((longest / step).ceil() as u32)
+            .clamp(1, 4096)
+            .max(((longest / v).ceil() as u32).min(32_768));
         for i in 0..=m {
             for j in 0..=(m - i) {
                 let p = a + (b - a) * (i as f32 / m as f32) + (c - a) * (j as f32 / m as f32);
@@ -192,7 +193,7 @@ pub fn solidify(mesh: &Mesh, materials: &[Material], opts: &SolidOptions) -> Mes
 
     // 3. Optional thickening (alternate face and full neighbourhoods so the
     // growth stays roughly round).
-    let grow = (opts.thicken_mm / v).round() as u32;
+    let grow = (thicken / v).round() as u32;
     for pass in 0..grow {
         dilate(&mut g, pass % 2 == 1);
     }
@@ -443,6 +444,46 @@ fn bake_colors(out: &mut Mesh, src: &Mesh, materials: &[Material]) {
 mod tests {
     use super::*;
     use crate::repair::{analyze, tests::split_cube, weld};
+
+    #[test]
+    fn rounded_padding_fits_the_voxel_budget() {
+        let mut cube = split_cube(false);
+        cube.transform(|p| p * 267.0);
+        let opts = SolidOptions {
+            voxel_mm: Some(0.5),
+            thicken_mm: 0.1,
+            ..Default::default()
+        };
+        let v = voxel_size(&cube, &opts);
+        assert!(v > 0.5);
+        assert!(grid_size(Vec3::splat(267.0), v, opts.thicken_mm).2 <= MAX_VOXELS);
+    }
+
+    #[test]
+    fn long_thin_box_stays_connected() {
+        let mut mesh = split_cube(false);
+        mesh.transform(|p| p * Vec3::new(4500.0, 2.0, 2.0));
+        let opts = SolidOptions {
+            voxel_mm: Some(1.0),
+            smooth: 0,
+            ..Default::default()
+        };
+        let out = solidify(&mesh, &[], &opts);
+        assert_eq!(crate::repair::pieces(&out).1, 1);
+    }
+
+    #[test]
+    fn infinite_thickening_uses_zero_growth() {
+        let mesh = split_cube(false);
+        let mut opts = SolidOptions {
+            voxel_mm: Some(1.0),
+            ..Default::default()
+        };
+        let plain = solidify(&mesh, &[], &opts);
+        opts.thicken_mm = f32::INFINITY;
+        assert_eq!(thickness(&opts), 0.0);
+        assert_eq!(solidify(&mesh, &[], &opts), plain);
+    }
 
     #[test]
     fn overlapping_cubes_become_one_watertight_solid() {

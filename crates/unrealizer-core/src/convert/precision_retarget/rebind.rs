@@ -5,7 +5,7 @@
 //! pinned-joint bind-pose alignment (preserving local limb thickness), and
 //! L/R-guarded N-to-K weight folding.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::convert::vertex_to_skeletal::procrustes::{
     fit_rotation_horn_pinned, fit_similarity_horn_opt, mat3_mul, mat3_mul_vec, Transform3,
@@ -166,7 +166,7 @@ pub fn rebind_mesh_with_conventions(
         // Pool raw influences across all wedges in the weld group so seams cannot diverge,
         // then normalize to sum=1.0 before the L/R hemisphere guard so seam multiplicity
         // never shifts absolute weight thresholds.
-        let mut pooled: HashMap<usize, f32> = HashMap::new();
+        let mut pooled: BTreeMap<usize, f32> = BTreeMap::new();
         for &wi in wedges {
             for inf in &src_mesh.vertices[wi].influences {
                 let sb = inf.bone as usize;
@@ -234,7 +234,12 @@ pub fn rebind_mesh_with_conventions(
         opts.enforce_lr_guard,
     );
 
-    let mut out_verts = src_mesh.vertices.clone();
+    let mut out_mesh = IrSkeletalMesh::new(src_mesh.name.clone());
+    out_mesh.vertices = src_mesh.vertices.clone();
+    out_mesh.indices = src_mesh.indices.clone();
+    // Rotation would make placeholder normals look like authored normals.
+    out_mesh.ensure_smooth_normals();
+    let out_verts = &mut out_mesh.vertices;
     for ((wedges, avg_p), final_infs) in weld_groups.iter().zip(&avg_aligned).zip(&pre_infs) {
         let mut new_p = [0.0f32; 3];
         let mut rot_mix = [[0.0f32; 3]; 3];
@@ -251,7 +256,7 @@ pub fn rebind_mesh_with_conventions(
         }
 
         for &wi in wedges {
-            let orig = &src_mesh.vertices[wi];
+            let orig = &out_verts[wi];
             let n_al = mat3_mul_vec(&r_align, orig.normal);
             let n_rot = mat3_mul_vec(&rot_mix, n_al);
             let new_n = vec3_normalize(n_rot)
@@ -275,16 +280,13 @@ pub fn rebind_mesh_with_conventions(
         if min_z.is_finite() {
             let dz = fz - min_z;
             if dz.abs() > 1e-6 {
-                for v in &mut out_verts {
+                for v in out_verts {
                     v.position[2] += dz;
                 }
             }
         }
     }
 
-    let mut out_mesh = IrSkeletalMesh::new(src_mesh.name.clone());
-    out_mesh.vertices = out_verts;
-    out_mesh.indices = src_mesh.indices.clone();
     out_mesh.sections = src_mesh.sections.clone();
     out_mesh.materials = src_mesh.materials.clone();
     out_mesh.skeleton = dst_skel.clone();
@@ -302,7 +304,6 @@ pub fn rebind_mesh_with_conventions(
             ns
         })
         .collect();
-    out_mesh.ensure_smooth_normals();
 
     Ok(RebindResult {
         mesh: out_mesh,
@@ -733,7 +734,7 @@ fn build_target_bone_deforms(
 }
 
 pub(crate) fn apply_lr_hemisphere_guard(
-    weights: &mut HashMap<usize, f32>,
+    weights: &mut BTreeMap<usize, f32>,
     dst_side: &[BodySide],
     skel: Option<&IrSkeleton>,
 ) {
@@ -835,7 +836,7 @@ pub(crate) fn apply_lr_hemisphere_guard(
     }
 }
 
-fn normalize_weight_map(weights: &mut HashMap<usize, f32>) {
+fn normalize_weight_map(weights: &mut BTreeMap<usize, f32>) {
     let sum: f32 = weights
         .values()
         .copied()
@@ -894,7 +895,7 @@ fn bones_within_tree_distance(
 /// and re-apply the L/R guard post-prune so truncation can never reintroduce
 /// cross-limb imbalance.
 fn finalize_group_influences(
-    mut weights: HashMap<usize, f32>,
+    mut weights: BTreeMap<usize, f32>,
     dst_side: &[BodySide],
     skel: &IrSkeleton,
     max_inf: usize,
@@ -904,7 +905,7 @@ fn finalize_group_influences(
     if enforce_lr_guard {
         apply_lr_hemisphere_guard(&mut weights, dst_side, Some(skel));
     }
-    let prune_and_norm = |map: &HashMap<usize, f32>| -> Vec<(usize, f32)> {
+    let prune_and_norm = |map: &BTreeMap<usize, f32>| -> Vec<(usize, f32)> {
         let mut pruned: Vec<(usize, f32)> = map
             .iter()
             .filter(|(_, w)| w.is_finite() && **w > 1e-6)
@@ -928,7 +929,7 @@ fn finalize_group_influences(
         return None;
     }
     if enforce_lr_guard {
-        let mut post_map: HashMap<usize, f32> = pruned.iter().copied().collect();
+        let mut post_map: BTreeMap<usize, f32> = pruned.iter().copied().collect();
         apply_lr_hemisphere_guard(&mut post_map, dst_side, Some(skel));
         if post_map.len() != pruned.len() {
             pruned = prune_and_norm(&post_map);
@@ -1081,7 +1082,7 @@ fn smooth_rebound_group_weights(
             }
 
             let alpha = 0.38f32;
-            let mut mixed: HashMap<usize, f32> = HashMap::new();
+            let mut mixed: BTreeMap<usize, f32> = BTreeMap::new();
             for inf in &prev[g] {
                 *mixed.entry(inf.bone as usize).or_insert(0.0) += (1.0 - alpha) * inf.weight;
             }
@@ -1171,7 +1172,7 @@ pub fn sanitize_mesh_seams_and_lr(
     let skel_snap = mesh.skeleton.clone();
 
     for wedges in &weld_groups {
-        let mut pooled: HashMap<usize, f32> = HashMap::new();
+        let mut pooled: BTreeMap<usize, f32> = BTreeMap::new();
         for &wi in wedges {
             for inf in &mesh.vertices[wi].influences {
                 let b = inf.bone as usize;

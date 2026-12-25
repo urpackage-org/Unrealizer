@@ -305,11 +305,14 @@ fn decompose_fmatrix(m: [[f32; 4]; 4]) -> ([f32; 3], [i32; 3], [f32; 3]) {
     let sx = len(r0);
     let sy = len(r1);
     let mut sz = len(r2);
-    let cross01 = [
-        r0[1] * r1[2] - r0[2] * r1[1],
-        r0[2] * r1[0] - r0[0] * r1[2],
-        r0[0] * r1[1] - r0[1] * r1[0],
-    ];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let cross01 = cross(r0, r1);
     let det = cross01[0] * r2[0] + cross01[1] * r2[1] + cross01[2] * r2[2];
     if det < 0.0 {
         sz = -sz;
@@ -321,17 +324,13 @@ fn decompose_fmatrix(m: [[f32; 4]; 4]) -> ([f32; 3], [i32; 3], [f32; 3]) {
             fallback
         }
     };
-    let xa = norm(r0, sx, [1.0, 0.0, 0.0]);
-    let ya = norm(r1, sy, [0.0, 1.0, 0.0]);
-    let za = norm(r2, sz, [0.0, 0.0, 1.0]);
+    // A flattened axis has no direction of its own: take it from the other two.
+    let flat = |a, b, area, unit| norm(cross(a, b), area, unit);
+    let xa = norm(r0, sx, flat(r1, r2, sy * sz, [1.0, 0.0, 0.0]));
+    let ya = norm(r1, sy, flat(r2, r0, sz * sx, [0.0, 1.0, 0.0]));
+    let za = norm(r2, sz, flat(r0, r1, sx * sy, [0.0, 0.0, 1.0]));
     let rotation = axes_to_rotator(xa, ya, za);
-    let safe_s = |s: f32| {
-        if s.is_finite() && s.abs() > 1e-6 {
-            s
-        } else {
-            1.0
-        }
-    };
+    let safe_s = |s: f32| if s.is_finite() { s } else { 1.0 };
     (location, rotation, [safe_s(sx), safe_s(sy), safe_s(sz)])
 }
 
@@ -1585,6 +1584,38 @@ mod tests {
             source_dir: None,
         };
         (pkg, data)
+    }
+
+    #[test]
+    fn zero_collection_scale_preserves_flat_geometry_and_placement() {
+        let (loc, rot, scale) = decompose_fmatrix([
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0; 4],
+            [0.0, 0.0, 7.0, 1.0],
+        ]);
+        let comp = ComponentProps {
+            static_mesh: Some(ObjectRef::Export(0)),
+            translation: [0.0, 0.0, 5.0],
+            ..Default::default()
+        };
+        let actor =
+            build_placed_actor("Flat".into(), "Mesh".into(), loc, rot, 1.0, scale, &comp).unwrap();
+        assert_eq!(actor.draw_scale3d, [2.0, 3.0, 0.0]);
+        assert_eq!(actor.location, loc);
+        // A rolled, flattened plane keeps its roll, whichever axis is flat.
+        let axes = rotator_axes(2000, 3000, 4000);
+        for flat in 0..3 {
+            let mut m = [[0.0; 4]; 4];
+            for (row, axis) in axes.iter().enumerate() {
+                let k = if row == flat { 0.0 } else { 2.0 };
+                m[row][..3].copy_from_slice(&axis.map(|v| v * k));
+            }
+            let (_, rot, _) = decompose_fmatrix(m);
+            for (got, want) in rot.into_iter().zip([2000, 3000, 4000]) {
+                assert!((got - want).abs() <= 2, "flat {flat}: {rot:?}");
+            }
+        }
     }
 
     #[test]

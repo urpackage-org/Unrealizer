@@ -50,6 +50,8 @@ unrealizer build-map my.map.json -o out/ [--game ut99]          # your project
 
 Both write `<Map>.t3d`, `gltf/<Map>.gltf` and print the steps below.
 `--json` gives a machine-readable summary.
+The glTF uses the same scale as `convert <map> --to gltf`: 0.01905 metres per
+Unreal unit for UT99 and UT2004.
 
 ## Making it playable
 

@@ -96,10 +96,10 @@ fn mesh_data() -> Vec<u8> {
     i32(&mut b, 1); // FrameCount
     u32(&mut b, 0); // AndFlags
     u32(&mut b, 0); // OrFlags
-    vec3(&mut b, 1.0, 1.0, 1.0); // MeshScale
-    vec3(&mut b, 0.0, 0.0, 0.0); // MeshOrigin
+    vec3(&mut b, 0.25, 0.25, 0.25); // MeshScale
+    vec3(&mut b, 0.0, 0.0, 2.0); // MeshOrigin
     i32(&mut b, 0); // RotOrigin pitch
-    i32(&mut b, 0); // yaw
+    i32(&mut b, -16384); // yaw
     i32(&mut b, 0); // roll
     i32(&mut b, 0); // CurPoly
     i32(&mut b, 0); // CurVertex
@@ -330,8 +330,13 @@ fn reads_ue1_character_into_ir() {
     assert_eq!(mesh.sections.len(), 1);
     assert_eq!(mesh.sections[0].index_count, 3);
 
-    // X-mirror: point (1,0,0) -> (-1,0,0).
-    assert_eq!(mesh.vertices[1].position, [-1.0, 0.0, 0.0]);
+    // Y flip: point (1,0,0) stays, (0,1,0) -> (0,-1,0).
+    assert_eq!(mesh.vertices[1].position, [1.0, 0.0, 0.0]);
+    assert_eq!(mesh.vertices[2].position, [0.0, -1.0, 0.0]);
+    let placement = mesh.legacy_placement.expect("placement");
+    assert_eq!(placement.scale, [0.25; 3]);
+    assert_eq!(placement.origin, [0.0, 0.0, 2.0]);
+    assert_eq!(placement.rotation, [0, -16384, 0]);
     // Byte UV -> float (255 -> 1.0).
     assert_eq!(mesh.vertices[1].uv, [1.0, 0.0]);
     assert_eq!(mesh.vertices[2].uv, [0.0, 1.0]);

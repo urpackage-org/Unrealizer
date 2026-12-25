@@ -539,8 +539,22 @@ impl MapProject {
     }
 
     pub fn from_json(text: &str) -> crate::Result<Self> {
-        serde_json::from_str(text)
-            .map_err(|e| crate::ParseError::Unsupported(format!("map project JSON: {e}")))
+        let project: Self = serde_json::from_str(text)
+            .map_err(|e| crate::ParseError::Unsupported(format!("map project JSON: {e}")))?;
+        for item in &project.items {
+            if let ItemKind::Brush {
+                shape: BrushShape::Stairs { steps, .. },
+                ..
+            } = item.kind
+            {
+                if steps > 4096 {
+                    return Err(crate::ParseError::Unsupported(
+                        "stairs exceed 4096 steps".into(),
+                    ));
+                }
+            }
+        }
+        Ok(project)
     }
 
     pub fn to_json(&self) -> String {
@@ -550,6 +564,20 @@ impl MapProject {
     /// Plain-language problems that would make the map unplayable or the
     /// export lossy. Empty when the map looks ready.
     pub fn check(&self) -> Vec<String> {
+        // The viewer checks every frame. The writer verifies the loaded pieces.
+        self.check_with(|package, _| {
+            package.extension().is_some_and(|ext| {
+                ["unr", "ut2", "un2", "ut3", "udk", "umap"]
+                    .iter()
+                    .any(|name| ext.eq_ignore_ascii_case(name))
+            })
+        })
+    }
+
+    fn check_with(
+        &self,
+        mut carves: impl FnMut(&std::path::Path, &Option<CropBox>) -> bool,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         let has_room = self.items.iter().any(|i| {
             matches!(
@@ -558,7 +586,7 @@ impl MapProject {
                     csg: Csg::Subtract,
                     ..
                 }
-            ) || matches!(i.kind, ItemKind::Mesh { .. })
+            ) || matches!(&i.kind, ItemKind::Mesh { package, object: None, crop } if carves(package, crop))
         });
         if !has_room {
             out.push(
@@ -617,6 +645,49 @@ mod tests {
         let back = MapProject::from_json(&text).unwrap();
         assert_eq!(back, m);
         assert!(m.check().is_empty(), "{:?}", m.check());
+    }
+
+    #[test]
+    fn named_mesh_does_not_make_a_room() {
+        let mut m = MapProject::starter("Test", TargetGame::Ut2004);
+        let room = m.items.remove(0);
+        m.items.push(MapItem::new(
+            ItemKind::Mesh {
+                package: "Decor.usx".into(),
+                object: Some("Box".into()),
+                crop: None,
+            },
+            [0.0; 3],
+        ));
+        assert!(m.check().iter().any(|s| s.contains("No carved")));
+        if let ItemKind::Mesh { object, .. } = &mut m.items.last_mut().unwrap().kind {
+            *object = None;
+        }
+        assert!(m.check().iter().any(|s| s.contains("No carved")));
+        m.items.push(room);
+        assert!(m.check().is_empty());
+    }
+
+    #[test]
+    fn rejects_excessive_stair_counts_before_building() {
+        let mut m = MapProject::new("Stairs", TargetGame::Ut99);
+        m.items.push(MapItem::new(
+            ItemKind::Brush {
+                shape: BrushShape::Stairs {
+                    steps: 10_000_000,
+                    width: 10.0,
+                    step_depth: 1.0,
+                    step_height: 1.0,
+                },
+                csg: Csg::Add,
+                texture: None,
+            },
+            [0.0; 3],
+        ));
+        assert!(MapProject::from_json(&m.to_json())
+            .unwrap_err()
+            .to_string()
+            .contains("steps"));
     }
 
     #[test]

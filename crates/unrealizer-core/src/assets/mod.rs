@@ -23,6 +23,18 @@ use crate::error::Result;
 use crate::ir::IrTexture;
 use crate::package::{EngineGeneration, Package};
 
+#[cfg(test)]
+fn test_dir(label: &str) -> std::path::PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("unrealizer-{label}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
 /// Reads one texture export, dispatching to the right per-engine
 /// deserializer by `package.header.generation`. UE1/UE2 share the
 /// real-asset-validated `assets::texture` reader; UE3 and UE4/5 each have

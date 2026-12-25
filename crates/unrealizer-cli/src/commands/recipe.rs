@@ -17,7 +17,7 @@ pub fn check(files: &[PathBuf], json: bool) -> anyhow::Result<()> {
             Err(e) => vec![format!("cannot read: {e}")],
             Ok(text) => match RecipeFile::parse(&text) {
                 Err(e) => vec![e.to_string()],
-                Ok(f) => f.check(),
+                Ok(f) => check_file(&f),
             },
         };
         if !problems.is_empty() {
@@ -49,6 +49,31 @@ pub fn check(files: &[PathBuf], json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn check_file(file: &RecipeFile) -> Vec<String> {
+    let mut problems = file.check();
+    if file.kind == RecipeKind::Weapon {
+        match file.weapon() {
+            Err(e) => problems.push(format!("recipe: {e}")),
+            Ok(mix) => {
+                if !mix.sources.contains_key(&mix.base) {
+                    problems.push(format!("base `{}` is not in sources", mix.base));
+                }
+                for pick in &mix.parts {
+                    if !mix.sources.contains_key(&pick.source) {
+                        problems.push(format!("part source `{}` is not in sources", pick.source));
+                    }
+                }
+                for id in mix.fire_modes.iter().filter_map(|m| m.projectile.as_ref()) {
+                    if !mix.projectiles.contains_key(id) {
+                        problems.push(format!("projectile `{id}` is not in projectiles"));
+                    }
+                }
+            }
+        }
+    }
+    problems
+}
+
 /// Every `*.recipe.json` under `dir`, sorted by path.
 fn find_recipes(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -70,6 +95,7 @@ pub fn gallery(dir: &Path, output: &Path) -> anyhow::Result<()> {
     let mut paths = Vec::new();
     find_recipes(dir, &mut paths).with_context(|| format!("failed to read {}", dir.display()))?;
     paths.sort();
+    unrealizer_core::files::OutputGuard::new(&paths).export(output)?;
     let out_dir = output.parent().unwrap_or(Path::new("."));
 
     let mut cards = String::new();
@@ -120,7 +146,7 @@ a {{ color:var(--accent); }}
 </main></body></html>
 "#
     );
-    std::fs::write(output, html)
+    unrealizer_core::files::write_atomic(output, html.as_bytes())
         .with_context(|| format!("failed to write {}", output.display()))?;
     println!("wrote {} ({count} recipe(s))", output.display());
     Ok(())
@@ -204,4 +230,29 @@ fn esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[test]
+fn weapon_check_validates_the_body_and_references() {
+    use serde_json::json;
+    let mut file = RecipeFile::parse(
+        r#"{"unrealizer_recipe":1,"kind":"weapon","meta":{"title":"W"},"recipe":{}}"#,
+    )
+    .unwrap();
+    assert!(!check_file(&file).is_empty());
+    file.recipe =
+        json!({"name":"W","base":"a","sources":{"a":{"package":"Gun.ukx","asset":"Gun"}}});
+    assert!(check_file(&file).is_empty());
+    for (key, value) in [
+        ("base", json!("missing")),
+        ("parts", json!([{"source":"missing","parts":["barrel"]}])),
+        (
+            "fire_modes",
+            json!([{"mode":"primary","projectile":"missing"}]),
+        ),
+    ] {
+        let mut bad = file.clone();
+        bad.recipe[key] = value;
+        assert!(check_file(&bad).iter().any(|p| p.contains("missing")));
+    }
 }

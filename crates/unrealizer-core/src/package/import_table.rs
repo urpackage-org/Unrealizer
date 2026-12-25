@@ -4,13 +4,13 @@
 //! packages.
 
 use crate::binary::BinaryReader;
-use crate::error::{ParseError, Result};
+use crate::error::Result;
 use crate::package::compact_index::read_compact_index;
 use crate::package::header::{
     EngineGeneration, PackageHeader, PKG_FILTER_EDITOR_ONLY, VER_UE4_NON_OUTER_PACKAGE_IMPORT,
     VER_UE5_OPTIONAL_RESOURCES,
 };
-use crate::package::name_table::NameTableEntry;
+use crate::package::name_table::{resolve_fname, resolve_name, NameTableEntry};
 use crate::package::object_ref::ObjectRef;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,24 +21,13 @@ pub struct ImportEntry {
     pub object_name: String,
 }
 
-fn resolve_name(names: &[NameTableEntry], index: i32, offset: u64) -> Result<String> {
-    names
-        .get(index.max(0) as usize)
-        .map(|n| n.name.clone())
-        .ok_or(ParseError::IndexOutOfRange {
-            offset,
-            index: index as i64,
-            len: names.len(),
-        })
-}
-
 pub fn read_import_table(
     r: &mut BinaryReader,
     header: &PackageHeader,
     names: &[NameTableEntry],
 ) -> Result<Vec<ImportEntry>> {
     r.seek(header.import_offset as u64);
-    let count = header.import_count.max(0) as usize;
+    let count = super::table_count(header.import_count, "import", r.position())?;
     let mut imports = Vec::with_capacity(count.min(1 << 20));
 
     match header.generation {
@@ -57,11 +46,11 @@ pub fn read_import_table(
                     read_compact_index(r)
                 }
             };
-            // Early UE1 (`version < 54`, e.g. v35..v42) stores
+            // Early UE1 (`version < 50`, e.g. v35..v46) stores
             // 4 compact-index FNames (ClassPackage, ClassName, PackageName,
-            // ObjectName) with no int32 PackageIndex; v54+ (e.g. Unreal v200
-            // FireEffect13.utx) uses int32 PackageIndex.
-            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 54;
+            // ObjectName) with no int32 PackageIndex; v50+ (1998 Unreal
+            // v50/v53 music packages) uses int32 PackageIndex.
+            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 50;
             for _ in 0..count {
                 let offset = r.position();
                 let class_package = resolve_name(names, index(r)?, offset)?;
@@ -89,17 +78,22 @@ pub fn read_import_table(
             for _ in 0..count {
                 let offset = r.position();
                 let class_package_idx = r.read_i32()?;
-                let _class_package_number = r.read_i32()?;
+                let class_package_number = r.read_i32()?;
                 let class_name_idx = r.read_i32()?;
-                let _class_name_number = r.read_i32()?;
+                let class_name_number = r.read_i32()?;
                 let outer = ObjectRef::from_raw(r.read_i32()?);
                 let object_name_idx = r.read_i32()?;
-                let _object_name_number = r.read_i32()?;
+                let object_name_number = r.read_i32()?;
                 imports.push(ImportEntry {
-                    class_package: resolve_name(names, class_package_idx, offset)?,
-                    class_name: resolve_name(names, class_name_idx, offset)?,
+                    class_package: resolve_fname(
+                        names,
+                        class_package_idx,
+                        class_package_number,
+                        offset,
+                    )?,
+                    class_name: resolve_fname(names, class_name_idx, class_name_number, offset)?,
                     outer,
-                    object_name: resolve_name(names, object_name_idx, offset)?,
+                    object_name: resolve_fname(names, object_name_idx, object_name_number, offset)?,
                 });
             }
         }
@@ -110,12 +104,12 @@ pub fn read_import_table(
             for _ in 0..count {
                 let offset = r.position();
                 let class_package_idx = r.read_i32()?;
-                let _class_package_number = r.read_i32()?;
+                let class_package_number = r.read_i32()?;
                 let class_name_idx = r.read_i32()?;
-                let _class_name_number = r.read_i32()?;
+                let class_name_number = r.read_i32()?;
                 let outer = ObjectRef::from_raw(r.read_i32()?);
                 let object_name_idx = r.read_i32()?;
-                let _object_name_number = r.read_i32()?;
+                let object_name_number = r.read_i32()?;
                 if editor && header.file_version_ue4 >= VER_UE4_NON_OUTER_PACKAGE_IMPORT {
                     r.skip(8)?; // PackageName FName
                 }
@@ -124,10 +118,15 @@ pub fn read_import_table(
                 }
 
                 imports.push(ImportEntry {
-                    class_package: resolve_name(names, class_package_idx, offset)?,
-                    class_name: resolve_name(names, class_name_idx, offset)?,
+                    class_package: resolve_fname(
+                        names,
+                        class_package_idx,
+                        class_package_number,
+                        offset,
+                    )?,
+                    class_name: resolve_fname(names, class_name_idx, class_name_number, offset)?,
                     outer,
-                    object_name: resolve_name(names, object_name_idx, offset)?,
+                    object_name: resolve_fname(names, object_name_idx, object_name_number, offset)?,
                 });
             }
         }

@@ -1715,13 +1715,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn runtime_defaults_use_mesh_identity_and_only_native_triggers() {
+    fn runtime_mesh() -> IrSkeletalMesh {
         let mut mesh = IrSkeletalMesh::new("test");
         for bone in ["Spine1", "Spine2", "Neck", "L Clavicle", "R Clavicle"] {
             mesh.skeleton
                 .add_bone(IrBone::new(format!("Bip01 {bone}"), -1));
         }
+        mesh
+    }
+
+    #[test]
+    fn runtime_defaults_use_mesh_identity_and_only_native_triggers() {
+        let mesh = runtime_mesh();
         let source = [sample()];
         let mut b = baker(&mesh, &source, vec![direct("Move", 0.)]);
         b.copy("Idle_Rifle", &["Move"], 1.);
@@ -1752,12 +1757,76 @@ mod tests {
     }
 
     #[test]
-    fn heavy_armor_rows_need_its_agent_and_turning_action() {
-        let mut mesh = IrSkeletalMesh::new("test");
-        for bone in ["Spine1", "Spine2", "Neck", "L Clavicle", "R Clavicle"] {
-            mesh.skeleton
-                .add_bone(IrBone::new(format!("Bip01 {bone}"), -1));
+    fn runtime_crouched_turns_use_stock_source_and_timing() {
+        let mesh = runtime_mesh();
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("Crouch", 0.)]);
+        for name in ["Crouch_TurnL", "Crouch_TurnR"] {
+            b.copy(name, &["Crouch"], 1.);
         }
+        let mut rules = rules::Rules::personality(&b).unwrap();
+        let mut slots = BTreeMap::new();
+        for (name, (_, mut slot)) in b.clips {
+            slot.agent = "MercMaleD".into();
+            slot.agent_action = "stock".into();
+            slot.deviation = true;
+            slot.rate = 24.;
+            slot.duration_s = 0.75;
+            slots.insert(name, slot);
+        }
+        rules.follow_stock_arms(&slots);
+        let json = serde_json::to_value(rules).unwrap();
+        let rows = json["actions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["agent"], "MercMaleD");
+            assert_eq!(row["agent_action"], "stock");
+            assert_eq!(row["fps"], 24.);
+            assert_eq!(row["duration_s"], 0.75);
+        }
+    }
+
+    #[test]
+    fn runtime_stock_switch_keeps_its_release() {
+        let mesh = runtime_mesh();
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("Move", 0.)]);
+        b.gal = gal_actions("action Move { blend 0.4; }");
+        b.copy("RunF", &["Move"], 1.);
+        b.copy("Weapon_Switch", &["Move"], 1.);
+        let mut rules = rules::Rules::personality(&b).unwrap().finish(&b).unwrap();
+        let uc = rules.unrealscript("Demo", "Demo.Demo", "").unwrap();
+        assert!(
+            uc.contains("Slot=Weapon_Switch,Clip=Weapon_Switch,BlendIn=0.4,Hold=0,BlendOut=0.4")
+        );
+        b.clips.get_mut("Weapon_Switch").unwrap().1.deviation = true;
+        let slots = b.clips.into_iter().map(|(k, (_, s))| (k, s)).collect();
+        rules.follow_stock_arms(&slots);
+        let json = serde_json::to_value(&rules).unwrap();
+        assert_eq!(json["actions"][1]["sequence"], "Weapon_Switch");
+        assert_eq!(json["actions"][1]["blend_out_s"], f64::from(0.12_f32));
+        let uc = rules.unrealscript("Demo", "Demo.Demo", "").unwrap();
+        assert!(uc.contains(
+            "Slot=Weapon_Switch,Clip=Weapon_Switch,BlendIn=0.07538,Hold=0,BlendOut=0.12"
+        ));
+    }
+
+    #[test]
+    fn runtime_duck_walk_hold_is_upper_body() {
+        let mesh = runtime_mesh();
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("U_N_LG_DuckWalkFire", 0.)]);
+        b.copy("U2_LG_DuckWalk", &["U_N_LG_DuckWalkFire"], 1.);
+        let rules = rules::Rules::personality(&b).unwrap().finish(&b).unwrap();
+        let json = serde_json::to_value(&rules).unwrap();
+        assert_eq!(json["actions"][0]["upper_body"], true);
+        let uc = rules.unrealscript("Demo", "Demo.Demo", "").unwrap();
+        assert!(uc.contains("Stance=CrouchWalk,Clip=U2_LG_DuckWalk,"));
+    }
+
+    #[test]
+    fn heavy_armor_rows_need_its_agent_and_turning_action() {
+        let mesh = runtime_mesh();
         let source = [sample()];
         let make = |agent: &'static str, gal: &'static str| {
             let mut b = baker(&mesh, &source, vec![direct("U_N_LG_Fire", 0.)]);
@@ -1778,10 +1847,9 @@ mod tests {
             let rules = rules::Rules::personality(&b).unwrap().finish(&b).unwrap();
             rules.unrealscript("Demo", "Demo.Demo", "").unwrap()
         };
-        let heavy = make(
-            "HeavyArmorAnimsAgent.gem",
-            "action A_S_Turning { blend 0.2; set AnimUpper {} }",
-        );
+        let turning = "action A_S_Turning { blend 0.2; set AnimUpper {} }";
+        let heavy = make("HeavyArmorAnimsAgent.gem", turning);
+        assert_eq!(heavy, make("heavyarmorAnimsAgent.gem", turning));
         assert_eq!(heavy.matches("    Holds(").count(), 4);
         assert!(!heavy.contains("Stance=Walk") && !heavy.contains("Stance=Crouch"));
         assert_eq!(heavy.matches("bClearUpper=True").count(), 4);

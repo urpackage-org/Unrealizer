@@ -113,7 +113,10 @@ fn clear_camera(map: &ViewMesh, look: Vec3, cam: Vec3) -> Vec3 {
         return cam;
     }
     match ray_hit(map, look, d / len, len) {
-        Some(hit) => look + d / len * (hit - 24.0).max(len * 0.25),
+        Some(hit) => {
+            let distance = (hit - 24.0).max(len * 0.25);
+            look + d / len * if distance >= hit { hit * 0.9 } else { distance }
+        }
         None => cam,
     }
 }
@@ -366,9 +369,7 @@ pub fn duel(spec: &DuelSpec, map: &ViewMesh) -> anyhow::Result<Movie> {
     let wide_fov = {
         let dist = wide0.distance(wide_look).max(1.0);
         let half_w = span * 0.62 / dist;
-        (2.0 * (half_w / (16.0 / 9.0)).atan())
-            .to_degrees()
-            .clamp(30.0, 80.0)
+        super::vertical_to_unreal_fov(2.0 * (half_w / (16.0 / 9.0)).atan()).clamp(30.0, 80.0)
     };
     let push = (wide_look - wide0) * 0.12;
     let wide1 = if sees(wide0 + push) {
@@ -651,17 +652,18 @@ pub fn ut2004_fighter(character: &Path, asset: Option<&str>, weapon: &str) -> Fi
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::scene::{AssetKind, Spawn, ViewSection};
 
-    fn room() -> ViewMesh {
+    pub(in crate::movie) fn room() -> ViewMesh {
         // A floor 4000 square at z=0 and a wall across x=2500.
         let mut m = ViewMesh {
             name: "room".into(),
             kind: AssetKind::StaticMesh,
             game: None,
             source: String::new(),
+            meters_per_unit: 0.01,
             positions: vec![
                 [-2000.0, -2000.0, 0.0],
                 [4000.0, -2000.0, 0.0],
@@ -738,5 +740,22 @@ mod tests {
                 assert!(k.pos[0] < 2500.0, "{:?}", k.pos);
             }
         }
+    }
+
+    #[test]
+    fn nearby_wall_stays_behind_the_camera() {
+        let map = room();
+        let look = Vec3::new(2480.0, 0.0, 100.0);
+        let cam = clear_camera(&map, look, look + Vec3::X * 200.0);
+        assert!(cam.x < 2500.0 && line_clear(&map, look, cam));
+    }
+
+    #[test]
+    fn wide_lens_fits_both_fighters() {
+        let movie = duel(&DuelSpec::default(), &room()).unwrap();
+        let cam = movie.camera_at(0.0).unwrap();
+        let look = Vec3::from(movie.cameras[0].keys[0].look_at.unwrap());
+        let half_width = cam.eye.distance(look) * (cam.fov_y * 0.5).tan() * 16.0 / 9.0;
+        assert!((half_width - 620.0).abs() < 0.01);
     }
 }

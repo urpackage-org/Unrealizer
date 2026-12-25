@@ -573,11 +573,16 @@ pub fn read_golem_character(
     }
 
     // Material slots.
-    let bp_material_paths = blueprint
-        .map(|bp| file.prop_strings(bp, "Material"))
+    let overrides = blueprint
+        .map(|bp| indexed_string_props(file, bp, "Material"))
         .filter(|v| !v.is_empty())
-        .or_else(|| common_bp.map(|cbp| file.prop_strings(cbp, "Material")))
+        .or_else(|| common_bp.map(|cbp| indexed_string_props(file, cbp, "Material")))
         .unwrap_or_default();
+    let mut bp_material_paths = Vec::new();
+    for (index, path) in overrides {
+        bp_material_paths.resize(usize::from(index) + 1, None);
+        bp_material_paths[usize::from(index)] = Some(path);
+    }
 
     let mut material_slots = match mat_child {
         Some((mf, mo)) => read_materials(mf, mo, &bp_material_paths)?,
@@ -593,7 +598,11 @@ pub fn read_golem_character(
         material_slots.push(GolemMaterialSlot {
             slot_name: format!("Slot{idx}"),
             texture_name: None,
-            material_path: bp_material_paths.get(idx).map(|s| (*s).to_string()),
+            material_path: bp_material_paths
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(str::to_string),
             two_sided: false,
             blended: false,
         });
@@ -760,16 +769,13 @@ fn compute_bind_world_positions(skel: &IrSkeleton, raw: &[RawBindBone]) -> Vec<[
         i: usize,
         skel: &IrSkeleton,
         raw: &[RawBindBone],
-        cache: &mut [Option<([f32; 3], [f32; 4])>],
+        cache: &mut [Option<RawBindBone>],
         visiting: &mut [bool],
-    ) -> ([f32; 3], [f32; 4]) {
+    ) -> RawBindBone {
         if let Some(v) = cache[i] {
             return v;
         }
-        let pose = raw.get(i).copied().unwrap_or(RawBindBone {
-            translation: [0.0, 0.0, 0.0],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-        });
+        let pose = raw[i];
         let parent = skel
             .bones
             .get(i)
@@ -777,15 +783,20 @@ fn compute_bind_world_positions(skel: &IrSkeleton, raw: &[RawBindBone]) -> Vec<[
             .filter(|&p| p >= 0 && (p as usize) < raw.len() && !visiting[p as usize]);
         let res = if let Some(p) = parent {
             visiting[i] = true;
-            let (pt, pr) = resolve(p as usize, skel, raw, cache, visiting);
+            let parent = resolve(p as usize, skel, raw, cache, visiting);
             visiting[i] = false;
-            let rt = quat_rotate(pr, pose.translation);
-            (
-                [pt[0] + rt[0], pt[1] + rt[1], pt[2] + rt[2]],
-                quat_normalize(quat_mul(pr, pose.rotation)),
-            )
+            let offset = std::array::from_fn(|k| pose.translation[k] * parent.scale[k]);
+            let rt = quat_rotate(parent.rotation, offset);
+            RawBindBone {
+                translation: std::array::from_fn(|k| parent.translation[k] + rt[k]),
+                rotation: quat_normalize(quat_mul(parent.rotation, pose.rotation)),
+                scale: std::array::from_fn(|k| parent.scale[k] * pose.scale[k]),
+            }
         } else {
-            (pose.translation, quat_normalize(pose.rotation))
+            RawBindBone {
+                rotation: quat_normalize(pose.rotation),
+                ..pose
+            }
         };
         cache[i] = Some(res);
         res
@@ -795,7 +806,7 @@ fn compute_bind_world_positions(skel: &IrSkeleton, raw: &[RawBindBone]) -> Vec<[
     let mut cache = vec![None; n];
     let mut visiting = vec![false; n];
     (0..n)
-        .map(|i| g2u_vec3(resolve(i, skel, raw, &mut cache, &mut visiting).0))
+        .map(|i| g2u_vec3(resolve(i, skel, raw, &mut cache, &mut visiting).translation))
         .collect()
 }
 
@@ -1062,6 +1073,7 @@ fn read_triangles(file: &GolemFile<'_>, obj: &GolemObject) -> Result<(Vec<GemTri
 struct RawBindBone {
     translation: [f32; 3],
     rotation: [f32; 4],
+    scale: [f32; 3],
 }
 
 type ResolvedHierarchy = (IrSkeleton, Vec<RawBindBone>, Option<String>, Option<String>);
@@ -1116,6 +1128,7 @@ fn resolve_hierarchy<'a>(
                         RawBindBone {
                             translation: [0.0, 0.0, 0.0],
                             rotation: [0.0, 0.0, 0.0, 1.0],
+                            scale: [1.0; 3],
                         };
                         n
                     ],
@@ -1147,6 +1160,7 @@ fn resolve_hierarchy<'a>(
             RawBindBone {
                 translation: [0.0, 0.0, 0.0],
                 rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
             };
             count
         ],
@@ -1245,6 +1259,7 @@ fn read_bone_hierarchy(
         raw_poses.push(RawBindBone {
             translation: t,
             rotation: q,
+            scale: s,
         });
     }
     Ok((skel, raw_poses))
@@ -1253,7 +1268,7 @@ fn read_bone_hierarchy(
 fn read_materials(
     file: &GolemFile<'_>,
     obj: &GolemObject,
-    bp_material_paths: &[&str],
+    bp_material_paths: &[Option<&str>],
 ) -> Result<Vec<GolemMaterialSlot>> {
     let data = file.data(obj);
     let mc = file.prop_u32(obj, "MaterialCount").unwrap_or(0) as usize;
@@ -1306,6 +1321,7 @@ fn read_materials(
         let material_path = bp_material_paths
             .get(i)
             .copied()
+            .flatten()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
@@ -1553,9 +1569,11 @@ fn read_bone_frames(
         let Some(bone_idx) = used_bones[bi] else {
             continue;
         };
-        let has_scale = s_keys[bi]
-            .iter()
-            .any(|&(_, s)| !crate::ir::animation::is_identity_scale(s));
+        let has_scale = !s_keys[bi].is_empty()
+            && (!crate::ir::animation::is_identity_scale(bind_poses[bone_idx].scale)
+                || s_keys[bi]
+                    .iter()
+                    .any(|&(_, s)| !crate::ir::animation::is_identity_scale(s)));
         if t_keys[bi].is_empty() && r_keys[bi].is_empty() && !has_scale {
             continue;
         }
@@ -1910,8 +1928,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn synthetic_lgem_round_trip_to_gltf() {
+    fn synthetic_lgem(material_slot: u16) -> LgemBuilder {
         let mut b = LgemBuilder::new();
         let root_n = b.intern("RootBone");
         let child_n = b.intern("ChildBone");
@@ -1920,10 +1937,12 @@ mod tests {
         hier[0..4].copy_from_slice(&root_n.to_le_bytes());
         hier[4..8].copy_from_slice(&(-1i32).to_le_bytes());
         hier[32..36].copy_from_slice(&1.0f32.to_le_bytes());
+        hier[36..48].copy_from_slice(&1.0f32.to_le_bytes().repeat(3));
         hier[88..92].copy_from_slice(&child_n.to_le_bytes());
         hier[92..96].copy_from_slice(&0i32.to_le_bytes());
         hier[100..104].copy_from_slice(&10.0f32.to_le_bytes());
         hier[120..124].copy_from_slice(&1.0f32.to_le_bytes());
+        hier[124..136].copy_from_slice(&2.0f32.to_le_bytes().repeat(3));
         let hier_ref = b.add_obj(
             "TestHier",
             "GemBoneHierarchy",
@@ -1999,7 +2018,7 @@ mod tests {
         tris[0..4].copy_from_slice(&1u32.to_le_bytes());
         tris[8..12].copy_from_slice(&3u32.to_le_bytes());
         tris[24..28].copy_from_slice(&1u32.to_le_bytes());
-        for v in [0u16, 0, 1, 2] {
+        for v in [material_slot, 0, 1, 2] {
             tris.extend_from_slice(&v.to_le_bytes());
         }
         let tris_ref = b.add_obj("TestTris", "GemTriangles", tris, vec![]);
@@ -2044,7 +2063,7 @@ mod tests {
             vec![],
             vec![
                 ("Model", model_ref, PROP_OBJ_REF, 0),
-                ("Material", bp_mat_idx, PROP_STRING, 0),
+                ("Material", bp_mat_idx, PROP_STRING, material_slot),
             ],
         );
 
@@ -2075,7 +2094,55 @@ mod tests {
             ],
         );
 
+        b
+    }
+
+    #[test]
+    fn sparse_blueprint_material_keeps_its_slot() {
+        let raw = synthetic_lgem(2).build();
+        let parsed = GolemFile::parse(&raw).unwrap();
+        let data = read_golem_character(&parsed, None, &[]).unwrap();
+        assert_eq!(data.material_slots[0].material_path, None);
+        assert_eq!(data.material_slots[1].material_path, None);
+        assert_eq!(
+            data.material_slots[2].material_path.as_deref(),
+            Some("MattT.Char.TestMat")
+        );
+    }
+
+    #[test]
+    fn unit_scale_keys_reset_scaled_bind_pose_in_gltf() {
+        let mut b = synthetic_lgem(0);
+        let mut frames = b.intern("ChildBone").to_le_bytes().to_vec();
+        frames.extend([0, 0, 1]); // scale only
+        frames.extend([0; FRAME_INFO_SIZE]);
+        frames.extend(1.0f32.to_le_bytes().repeat(3));
+        b.add_obj(
+            "Reset",
+            "GemBoneFrames",
+            frames,
+            vec![
+                ("UsedBoneCount", 1, PROP_INT, 0),
+                ("FrameCount", 1, PROP_INT, 0),
+                ("ScaleCount", 1, PROP_INT, 0),
+            ],
+        );
         let raw = b.build();
+        let parsed = GolemFile::parse(&raw).unwrap();
+        let data = read_golem_character(&parsed, None, &[]).unwrap();
+        assert_eq!(data.character.skeleton.bones[1].bind_scale, [2.0; 3]);
+        assert_eq!(data.character.animations[1].tracks[0].scales, [[1.0; 3]]);
+        let doc = export_character(&data.character, "hero.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        assert_eq!(
+            json["animations"][1]["channels"][0]["target"]["path"],
+            "scale"
+        );
+    }
+
+    #[test]
+    fn synthetic_lgem_round_trip_to_gltf() {
+        let raw = synthetic_lgem(0).build();
         let summary = inspect_golem(&raw).expect("inspect synthetic LGEM");
         assert_eq!(summary.blueprints, vec!["Hero"]);
         assert_eq!(summary.animations, vec!["WaveAnim"]);
@@ -2170,6 +2237,20 @@ mod tests {
         assert!((world[1][0] - 11.0).abs() < 1e-4);
         assert!((world[1][1] - 3.0).abs() < 1e-4);
         assert!((world[1][2] - 2.0).abs() < 1e-4);
+        let mut scaled = raw;
+        scaled[0].translation = [0.0; 3];
+        scaled[0].rotation = [0.0, 0.0, 0.0, 1.0];
+        scaled[0].scale = [2.0, 1.0, 1.0];
+        scaled[1].translation = [3.0, 0.0, 0.0];
+        scaled[1].scale = [3.0, 1.0, 1.0];
+        skel.add_bone(IrBone::new("Tip", 1));
+        scaled.push(RawBindBone {
+            translation: [1.0, 0.0, 0.0],
+            ..scaled[1]
+        });
+        let world = compute_bind_world_positions(&skel, &scaled);
+        assert_eq!(world[1], [6.0, 0.0, 0.0]);
+        assert_eq!(world[2], [12.0, 0.0, 0.0]);
         let _ = hier;
 
         let bp = gf.objects.iter().find(|o| o.name == "Wep");

@@ -14,7 +14,7 @@ use crate::package::header::{
     VER_UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID, VER_UE5_SCRIPT_SERIALIZATION_OFFSET,
     VER_UE5_TRACK_OBJECT_EXPORT_IS_INHERITED,
 };
-use crate::package::name_table::NameTableEntry;
+use crate::package::name_table::{resolve_fname, resolve_name, NameTableEntry};
 use crate::package::object_ref::ObjectRef;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +86,7 @@ pub fn read_export_table(
     names: &[NameTableEntry],
 ) -> Result<Vec<ExportEntry>> {
     r.seek(header.export_offset as u64);
-    let count = header.export_count.max(0) as usize;
+    let count = super::table_count(header.export_count, "export", r.position())?;
     let mut exports = Vec::with_capacity(count.min(1 << 20));
 
     match header.generation {
@@ -107,9 +107,9 @@ pub fn read_export_table(
                     read_compact_index(r)
                 }
             };
-            // Early UE1 (`version < 54`, e.g. v35..v42) omits
+            // Early UE1 (`version < 50`, e.g. v35..v46) omits
             // the int32 `PackageIndex` (`outer`) field.
-            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 54;
+            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 50;
             for _ in 0..count {
                 let (class, super_field) = if proto_ue3 {
                     (r.read_i32()?, r.read_i32()?)
@@ -130,13 +130,7 @@ pub fn read_export_table(
                     })
                 };
                 let name_offset = r.position();
-                let object_name = names
-                    .get(index(r)?.max(0) as usize)
-                    .map(|n| n.name.clone())
-                    .ok_or_else(|| crate::error::ParseError::InvalidData {
-                        offset: name_offset,
-                        message: "export object name index out of range".into(),
-                    })?;
+                let object_name = resolve_name(names, index(r)?, name_offset)?;
                 let flags = r.read_u32()? as u64;
                 let serial_size = index(r)? as i64;
                 let serial_offset = if proto_ue3 || serial_size != 0 {
@@ -179,14 +173,8 @@ pub fn read_export_table(
                 let outer = ObjectRef::from_raw(r.read_i32()?);
                 let name_offset = r.position();
                 let name_idx = r.read_i32()?;
-                let _name_number = r.read_i32()?;
-                let object_name = names
-                    .get(name_idx.max(0) as usize)
-                    .map(|n| n.name.clone())
-                    .ok_or_else(|| crate::error::ParseError::InvalidData {
-                        offset: name_offset,
-                        message: "export object name index out of range".into(),
-                    })?;
+                let name_number = r.read_i32()?;
+                let object_name = resolve_fname(names, name_idx, name_number, name_offset)?;
                 let archetype = if header.version >= VERSION_HAS_ARCHETYPE {
                     ObjectRef::from_raw(r.read_i32()?)
                 } else {
@@ -234,7 +222,7 @@ pub fn read_export_table(
                 let outer = ObjectRef::from_raw(r.read_i32()?);
                 let name_offset = r.position();
                 let name_idx = r.read_i32()?;
-                let _name_number = r.read_i32()?;
+                let name_number = r.read_i32()?;
                 let flags = r.read_u32()? as u64;
                 let (serial_size, serial_offset) = if ue4 >= VER_UE4_64BIT_EXPORTMAP_SERIALSIZES {
                     (r.read_i64()?, r.read_i64()?)
@@ -269,13 +257,7 @@ pub fn read_export_table(
                     r.skip(16)?; // ScriptSerializationStart/EndOffset
                 }
 
-                let object_name = names
-                    .get(name_idx.max(0) as usize)
-                    .map(|n| n.name.clone())
-                    .ok_or_else(|| crate::error::ParseError::InvalidData {
-                        offset: name_offset,
-                        message: "export object name index out of range".into(),
-                    })?;
+                let object_name = resolve_fname(names, name_idx, name_number, name_offset)?;
 
                 exports.push(ExportEntry {
                     class,

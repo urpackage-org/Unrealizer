@@ -314,6 +314,7 @@ impl Rules {
             let upper = s.agent_action.starts_with("U_N_")
                 && (ambient
                     || fire
+                    || s.agent_action.ends_with("_DuckWalkFire")
                     || s.agent_action.ends_with("_Activate")
                     || s.agent_action.ends_with("_Deactivate"));
             self.actions.push(Action {
@@ -423,8 +424,8 @@ impl Rules {
         }
         self.footsteps
             .retain(|row| !row["sequence"].as_str().is_some_and(sideways));
-        // The sidesteps are stock's clips on Unreal II's blends.
-        for a in self.actions.iter_mut().filter(|a| sideways(&a.sequence)) {
+        // Sidesteps and crouched turns use stock clips on Unreal II's blends.
+        for a in self.actions.iter_mut().filter(|a| stock_step(&a.sequence)) {
             let slot = &slots[&a.sequence];
             a.runtime_sequence = a.sequence.clone();
             a.agent = slot.agent.clone();
@@ -676,7 +677,7 @@ impl Rules {
             if fire {
                 t.blend_in_s = self.fire_blend_s;
                 t.blend_out_s = 0.12;
-            } else if slot == "Weapon_Switch" {
+            } else if slot == "Weapon_Switch" && !self.stock_arms {
                 t.blend_out_s = run;
             } else if !a.baked_envelope && t.hold_s > 0. {
                 // An authored one-shot's lock includes the incoming tween.
@@ -734,7 +735,7 @@ impl Rules {
         let mut index = 0;
         let heavy = self
             .action("U2_LG_AmbientAlert")
-            .is_some_and(|a| a.agent.contains("HeavyArmor"));
+            .is_some_and(|a| a.agent.to_ascii_lowercase().contains("heavyarmor"));
         for (weapon, family) in [("LG", "Idle_Rifle"), ("SH", "Idle_Biggun")] {
             for (stance, state) in [
                 ("Stand", "AmbientAlert"),

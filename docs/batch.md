@@ -29,7 +29,7 @@ The output mirrors the source layout, one folder per package
 |---|---|---|
 | A map (`Level`) | `map/` (glTF scene + `map.json`, same as `convert --to gltf`) | UE1, UE2 |
 | Skeletal or vertex meshes | `meshes/<Name>/` glTF closure per mesh | UE1, UE2, UE3 |
-| Static meshes | `static-meshes/<Name>.gltf` with its textures in `static-meshes/textures/` (same materials as `convert --asset <Name> --to gltf`) | UE2 |
+| Static meshes | `static-meshes/<Name>.gltf` with its textures in `static-meshes/textures/` (same materials as `convert --asset <Name> --to gltf`) | UE2, UE3 |
 | Textures | `textures/<Name>.png` | UE1-UE5 |
 | Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV), Xbox XACT v2/v3 wave banks |
 

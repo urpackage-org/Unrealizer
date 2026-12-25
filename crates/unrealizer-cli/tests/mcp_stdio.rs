@@ -275,10 +275,11 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
                 }
                 "open" => {
                     let cmd = &req["command"];
-                    assert_eq!(cmd["path"], "game.pak");
+                    let cwd = std::env::current_dir().unwrap();
+                    assert_eq!(cmd["path"], json!(cwd.join("game.pak")));
                     assert_eq!(cmd["archive_entry"], "Content/Mesh.uasset");
                     assert_eq!(cmd["ue"], "5.1");
-                    assert_eq!(cmd["usmap"], "game.usmap");
+                    assert_eq!(cmd["usmap"], json!(cwd.join("game.usmap")));
                     assert_eq!(cmd["aes_key"], "test-key");
                     json!({ "ok": true, "data": { "running": true } })
                 }

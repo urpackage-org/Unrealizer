@@ -263,13 +263,59 @@ fn flip(mesh: &mut Mesh, t: usize) {
     }
 }
 
-/// Make neighbouring faces agree, then turn each closed-ish piece so it faces
-/// outward (positive volume). Returns the number of faces flipped.
+// A consistently inward shell can bound a cavity. Test its six extreme
+// vertices against the signed solid angle of the other faces as loaded.
+fn enclosed(mesh: &Mesh, piece: &[u32]) -> bool {
+    if piece.len() == mesh.triangles.len() {
+        return false;
+    }
+    let mut member = vec![false; mesh.triangles.len()];
+    let mut extremes = [mesh.corner(piece[0] as usize, 0); 6];
+    for &t in piece {
+        member[t as usize] = true;
+        for k in 0..3 {
+            let p = mesh.corner(t as usize, k);
+            for axis in 0..3 {
+                if p[axis] < extremes[axis][axis] {
+                    extremes[axis] = p;
+                }
+                if p[axis] > extremes[axis + 3][axis] {
+                    extremes[axis + 3] = p;
+                }
+            }
+        }
+    }
+    extremes.iter().all(|p| {
+        let mut angle = 0.0;
+        for (t, tri) in mesh.triangles.iter().enumerate() {
+            if member[t] {
+                continue;
+            }
+            let [a, b, c] = tri.map(|v| mesh.positions[v as usize].as_dvec3() - p.as_dvec3());
+            let (x, y, z) = (a.length(), b.length(), c.length());
+            angle += a
+                .dot(b.cross(c))
+                .atan2(x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y);
+        }
+        // Each term is half a solid angle, so a full winding sums to 2π.
+        angle > std::f64::consts::PI
+    })
+}
+
+/// Orient connected faces consistently, keeping inward cavity walls.
 pub fn orient(mesh: &mut Mesh) -> usize {
+    // Only a model without holes can be hollow on purpose: game meshes have
+    // open parts, and mirrored pieces sunk into them must still face out.
+    let holes = edge_map(mesh).values().any(|faces| faces.len() == 1);
+    orient_pieces(mesh, !holes)
+}
+
+/// [`orient`]; inward shells are kept only when the model may be `hollow`.
+pub(crate) fn orient_pieces(mesh: &mut Mesh, hollow: bool) -> usize {
     let edges = edge_map(mesh);
     let n = mesh.triangles.len();
     let mut visited = vec![false; n];
-    let mut flipped = 0;
+    let mut reverse = vec![false; n];
     let mut piece: Vec<u32> = Vec::new();
     for seed in 0..n {
         if visited[seed] {
@@ -277,27 +323,34 @@ pub fn orient(mesh: &mut Mesh) -> usize {
         }
         visited[seed] = true;
         piece.clear();
+        let mut closed_consistent = true;
         let mut queue = vec![seed as u32];
         while let Some(t) = queue.pop() {
             piece.push(t);
-            let tri = mesh.triangles[t as usize];
+            // Walk the face as it will be after flipping: the order decides
+            // the outcome on non-manifold meshes.
+            let mut tri = mesh.triangles[t as usize];
+            if reverse[t as usize] {
+                tri.swap(1, 2);
+            }
             for k in 0..3 {
                 let (a, b) = (tri[k], tri[(k + 1) % 3]);
                 let Some(faces) = edges.get(&key(a, b)) else {
                     continue;
                 };
                 if faces.len() != 2 {
+                    closed_consistent = false;
                     continue;
                 }
                 let o = if faces[0] == t { faces[1] } else { faces[0] };
+                let disagree = has_directed(&mesh.triangles[o as usize], a, b);
+                // True when the two faces already agreed as loaded.
+                closed_consistent &= disagree == reverse[t as usize];
                 if visited[o as usize] {
                     continue;
                 }
                 visited[o as usize] = true;
-                if has_directed(&mesh.triangles[o as usize], a, b) {
-                    flip(mesh, o as usize);
-                    flipped += 1;
-                }
+                reverse[o as usize] = disagree;
                 queue.push(o);
             }
         }
@@ -307,16 +360,60 @@ pub fn orient(mesh: &mut Mesh) -> usize {
         for &t in &piece {
             let tri = mesh.triangles[t as usize];
             let p = |i: u32| mesh.positions[i as usize].as_dvec3();
-            vol += p(tri[0]).dot(p(tri[1]).cross(p(tri[2])));
+            let v = p(tri[0]).dot(p(tri[1]).cross(p(tri[2])));
+            vol += if reverse[t as usize] { -v } else { v };
         }
-        if vol < 0.0 {
+        if vol < 0.0 && !(hollow && closed_consistent && enclosed(mesh, &piece)) {
             for &t in &piece {
-                flip(mesh, t as usize);
+                reverse[t as usize] ^= true;
             }
-            flipped += piece.len();
+        }
+    }
+    let mut flipped = 0;
+    for (t, change) in reverse.into_iter().enumerate() {
+        if change {
+            flip(mesh, t);
+            flipped += 1;
         }
     }
     flipped
+}
+
+/// Follow directed edges (start → ends) into closed loops. Outlines that share
+/// a corner come out as separate loops, so no loop visits a vertex twice. Edges
+/// that lead nowhere are left out, and then the bool is false.
+pub(crate) fn closed_loops(mut edges: HashMap<u32, Vec<u32>>) -> (Vec<Vec<u32>>, bool) {
+    // Outlines that touch are always walked in the same order.
+    for ends in edges.values_mut() {
+        ends.sort_unstable();
+    }
+    let mut starts: Vec<u32> = edges.keys().copied().collect();
+    starts.sort_unstable();
+    let (mut loops, mut all_closed) = (Vec::new(), true);
+    for s in starts {
+        while let Some(first) = edges.get_mut(&s).and_then(|v| v.pop()) {
+            let mut path = vec![s];
+            let mut place = HashMap::from([(s, 0)]);
+            let mut next = Some(first);
+            while let Some(v) = next {
+                if let Some(&i) = place.get(&v) {
+                    // Back on the path: that part is a loop, go on from `v`.
+                    let lp = path.split_off(i);
+                    for gone in &lp {
+                        place.remove(gone);
+                    }
+                    if lp.len() >= 3 {
+                        loops.push(lp);
+                    }
+                }
+                place.insert(v, path.len());
+                path.push(v);
+                next = edges.get_mut(&v).and_then(|ends| ends.pop());
+            }
+            all_closed &= path.len() == 1;
+        }
+    }
+    (loops, all_closed)
 }
 
 /// Close every boundary loop with new triangles (planar-ish holes get a
@@ -353,36 +450,14 @@ pub fn fill_holes(mesh: &mut Mesh) -> usize {
         }
     }
 
-    let mut starts: Vec<u32> = out_edges.keys().copied().collect();
-    starts.sort_unstable();
-    let mut filled = 0;
     let mut new_tris: Vec<[u32; 3]> = Vec::new();
-    for s in starts {
-        while let Some(next) = out_edges.get_mut(&s).and_then(|v| v.pop()) {
-            // Walk the loop s → next → … → s.
-            let mut lp = vec![s];
-            let mut cur = next;
-            let mut closed = false;
-            for _ in 0..1_000_000 {
-                if cur == s {
-                    closed = true;
-                    break;
-                }
-                lp.push(cur);
-                match out_edges.get_mut(&cur).and_then(|v| v.pop()) {
-                    Some(n) => cur = n,
-                    None => break,
-                }
-            }
-            if !closed || lp.len() < 3 {
-                continue;
-            }
-            // The patch walks the loop backwards so its edges pair up with
-            // the existing faces.
-            lp.reverse();
-            triangulate_loop(&mut mesh.positions, &lp, &mut new_tris);
-            filled += 1;
-        }
+    let (loops, _) = closed_loops(out_edges);
+    let filled = loops.len();
+    for mut lp in loops {
+        // The patch walks the loop backwards so its edges pair up with
+        // the existing faces.
+        lp.reverse();
+        triangulate_loop(&mut mesh.positions, &lp, &mut new_tris);
     }
     let uvs = mesh.has_uvs();
     let colors = mesh.has_colors();
@@ -586,6 +661,62 @@ pub(crate) mod tests {
         let s = analyze(&m);
         assert!(s.watertight, "{s:?}");
         assert!((s.volume_mm3 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn holes_that_touch_are_always_filled_the_same_way() {
+        let mut m = split_cube(true);
+        let mut other = m.clone();
+        other.transform(|p| p + Vec3::new(1.0, 1.0, 0.0));
+        m.append(&other, 0);
+        weld(&mut m, 1e-4);
+        let filled = |mut m: Mesh| {
+            assert!(fill_holes(&mut m) > 0);
+            m.triangles
+        };
+        let first = filled(m.clone());
+        for _ in 0..32 {
+            assert_eq!(filled(m.clone()), first);
+        }
+    }
+
+    #[test]
+    fn holes_that_share_a_corner_are_filled_one_by_one() {
+        // Two open-bottomed pyramids, tips up and down, meeting at vertex 2.
+        let at = [
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let mut m = Mesh {
+            positions: at.map(Vec3::from).to_vec(),
+            triangles: vec![
+                [0, 1, 5],
+                [1, 2, 5],
+                [2, 0, 5],
+                [2, 3, 6],
+                [3, 4, 6],
+                [4, 2, 6],
+            ],
+            material: vec![0; 6],
+            ..Default::default()
+        };
+        assert_eq!(fill_holes(&mut m), 2);
+        assert_eq!(m.triangles.len(), 8);
+        assert!((0..8).all(|t| m.area(t) > 0.0), "{:?}", m.triangles);
+        assert_eq!(analyze(&m).open_edges, 0);
+    }
+
+    #[test]
+    fn a_loop_on_the_way_to_a_dead_end_is_kept() {
+        let edges = [(0, vec![1]), (1, vec![2]), (2, vec![1, 3]), (3, vec![1])];
+        let (loops, closed) = closed_loops(edges.into());
+        assert_eq!(loops, [[1, 2, 3]]);
+        assert!(!closed);
     }
 
     #[test]

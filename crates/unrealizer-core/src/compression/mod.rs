@@ -23,6 +23,17 @@ use crate::package::PACKAGE_FILE_TAG;
 /// Maximum decompressed size permitted for a single UE3 compressed chunk (256 MiB).
 const MAX_UE3_CHUNK_UNCOMPRESSED: usize = 256 << 20;
 
+// Reading past the advertised output also makes streaming decoders check their trailers.
+fn check_eof(mut decoder: impl std::io::Read) -> std::io::Result<()> {
+    if decoder.read(&mut [0])? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decoded data exceeds the declared size",
+        ));
+    }
+    Ok(())
+}
+
 /// Decompresses a UE3 `FCompressedChunkHeader` block stream (`tag`, `block_size`,
 /// summed sizes, `(compressed, uncompressed)` size pairs per block, then the
 /// compressed sub-blocks back to back) in the caller's byte order. Falls back
@@ -62,6 +73,12 @@ pub fn decompress_ue3_chunk(
         });
     }
     let sum_u = sum_u_i32 as usize;
+    if sum_u != expected {
+        return Err(ParseError::InvalidData {
+            offset: r.position() - 4,
+            message: format!("UE3 chunk declares {sum_u} bytes, expected {expected}"),
+        });
+    }
     let blocks = sum_u.div_ceil(block_size).max(1);
     if r.remaining() < blocks.saturating_mul(8) {
         return Err(ParseError::UnexpectedEof {
@@ -135,6 +152,45 @@ mod tests {
         let data = b"hello world".to_vec();
         let out = decompress(CompressionCodec::None, &data, 5).unwrap();
         assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn tagged_chunk_checks_outer_size_before_reading_blocks() {
+        let header = [PACKAGE_FILE_TAG, 65536, 4, 4]
+            .map(u32::to_le_bytes)
+            .concat();
+        let result = decompress_ue3_chunk(&header, 2, CompressionCodec::Zlib, Endianness::Little);
+        assert!(matches!(result, Err(ParseError::InvalidData { .. })));
+    }
+
+    #[test]
+    fn inline_bulk_rejects_mismatched_chunk_size() {
+        use crate::assets::ue3::texture::read_bulk_payload;
+        let packed = uz2::compress(b"abcd");
+        let size = (packed.len() - 8) as u32;
+        let mut bulk = [
+            2,
+            2,
+            24 + size,
+            0,
+            PACKAGE_FILE_TAG,
+            65536,
+            size,
+            4,
+            size,
+            4,
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        bulk.extend_from_slice(&packed[8..]);
+        assert!(read_bulk_payload(&mut BinaryReader::new(&bulk)).is_err());
+        bulk[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            read_bulk_payload(&mut BinaryReader::new(&bulk))
+                .unwrap()
+                .unwrap(),
+            b"abcd"
+        );
     }
 
     #[test]

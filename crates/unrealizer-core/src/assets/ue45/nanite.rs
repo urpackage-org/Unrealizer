@@ -1721,6 +1721,17 @@ fn page_resolution_order(pages: &[ParsedPage<'_>], page_dependencies: &[u32]) ->
     order
 }
 
+fn parent_page(deps: &[u32], start: u32, count: u32, parent: usize) -> Result<usize> {
+    deps.get(start as usize..)
+        .and_then(|pages| pages.get(..count as usize))
+        .and_then(|pages| pages.get(parent.checked_sub(1)?))
+        .map(|&page| page as usize)
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: 0,
+            message: format!("Nanite parent {parent} outside page dependencies"),
+        })
+}
+
 fn resolve_all_vertex_references(
     pages: &mut [ParsedPage<'_>],
     page_dependencies: &[u32],
@@ -1740,7 +1751,6 @@ fn resolve_all_vertex_references(
             let page_bytes = pages[page_idx].bytes;
             let pdh_off = pages[page_idx].page_disk_header_offset;
             let page_num_vertex_refs = pages[page_idx].page_disk_header.num_vertex_refs as usize;
-            let deps_start = pages[page_idx].dependencies_start as usize;
             let disk_hdr = pages[page_idx].clusters[cluster_idx].disk_header;
             let pos_scale = pages[page_idx].clusters[cluster_idx].header.pos_scale;
 
@@ -1788,17 +1798,12 @@ fn resolve_all_vertex_references(
                 };
 
                 let src_page_idx = if parent_page_index != 0 {
-                    let dep_idx = deps_start + (parent_page_index - 1);
-                    let target_page =
-                        *page_dependencies
-                            .get(dep_idx)
-                            .ok_or_else(|| ParseError::InvalidData {
-                                offset: 0,
-                                message: format!(
-                                    "Nanite PageDependencies index {dep_idx} out of bounds"
-                                ),
-                            })? as usize;
-                    target_page
+                    parent_page(
+                        page_dependencies,
+                        pages[page_idx].dependencies_start,
+                        pages[page_idx].dependencies_num,
+                        parent_page_index,
+                    )?
                 } else {
                     page_idx
                 };
@@ -1856,6 +1861,15 @@ fn resolve_all_vertex_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_cannot_use_next_pages_dependencies() {
+        assert_eq!(parent_page(&[2, 1], 0, 1, 1).unwrap(), 2);
+        assert!(matches!(
+            parent_page(&[2, 1], 0, 1, 2),
+            Err(ParseError::InvalidData { .. })
+        ));
+    }
 
     #[test]
     fn decode_uv_float_round_trips_zero_and_unit_values() {

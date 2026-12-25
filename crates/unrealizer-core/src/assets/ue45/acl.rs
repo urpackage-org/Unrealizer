@@ -501,6 +501,7 @@ pub fn read_acl_database_export(
                 &BulkFiles {
                     data,
                     ubulk,
+                    uptnl: None,
                     start: pkg.header.bulk_data_start_offset,
                     ue4: ctx.ue4,
                 },
@@ -614,10 +615,7 @@ pub fn decode_acl_tracks_with_db(
     let mut seen = vec![false; num_bones];
     let mut tracks = Vec::new();
     for (track_idx, (trans_opt, rot_opt, scales)) in clip.tracks.into_iter().enumerate() {
-        let skel_bone = track_to_skeleton
-            .get(track_idx)
-            .copied()
-            .unwrap_or(track_idx as i32);
+        let skel_bone = super::anim::track_bone_index(track_to_skeleton, track_idx);
         let Ok(bone) = usize::try_from(skel_bone) else {
             continue;
         };
@@ -1390,6 +1388,9 @@ pub(crate) fn decode_raw_acl_clip_with_db(
                     }
                 }
             }
+            if bit > (sample_ordinal + 1) * seg.pose_bits {
+                return Err(bad_data(seg_off, "ACL channels exceed the pose stride"));
+            }
             Ok(())
         };
 
@@ -2003,6 +2004,45 @@ mod tests {
         assert_eq!(decoded.tracks[0].rotations[1], [0.0, 0.0, 0.0, 1.0]);
         assert!((decoded.tracks[1].rotations[2][2] - 0.5).abs() < 1e-5);
         assert!((decoded.tracks[1].rotations[2][3] - (0.75f32).sqrt()).abs() < 1e-5);
+
+        let partial = decode_acl_tracks(&bytes, &[2], 3).unwrap();
+        assert_eq!(partial.tracks.len(), 1);
+        assert_eq!(partial.tracks[0].bone, 2);
+    }
+
+    #[test]
+    fn rejects_acl_pose_stride_smaller_than_translation() {
+        let clip = |pose_bits| {
+            build_synth_acl(SynthClip {
+                version: 10,
+                rot_fmt: ROT_FMT_QUATF_DROP_W_FULL,
+                trans_fmt: VEC_FMT_FULL,
+                num_tracks: 1,
+                num_samples: 2,
+                sample_rate: 30.0,
+                has_database: false,
+                rot_types: &[SUBTRACK_DEFAULT],
+                trans_types: &[SUBTRACK_ANIMATED],
+                const_data: vec![],
+                clip_ranges: vec![],
+                seg_starts: vec![0, 2],
+                segments: vec![(
+                    pose_bits,
+                    vec![],
+                    vec![],
+                    [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+                        .into_iter()
+                        .flat_map(f32::to_be_bytes)
+                        .collect(),
+                )],
+            })
+        };
+        let decoded = decode_acl_tracks(&clip(96), &[], 1).unwrap();
+        assert_eq!(decoded.tracks[0].translations[1], [4.0, 5.0, 6.0]);
+        assert!(matches!(
+            decode_acl_tracks(&clip(0), &[], 1),
+            Err(ParseError::InvalidData { .. })
+        ));
     }
 
     #[test]

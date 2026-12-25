@@ -49,6 +49,29 @@ pub fn meters_per_uu_for_title(title: Option<Title>, raw_height_uu: f32) -> Opti
     })
 }
 
+impl LegacyMeshPlacement {
+    pub(crate) fn scale_axes(&self) -> [f32; 3] {
+        self.scale.map(|s| {
+            if s.is_finite() && s.abs() > 1e-6 {
+                s
+            } else {
+                1.0
+            }
+        })
+    }
+
+    /// UE1 applies the per-axis scale in mesh space, before RotOrigin.
+    pub(crate) fn scaled_offset(&self, point: [f32; 3]) -> [f32; 3] {
+        let scale = self.scale_axes();
+        std::array::from_fn(|i| (point[i] - self.origin[i]) * scale[i])
+    }
+
+    pub(crate) fn nonuniform(&self) -> bool {
+        let [x, y, z] = self.scale_axes();
+        x != y || y != z
+    }
+}
+
 /// Average the axis magnitudes, ignoring mirroring and invalid placements.
 pub fn effective_mesh_scale(placement: Option<&LegacyMeshPlacement>) -> f32 {
     let Some(p) = placement else { return 1.0 };

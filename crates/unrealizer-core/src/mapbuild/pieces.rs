@@ -11,6 +11,8 @@ use crate::assets::common::export_class_name;
 use crate::assets::{ue1, ue2, ue3};
 use crate::convert::character::load_ue2_closure;
 use crate::convert::map::{default_search_dirs, load_map, PackageSearch};
+use crate::files::write_atomic;
+use crate::games::catalog::{identify_package, Title};
 use crate::ir::closure::CharacterSource;
 use crate::ir::level::IrActor;
 use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
@@ -29,6 +31,7 @@ use super::{pickup, CropBox, Csg, ItemKind, MapItem, MapProject, TargetGame};
 #[derive(Debug, Clone)]
 pub struct Piece {
     pub geometry: Geometry,
+    pub is_map: bool,
     /// `StaticMesh'Pkg.Group.Name'` path when this is a UE2 static mesh,
     /// so a UT2004 map can place the original asset instead of a brush.
     pub static_mesh_path: Option<String>,
@@ -72,10 +75,12 @@ impl PieceCache {
     }
 }
 
-fn game_of(generation: EngineGeneration) -> Option<TargetGame> {
-    match generation {
+fn game_of(pkg: &Package, path: &Path) -> Option<TargetGame> {
+    match pkg.header.generation {
         EngineGeneration::Ue1 => Some(TargetGame::Ut99),
-        EngineGeneration::Ue2 => Some(TargetGame::Ut2004),
+        EngineGeneration::Ue2 if identify_package(&pkg.header, path).contains(&Title::Ut2004) => {
+            Some(TargetGame::Ut2004)
+        }
         _ => None,
     }
 }
@@ -108,7 +113,6 @@ fn export_path(pkg: &Package, index: usize, package_name: &str) -> String {
 /// Load `package` (one named mesh, or the whole/cropped map) as polygons.
 pub fn load_piece(package: &Path, object: Option<&str>, crop: &Option<CropBox>) -> Result<Piece> {
     let (pkg, data) = Package::open(package)?;
-    let generation = pkg.header.generation;
     let stem = package
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -122,15 +126,13 @@ pub fn load_piece(package: &Path, object: Option<&str>, crop: &Option<CropBox>) 
     } else {
         mesh_piece(package, &pkg, &data, object, &stem)?
     };
-    piece.game = game_of(generation);
+    piece.game = game_of(&pkg, package);
     if let Some(c) = crop {
-        let inside = |p: &[f32; 3]| (0..3).all(|k| p[k] >= c.min[k] && p[k] <= c.max[k]);
         let before = piece.geometry.polys.len();
-        piece.geometry.polys.retain(|p| {
-            let n = p.verts.len() as f32;
-            let centre = scale(p.verts.iter().fold([0.0; 3], |a, v| add(a, *v)), 1.0 / n);
-            inside(&centre)
-        });
+        piece
+            .geometry
+            .polys
+            .retain_mut(|p| clip_to_box(&mut p.verts, c));
         let centre = scale(add(c.min, c.max), 0.5);
         for p in &mut piece.geometry.polys {
             for v in &mut p.verts {
@@ -147,6 +149,38 @@ pub fn load_piece(package: &Path, object: Option<&str>, crop: &Option<CropBox>) 
         );
     }
     Ok(piece)
+}
+
+// Clip each convex face in source space. Its texture axes and origin still apply.
+fn clip_to_box(verts: &mut Vec<[f32; 3]>, crop: &CropBox) -> bool {
+    if verts.len() < 3 {
+        return false;
+    }
+    for k in 0..3 {
+        for (bound, sign) in [(crop.min[k], 1.0), (crop.max[k], -1.0)] {
+            let distance = |p: [f32; 3]| (p[k] - bound) * sign;
+            if verts.iter().all(|&v| distance(v) >= 0.0) {
+                continue;
+            }
+            let mut a = verts[verts.len() - 1];
+            for b in std::mem::take(verts) {
+                let (da, db) = (distance(a), distance(b));
+                if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                    let mut hit = add(a, scale(sub(b, a), da / (da - db)));
+                    hit[k] = bound;
+                    verts.push(hit);
+                }
+                if db >= 0.0 {
+                    verts.push(b);
+                }
+                a = b;
+            }
+            if verts.len() < 3 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn map_piece(path: &Path, pkg: &Package, data: &[u8]) -> Result<Piece> {
@@ -199,6 +233,7 @@ fn map_piece(path: &Path, pkg: &Package, data: &[u8]) -> Result<Piece> {
     }
     Ok(Piece {
         geometry: Geometry { polys, slots },
+        is_map: true,
         static_mesh_path: None,
         game: None,
         note: format!(
@@ -276,29 +311,36 @@ fn mesh_piece(
                     )
                 }
             }
-            EngineGeneration::Ue1 if named("SkeletalMesh").is_some() => (
-                ue1::read_character(pkg, data)?.mesh,
-                Vec::new(),
-                None,
-                "skeletal mesh",
-            ),
             EngineGeneration::Ue1 => {
-                let export = ue1::find_vertex_mesh(pkg, object)?;
+                if let Some(i) = named("SkeletalMesh") {
+                    let mesh = ue1::read_static_skeletal_mesh_export(pkg, &pkg.exports[i], data)?;
+                    (mesh, Vec::new(), None, "skeletal mesh")
+                } else {
+                    let export = ue1::find_vertex_mesh(pkg, object)?;
+                    (
+                        ue1::read_vertex_mesh_export(pkg, export, data)?,
+                        Vec::new(),
+                        None,
+                        "mesh",
+                    )
+                }
+            }
+            // Only the mesh: a map piece does not play the package's animations.
+            EngineGeneration::Ue3 => {
+                let i = named("SkeletalMesh").ok_or_else(|| ParseError::MissingExport {
+                    name: object.unwrap_or("SkeletalMesh").into(),
+                })?;
                 (
-                    ue1::read_vertex_mesh_export(pkg, export, data)?,
+                    ue3::read_skeletal_mesh_export(pkg, &pkg.exports[i], data)?,
                     Vec::new(),
                     None,
                     "mesh",
                 )
             }
-            EngineGeneration::Ue3 => (
-                ue3::read_character(pkg, data)?.mesh,
-                Vec::new(),
-                None,
-                "mesh",
-            ),
             other => return Err(unsupported(format!("{other} meshes cannot be read yet"))),
         };
+    let mut mesh = mesh;
+    crate::convert::map::bake_legacy_mesh_placement(&mut mesh);
     let slot_count = mesh
         .sections
         .iter()
@@ -324,6 +366,7 @@ fn mesh_piece(
     });
     Ok(Piece {
         geometry: Geometry { polys, slots },
+        is_map: false,
         static_mesh_path,
         game: None,
         note: format!("{kind} {}", mesh.name),
@@ -417,6 +460,7 @@ pub struct BuiltScene {
 
 pub fn build_scene(project: &MapProject, cache: &mut PieceCache) -> BuiltScene {
     let mut world = IrSkeletalMesh::new(project.name.clone());
+    world.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     let mut slots: Vec<Slot> = Vec::new();
     let mut actors = Vec::new();
     let mut warnings = Vec::new();
@@ -475,31 +519,36 @@ pub fn export_gltf(
 ) -> Result<(PathBuf, Vec<String>)> {
     let scene = build_scene(project, cache);
     std::fs::create_dir_all(dir.join("textures"))?;
-    let bin = format!("{}.bin", project.name);
-    let doc = crate::export::gltf::export_level(
+    let stem = crate::export::gltf::sanitize_file_stem(&project.name, "Map");
+    let bin = format!("{stem}.bin");
+    let meters_per_uu = scene.world.meters_per_uu;
+    let world = (!scene.world.indices.is_empty()).then_some(scene.world);
+    let doc = crate::export::gltf::export_resolved_level_with_scale(
         &project.name,
-        std::slice::from_ref(&scene.world),
+        world.as_slice(),
         &[],
         &scene
             .actors
             .iter()
             .map(|a| (a.clone(), None))
             .collect::<Vec<_>>(),
+        &[],
         &scene.materials,
         &scene.textures,
         &[],
         &bin,
         "textures",
+        meters_per_uu,
+        crate::ir::ExportScaleMode::Physical,
     )?;
-    let path = dir.join(format!("{}.gltf", project.name));
-    std::fs::write(&path, &doc.json)?;
-    std::fs::write(dir.join(&bin), &doc.bin)?;
-    let mut written = std::collections::HashSet::new();
-    for t in scene.textures.iter().flatten() {
-        if written.insert(t.name.clone()) {
-            let png = crate::export::encode_texture_png(t)?;
-            std::fs::write(dir.join("textures").join(format!("{}.png", t.name)), png)?;
-        }
+    let path = dir.join(format!("{stem}.gltf"));
+    write_atomic(&path, doc.json.as_bytes())?;
+    write_atomic(&dir.join(&bin), &doc.bin)?;
+    for (file, texture) in
+        crate::export::gltf::slot_texture_files(scene.materials.len(), &scene.textures, &[])
+    {
+        let png = crate::export::encode_texture_png(texture)?;
+        write_atomic(&dir.join("textures").join(file), &png)?;
     }
     Ok((path, scene.warnings))
 }
@@ -513,6 +562,236 @@ pub fn scene_bounds(scene: &BuiltScene) -> Option<([f32; 3], [f32; 3])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("map-{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn export(project: &MapProject, cache: &mut PieceCache, dir: &Path) -> serde_json::Value {
+        let (path, warnings) = export_gltf(project, cache, dir).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(path.parent(), Some(dir));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn cached_piece(name: &str, is_map: bool) -> (MapProject, PieceCache) {
+        let mut project = MapProject::new("Test", TargetGame::Ut2004);
+        let mut cache = PieceCache::default();
+        let mut slots = vec![];
+        let mut polys = vec![];
+        for i in 0..2 {
+            let mut texture = IrTexture::new(name);
+            texture
+                .push_mip(crate::ir::IrTextureMip::new(1, 1, vec![i, 0, 0, 255]).unwrap())
+                .unwrap();
+            slots.push(Slot {
+                label: name.into(),
+                texture: Some(texture),
+                ..Default::default()
+            });
+            polys.push(
+                super::super::Poly::new(
+                    vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    i as usize,
+                )
+                .unwrap(),
+            );
+        }
+        let piece = Piece {
+            geometry: Geometry { polys, slots },
+            is_map,
+            static_mesh_path: None,
+            game: None,
+            note: String::new(),
+        };
+        cache
+            .pieces
+            .insert("Decor.usx||".into(), Ok(Arc::new(piece)));
+        project.items.push(MapItem::new(
+            ItemKind::Mesh {
+                package: "Decor.usx".into(),
+                object: None,
+                crop: None,
+            },
+            [0.0; 3],
+        ));
+        (project, cache)
+    }
+
+    #[test]
+    fn namesake_images_match_their_gltf_slots() {
+        let dir = temp("slots");
+        let (project, mut cache) = cached_piece("Wall", false);
+        let doc = export(&project, &mut cache, &dir);
+        assert_eq!(doc["images"].as_array().unwrap().len(), 2);
+        for i in 0..2 {
+            let path = dir.join(doc["images"][i]["uri"].as_str().unwrap());
+            assert_eq!(image::open(path).unwrap().to_rgba8().as_raw()[0], i as u8);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn texture_names_cannot_escape_textures() {
+        let dir = temp("textures");
+        let sentinel = dir.join("Wall.png");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        let (project, mut cache) = cached_piece("../Wall", false);
+        let doc = export(&project, &mut cache, &dir);
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+        let path = dir.join(doc["images"][0]["uri"].as_str().unwrap());
+        assert!(path.is_file() && path.parent().unwrap() == dir.join("textures"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_name_stays_inside_export_folder() {
+        let dir = temp("project");
+        let out = dir.join("gltf");
+        let project = MapProject::starter("../Map", TargetGame::Ut99);
+        let doc = export(&project, &mut PieceCache::default(), &out);
+        let bin = out.join(doc["buffers"][0]["uri"].as_str().unwrap());
+        assert!(bin.is_file() && bin.parent() == Some(out.as_path()));
+        assert!(!dir.join("Map.gltf").exists() && !dir.join("Map.bin").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_maps_keep_actors_without_empty_buffers() {
+        let dir = temp("empty");
+        let mut project = MapProject::new("Empty", TargetGame::Ut99);
+        for n in 0..=1 {
+            let doc = export(&project, &mut PieceCache::default(), &dir);
+            for key in ["meshes", "accessors", "bufferViews", "buffers"] {
+                assert!(doc.get(key).is_none(), "{key}");
+            }
+            if n == 1 {
+                assert_eq!(doc["nodes"][1]["extras"]["class"], "PlayerStart");
+                assert!(
+                    (doc["nodes"][1]["translation"][0].as_f64().unwrap() - 9.525).abs() < 0.001
+                );
+            }
+            project.items.push(MapItem::new(
+                ItemKind::PlayerStart { team: None },
+                [500.0, 0.0, 0.0],
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rooms_and_actors_use_legacy_units() {
+        let dir = temp("scale");
+        for game in [TargetGame::Ut99, TargetGame::Ut2004] {
+            let project = MapProject::starter("Test", game);
+            let doc = export(&project, &mut PieceCache::default(), &dir);
+            let index = doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+                .as_u64()
+                .unwrap() as usize;
+            let xmax = doc["accessors"][index]["max"][0].as_f64().unwrap();
+            let start = doc["nodes"][2]["translation"][0].as_f64().unwrap();
+            assert!((xmax - 1024.0 * 0.01905).abs() < 0.001);
+            assert!((start + 768.0 * 0.01905).abs() < 0.001);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crop_clips_crossing_faces_on_both_sides() {
+        let crop = CropBox {
+            min: [-1.0; 3],
+            max: [1.0; 3],
+        };
+        for x in [90.0, 120.0] {
+            let mut verts = vec![[-90.0, 0.0, 0.0], [x, -3.0, 0.0], [0.0, 3.0, 0.0]];
+            assert!(clip_to_box(&mut verts, &crop));
+            assert!(verts.len() >= 3 && verts.iter().flatten().all(|v| v.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn only_loaded_map_pieces_carve_space() {
+        for is_map in [false, true] {
+            let (project, mut cache) = cached_piece("Wall", is_map);
+            let out = super::super::t3d::write(&project, &mut cache);
+            assert_eq!(out.text.contains("CSG_Subtract"), is_map);
+            assert_eq!(
+                out.warnings.iter().any(|s| s.contains("No carved")),
+                !is_map
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_static_mesh_is_written_as_geometry() {
+        let (project, mut cache) = cached_piece("Wall", false);
+        let mut pkg = Package::parse(&crate::package::fixtures::minimal_compact_package(
+            128,
+            false,
+            "StaticMesh",
+            "Box",
+        ))
+        .unwrap();
+        pkg.header.version = 110;
+        pkg.header.licensee_version = 2481;
+        let piece = Arc::make_mut(
+            cache
+                .pieces
+                .get_mut("Decor.usx||")
+                .unwrap()
+                .as_mut()
+                .unwrap(),
+        );
+        piece.game = game_of(&pkg, Path::new("Decor.usx"));
+        piece.static_mesh_path = Some("Decor.Box".into());
+        let out = super::super::t3d::write(&project, &mut cache);
+        assert!(!out.text.contains("StaticMeshActor"));
+        assert_eq!(out.brushes, 1);
+    }
+
+    #[test]
+    fn skeletal_piece_bakes_game_scale_and_yaw() {
+        let bytes =
+            crate::package::fixtures::minimal_compact_package(69, false, "SkeletalMesh", "Body");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let data = crate::package::fixtures::ue1_skeletal_mesh_body();
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        let piece = mesh_piece(Path::new("Test.u"), &pkg, &data, Some("Body"), "Test").unwrap();
+        let verts = &piece.geometry.polys[0].verts;
+        assert!(verts
+            .iter()
+            .any(|v| (v[0] - 4.).abs() < 1e-4 && v[1].abs() < 1e-4));
+        assert!(verts.iter().any(|v| (v[2] - 40.).abs() < 1e-4));
+    }
+
+    #[test]
+    fn named_mesh_reads_the_requested_export() {
+        use crate::package::fixtures::{minimal_compact_package, minimal_ue3_package};
+        for data in [
+            minimal_compact_package(69, false, "SkeletalMesh", "First"),
+            minimal_ue3_package(512, "SkeletalMesh", "First"),
+        ] {
+            let mut pkg = Package::parse(&data).unwrap();
+            // Distinct out-of-range offsets identify the export the reader opened.
+            let mut second = pkg.exports[0].clone();
+            second.object_name = "Second".into();
+            second.serial_offset = 12345;
+            pkg.exports.push(second);
+            let read = |name| mesh_piece(Path::new("P"), &pkg, &data, Some(name), "P");
+            assert!(matches!(
+                read("Second"),
+                Err(ParseError::UnexpectedEof { offset: 12345, .. })
+            ));
+            assert!(read("Missing").is_err());
+        }
+    }
 
     #[test]
     fn pickups_are_not_architecture() {

@@ -17,6 +17,7 @@ import tempfile
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -416,7 +417,7 @@ def find_unrealizer_bin(explicit: str | None) -> Path:
 SANDBOX_MARKER = ".unrealizer_ut2004_sandbox"
 
 
-def make_sandbox(live_ut2004: Path, sandbox: Path) -> None:
+def check_sandbox(live_ut2004: Path, sandbox: Path, *, reuse: bool) -> None:
     live_res = live_ut2004.resolve()
     sb_res = sandbox.resolve()
     if sb_res == live_res or sb_res.is_relative_to(live_res) or live_res.is_relative_to(sb_res):
@@ -425,11 +426,13 @@ def make_sandbox(live_ut2004: Path, sandbox: Path) -> None:
         )
     if sb_res in (Path("/"), Path.home().resolve()):
         raise SystemExit(f"Refusing unsafe sandbox path: {sandbox}")
+    if (reuse or sandbox.exists()) and not (sandbox / SANDBOX_MARKER).is_file():
+        raise SystemExit(f"Refusing non-sandbox directory (missing {SANDBOX_MARKER}): {sandbox}")
+
+
+def make_sandbox(live_ut2004: Path, sandbox: Path) -> None:
+    check_sandbox(live_ut2004, sandbox, reuse=False)
     if sandbox.exists():
-        if not (sandbox / SANDBOX_MARKER).is_file():
-            raise SystemExit(
-                f"Refusing to wipe existing non-sandbox directory (missing {SANDBOX_MARKER}): {sandbox}"
-            )
         shutil.rmtree(sandbox)
     (sandbox / "System").mkdir(parents=True)
     (sandbox / SANDBOX_MARKER).write_text("unrealizer sandbox\n", encoding="utf-8")
@@ -785,27 +788,33 @@ def run_engine_soak(
     soak_log = sandbox / "System/soak.log"
     if soak_log.exists():
         soak_log.unlink()
-    try:
-        srv = subprocess.run(
-            [
-                "wine",
-                "UCC.exe",
-                "server",
-                "DM-Rankin?game=XGame.xDeathMatch?Mutator=UnrealizerPortProbe.UnrealizerPortProbe",
-                "-nohomedir",
-                "-log=soak.log",
-            ],
-            cwd=sandbox / "System",
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=90,
-            start_new_session=True,
-        )
-    except subprocess.TimeoutExpired as exc:
-        subprocess.run(["wineserver", "-k"], env=env, check=False)
-        raise RuntimeError("UT2004 soak server timed out after 90s") from exc
-    log_text = soak_log.read_text(encoding="latin-1", errors="replace") if soak_log.is_file() else srv.stdout
+    with subprocess.Popen(
+        [
+            "wine",
+            "UCC.exe",
+            "server",
+            "DM-Rankin?game=XGame.xDeathMatch?Mutator=UnrealizerPortProbe.UnrealizerPortProbe",
+            "-nohomedir",
+            "-log=soak.log",
+        ],
+        cwd=sandbox / "System",
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as srv:
+        try:
+            stdout, _ = srv.communicate(timeout=90)
+        except BaseException as exc:  # Ctrl-C does not reach the server's own session
+            try:
+                os.killpg(srv.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise RuntimeError("UT2004 soak server timed out after 90s") from exc
+            raise
+    log_text = soak_log.read_text(encoding="latin-1", errors="replace") if soak_log.is_file() else stdout
 
     passes = [l.strip() for l in log_text.splitlines() if "[UPORT_SOAK] PASS " in l]
     fails = [l.strip() for l in log_text.splitlines() if "[UPORT_SOAK] FAIL " in l]
@@ -900,6 +909,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.soak_only:
+        check_sandbox(args.ut2004, args.sandbox, reuse=True)
         report_path = args.render_out / "matrix_report.json"
         summary = json.loads(report_path.read_text(encoding="utf-8"))
         soak = run_engine_soak(

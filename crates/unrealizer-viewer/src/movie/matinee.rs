@@ -355,16 +355,20 @@ pub fn bake_with(
         }
 
         // Rotation for the current mode, eased from the switch.
-        let desired =
-            match mode {
-                CamOrientation::LookAtActor => look_at.and_then(|t| rotation_to(t - pos)),
-                CamOrientation::FacePath => rotation_to(leg.tangent(u)),
-                CamOrientation::Interpolate => Some([0, 1, 2].map(|i| {
-                    leg.rot_from[i] + (leg.rot_to[i] - leg.rot_from[i]) * u.clamp(0.0, 1.0)
-                })),
-                CamOrientation::None | CamOrientation::Dolly => None,
-            }
-            .unwrap_or(rotation);
+        let desired = match mode {
+            CamOrientation::LookAtActor => look_at.and_then(|t| rotation_to(t - pos)),
+            CamOrientation::FacePath => rotation_to(leg.tangent(u)),
+            CamOrientation::Interpolate => Some([0, 1, 2].map(|i| {
+                // Only wrap past half a turn, so other legs bake as before.
+                let mut d = leg.rot_to[i] - leg.rot_from[i];
+                if d.abs() > 32768.0 {
+                    d = short_delta(d);
+                }
+                leg.rot_from[i] + d * u.clamp(0.0, 1.0)
+            })),
+            CamOrientation::None | CamOrientation::Dolly => None,
+        }
+        .unwrap_or(rotation);
         let interp = if ease_in > 0.0 {
             smooth(ease_elapsed / ease_in)
         } else {
@@ -616,5 +620,18 @@ mod tests {
         assert!(mid.y > 250.0, "curve bows towards the handles: {mid}");
         let end = m.camera_at(2.0).unwrap().eye;
         assert!(end.distance(Vec3::new(400.0, 0.0, 0.0)) < 1.0);
+    }
+
+    #[test]
+    fn wrapped_pitch_takes_the_short_path() {
+        let tilt = |pitch, duration| {
+            let mut p = point("P", [0.0; 3], 0).unwrap();
+            p.rotation[0] = pitch;
+            action(ActionKind::MoveCamera, Some(p), duration)
+        };
+        let s = scene(vec![tilt(64512, 0.0), tilt(1024, 2.0)]);
+        let m = bake(&s, Path::new("Test.ut2"), 8.0);
+        assert!(m.camera_at(1.0).unwrap().pitch.abs() < 0.01);
+        assert!((0..=16).all(|i| m.camera_at(i as f32 / 8.0).unwrap().pitch.abs() < 6.0));
     }
 }

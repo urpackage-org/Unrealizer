@@ -31,9 +31,17 @@ impl ThicknessReport {
 /// (run [`crate::repair::orient`] first).
 pub fn check(mesh: &Mesh, min_wall_mm: f32) -> ThicknessReport {
     let bvh = Bvh::new(mesh);
-    // Only walls of the same piece count: a foot sunk into a base is not a
-    // thin wall of the base.
-    let (piece, _) = crate::repair::pieces(mesh);
+    // Separate outward pieces can overlap (feet in a base). An inward
+    // shell, however, bounds the same wall as its enclosing piece.
+    let (piece, count) = crate::repair::pieces(mesh);
+    let mut volumes = vec![0.0; count];
+    if count > 1 {
+        for (t, tri) in mesh.triangles.iter().enumerate() {
+            let [a, b, c] = tri.map(|i| mesh.positions[i as usize].as_dvec3());
+            volumes[piece[t] as usize] += a.dot(b.cross(c));
+        }
+    }
+    let inward = |t: usize| volumes[piece[t] as usize] < 0.0;
     let mut thinnest = f32::INFINITY;
     let mut thin_area = 0.0f32;
     let mut total_area = 0.0f32;
@@ -52,12 +60,14 @@ pub fn check(mesh: &Mesh, min_wall_mm: f32) -> ThicknessReport {
         // the ray), so neighbouring faces at a crease do not read as thin.
         let hit = bvh.raycast(origin, dir, min_wall_mm * 4.0, |o| {
             o as usize != t
-                && piece[o as usize] == piece[t]
+                && (piece[o as usize] == piece[t] || inward(t) || inward(o as usize))
                 && mesh.normal(o as usize).dot(dir) > 0.1
         });
         if let Some((d, _)) = hit {
+            let d = d + 1e-4;
             thinnest = thinnest.min(d);
-            if d < min_wall_mm {
+            // A wall exactly at the minimum can round just below it.
+            if d < min_wall_mm - 1e-5 {
                 thin_area += area;
                 thin.push(t as u32);
             }
@@ -79,6 +89,39 @@ pub fn check(mesh: &Mesh, min_wall_mm: f32) -> ThicknessReport {
 mod tests {
     use super::*;
     use crate::repair::{tests::split_cube, weld};
+
+    #[test]
+    fn cavity_stays_inward_and_counts_as_a_wall() {
+        let mut outer = split_cube(false);
+        weld(&mut outer, 1e-4);
+        outer.transform(|p| p * 10.0);
+        let mut inner = outer.clone();
+        inner.transform(|p| p * 0.9 + glam::Vec3::splat(0.5));
+        for t in &mut inner.triangles {
+            t.swap(1, 2);
+        }
+        outer.append(&inner, 0);
+        assert_eq!(crate::repair::orient(&mut outer), 0);
+        assert_eq!(outer.signed_volume(), 271.0);
+        let wall = check(&outer, 0.8);
+        assert!((wall.thinnest_mm - 0.5).abs() < 1e-5);
+        assert_eq!(wall.thin_triangles.len(), 24);
+        // In a model with holes, an inside-out part is not a hollow.
+        let mut open = outer.retain(|t| t != 0);
+        assert!(crate::repair::orient(&mut open) > 0);
+    }
+
+    #[test]
+    fn walls_at_the_minimum_are_printable() {
+        for height in [0.799, 0.8, 0.801] {
+            let mut slab = split_cube(false);
+            weld(&mut slab, 1e-4);
+            slab.transform(|p| p * glam::Vec3::new(10.0, 10.0, height));
+            let wall = check(&slab, 0.8);
+            assert_eq!(wall.ok(), height >= 0.8, "{wall:?}");
+            assert!((wall.thinnest_mm - height).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn slab_is_thin_cube_is_not() {

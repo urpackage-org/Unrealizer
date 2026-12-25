@@ -2,6 +2,17 @@
 
 Every Unrealizer release, newest first, from its release notes. Downloads are on [Releases](https://github.com/urpackage-org/Unrealizer/releases).
 
+## v0.3.36 (2026-12-25)
+
+Unrealizer v0.3.36 is a deep stability and accuracy release fixing over 70 issues across file safety, UE1 to UE5 asset readers, UT2004 character porting, the 3D viewer, UnrealScript editing, CLI/MCP, 3D printing, and release scripts.
+
+What changed:
+- File safety and output protection: shared `OutputGuard` checks now protect inputs and foreign files across CLI, viewer exports, mixers, builders, movie renders, and UT2004/UT3 compiles against symlinks, path detours, and Windows NTFS hard links, and failed image/file saves keep the previous file intact.
+- UE1 to UE5 readers and exports: fixed UE1 rigged-mesh axes, placement (`MeshScale`, `MeshOrigin`, `RotOrigin`), skeletal weight bounds, tilted-actor smooth normals, masked loose PCX skins, hidden-only `.3d` rejection, and placed rigged actors in UE1 maps; fixed UE2 grouped animations, colors, and Unreal II Golem rules/runtime; fixed UE3 animation set discovery, materials, collision boxes, and batch static mesh conversion; improved UE4/UE5 optional top mips, UE4.23 to 4.25 animations, landscapes, materials, and `scan` version prompts; fixed glTF/FBX importer compatibility, FBX texture vertical orientation, and surround sound channel order and lengths.
+- UT2004 porting, retargeting, and mixing: made UT99 ports, borrowed clips, and UE1 vertex-to-skeletal bakes deterministic across runs; improved precision weapon grips, bone-loop validation, team colors, heads, and ragdolls; fixed loose head/armor attachment placement, weapon empty-slot name reservation, and Map Builder scale, yaw, and textures.
+- Viewer, UnrealScript editor, CLI, MCP, and 3D print: preserved UTF-16 and UTF-8 BOM script encodings and external edits, bound compile approvals to their exact plan, wired Save & Quit conflict modals, reserved builder export folders, preserved exact export indexes, fixed morph clips and background audio prep, matched Photo Mode `game_scale` to recipes, preserved user arguments in `unrealizer mcp setup`, and added rigged UE1 (including `ecaMesh`) 3D printing plus shared-corner hole filling with repeatable outputs.
+- Scripts and packaging: pinned base commit SHAs before automated PR edits in `scripts/release.py`, rechecked live branch tips before deleting refs in `tidy-branches`, documented `PREFIX` uninstall usage in `packaging/linux/install.sh`, and expanded unit test coverage across helper scripts.
+
 ## v0.3.35 (2026-12-24)
 
 Unrealizer v0.3.35 is a broad stability and bug-fix release covering file safety, UT2004 character porting, UE1 to UE5 asset reading, the 3D viewer, CLI/MCP, and 3D printing.

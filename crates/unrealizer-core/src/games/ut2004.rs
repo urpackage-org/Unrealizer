@@ -33,7 +33,7 @@ use crate::ir::IrTexture;
 use crate::mixer::weapon::{MixedFireMode, MixedWeapon, PROJECTILE_PROPERTIES};
 use crate::package::Package;
 use crate::script::compile::{
-    check_package_name, ini_line_range, plan as plan_compile, run_registered_with, Diagnostic,
+    check_package_name, ini_has_line, plan as plan_compile, run_registered_with, Diagnostic,
 };
 
 /// Where the mesh's animations come from: `package` is loaded from
@@ -80,8 +80,7 @@ pub(super) fn check_player_name(root: &Path, name: &str) -> Result<()> {
 /// `root`'s `System/UT2004.ini` already lists the package.
 pub fn build_steps(root: &Path, name: &str) -> Vec<String> {
     let ini = std::fs::read(root.join("System").join("UT2004.ini")).unwrap_or_default();
-    let listed =
-        ini_line_range(&ini, "Editor.EditorEngine", &format!("EditPackages={name}")).is_some();
+    let listed = ini_has_line(&ini, "Editor.EditorEngine", &format!("EditPackages={name}"));
     let mut steps = Vec::new();
     if !listed {
         steps.push(format!(
@@ -782,7 +781,15 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
         used: HashSet::from([name, &mesh_name, &anim_name].map(str::to_ascii_lowercase)),
         ..Default::default()
     };
+    // An empty slot keeps its placeholder name, so no picture may take it.
+    imports.used.extend(
+        (0..slot_count)
+            .filter(|&i| closure.textures.get(i).and_then(Option::as_ref).is_none())
+            .map(|i| format!("material_{i}")),
+    );
     let mut encoded_tex = HashSet::new();
+    // Which slots show an imported picture.
+    let mut textured = Vec::with_capacity(slot_count);
     for i in 0..slot_count {
         if let Some(tex) = closure.textures.get(i).and_then(Option::as_ref) {
             let tga = encode_tga(tex);
@@ -806,8 +813,10 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
                     "#exec TEXTURE IMPORT NAME={clean} FILE=Textures\\{clean}.tga GROUP=Skins {tex_flags}"
                 ));
             }
+            textured.push(encoded_tex.contains(&clean));
             material_names.push(clean);
         } else {
+            textured.push(false);
             material_names.push(format!("material_{i}"));
         }
     }
@@ -862,7 +871,7 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
         );
     }
     for (i, mat) in material_names.iter().enumerate() {
-        if encoded_tex.contains(mat) {
+        if textured[i] {
             let _ = writeln!(
                 uc,
                 "#exec MESHMAP SETTEXTURE MESHMAP={mesh_name} NUM={i} TEXTURE={mat}"
@@ -1685,6 +1694,30 @@ mod tests {
         weapon.fire_modes[0].properties = [("spread".into(), 1.0)].into();
         let files = weapon_files(&weapon, "Gun").unwrap();
         assert!(!files.contains_key(Path::new("Gun/Classes/GunFireProj.uc")));
+    }
+
+    #[test]
+    fn weapon_texture_names_skip_empty_slot_placeholders() {
+        let texture = |pixel: [u8; 4]| {
+            let mut t = IrTexture::new("material");
+            t.push_mip(IrTextureMip::new(1, 1, pixel.to_vec()).unwrap())
+                .unwrap();
+            Some(t)
+        };
+        let mut c = closure();
+        c.textures = vec![texture([255, 0, 0, 255]), None, texture([0, 0, 255, 255])];
+        let weapon = MixedWeapon {
+            name: "Gun".into(),
+            closure: c,
+            parts: Default::default(),
+            sockets: vec![],
+            fire_modes: vec![],
+        };
+        let files = weapon_files(&weapon, "Gun").unwrap();
+        let uc = String::from_utf8_lossy(&files[Path::new("Gun/Classes/Gun.uc")]);
+        assert!(uc.contains("NUM=0 TEXTURE=material\n"), "{uc}");
+        assert!(!uc.contains("NUM=1 "), "{uc}");
+        assert!(uc.contains("NUM=2 TEXTURE=material_2\n"), "{uc}");
     }
 
     #[test]

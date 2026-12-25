@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use crate::files::write_atomic;
 use crate::games::{Game, GameInstall};
 
+use super::source::TextEncoding;
 use super::Dialect;
 
 /// Steam app ids, for finding each game's Proton prefix.
@@ -374,9 +375,23 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
 
 /// Is the package listed in the plan's ini section?
 pub fn is_registered(plan: &CompilePlan) -> bool {
-    std::fs::read(&plan.ini)
-        .map(|t| ini_line_range(&t, plan.ini_section, &plan.ini_line).is_some())
-        .unwrap_or(false)
+    std::fs::read(&plan.ini).is_ok_and(|b| ini_has_line(&b, plan.ini_section, &plan.ini_line))
+}
+
+/// An ini's text, and how to write it back. UT2004 saves UTF-16 when a value
+/// needs it, so the raw bytes can't be searched or appended to.
+fn decode_ini(bytes: &[u8]) -> (TextEncoding, String) {
+    let encoding = match TextEncoding::of(bytes) {
+        // The games read a plain file as one byte per character.
+        TextEncoding::Utf8 if bytes.is_ascii() => TextEncoding::Latin1,
+        other => other,
+    };
+    (encoding, encoding.decode(bytes))
+}
+
+/// Is `line` in `[section]` of an ini holding `bytes`?
+pub(crate) fn ini_has_line(bytes: &[u8], section: &str, line: &str) -> bool {
+    ini_section_has(&decode_ini(bytes).1, section, line)
 }
 
 /// Add the package line, keeping the first .bak. Returns false if already listed.
@@ -391,7 +406,7 @@ struct IniEdit {
 
 fn add_registration(plan: &CompilePlan) -> io::Result<Option<IniEdit>> {
     let bytes = std::fs::read(&plan.ini)?;
-    let text: String = bytes.iter().map(|&b| b as char).collect();
+    let (encoding, text) = decode_ini(&bytes);
     if ini_section_has(&text, plan.ini_section, &plan.ini_line) {
         return Ok(None);
     }
@@ -400,7 +415,7 @@ fn add_registration(plan: &CompilePlan) -> io::Result<Option<IniEdit>> {
     if backup.symlink_metadata().is_err() {
         write_atomic(&backup, &bytes)?;
     }
-    let out: Vec<u8> = updated.chars().map(|c| c as u32 as u8).collect();
+    let out = encoding.encode(&updated);
     write_atomic(&plan.ini, &out)?;
     Ok(Some(IniEdit {
         before: bytes,
@@ -420,13 +435,16 @@ pub(crate) fn run_registered_with(
     let edit = add_registration(plan)?;
     let result = run_with(plan, finish);
     if let Some(edit) = edit.filter(|_| !result.as_ref().is_ok_and(|res| res.success)) {
-        let mut current = std::fs::read(&plan.ini)?;
+        let current = std::fs::read(&plan.ini)?;
         if current == edit.after {
             write_atomic(&plan.ini, &edit.before)?;
-        } else if let Some(range) = ini_line_range(&current, plan.ini_section, &plan.ini_line) {
+        } else {
             // Preserve unrelated changes made while UCC was running.
-            current.drain(range);
-            write_atomic(&plan.ini, &current)?;
+            let (encoding, mut text) = decode_ini(&current);
+            if let Some(range) = ini_line_range(text.as_bytes(), plan.ini_section, &plan.ini_line) {
+                text.drain(range);
+                write_atomic(&plan.ini, &encoding.encode(&text))?;
+            }
         }
     }
     result
@@ -436,11 +454,7 @@ fn ini_section_has(text: &str, section: &str, line: &str) -> bool {
     ini_line_range(text.as_bytes(), section, line).is_some()
 }
 
-pub(crate) fn ini_line_range(
-    bytes: &[u8],
-    section: &str,
-    line: &str,
-) -> Option<std::ops::Range<usize>> {
+fn ini_line_range(bytes: &[u8], section: &str, line: &str) -> Option<std::ops::Range<usize>> {
     let header = format!("[{section}]");
     let matches_line = |raw: &[u8]| {
         let parts = |s: &[u8]| s.iter().position(|&b| b == b'=');
@@ -931,6 +945,60 @@ mod tests {
         .unwrap();
         assert!(is_registered(&p));
         assert!(!register(&p).unwrap());
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_keeps_utf16_inis() {
+        let install = fixture("utf16");
+        let mut p = plan(&install, "Hero").unwrap();
+        let wide = |s: &str| TextEncoding::Utf16Le.encode(s);
+        std::fs::write(
+            &p.ini,
+            wide("[Editor.EditorEngine]\r\nEditPackages=Hero\r\n"),
+        )
+        .unwrap();
+        assert!(is_registered(&p));
+        assert!(!register(&p).unwrap());
+
+        let original = wide("[Editor.EditorEngine]\r\nEditPackages=Core\r\n");
+        std::fs::write(&p.ini, &original).unwrap();
+        assert!(register(&p).unwrap());
+        assert_eq!(
+            std::fs::read(&p.ini).unwrap(),
+            wide("[Editor.EditorEngine]\r\nEditPackages=Core\r\nEditPackages=Hero\r\n")
+        );
+
+        // A failed build takes the line out of an ini that also changed.
+        std::fs::write(&p.ini, &original).unwrap();
+        p.compiler = "/bin/sh".into();
+        p.launcher = None;
+        p.args = vec![
+            "-c".into(),
+            "printf ';\\000\\n\\000' >> UT2004.ini; exit 1".into(),
+        ];
+        assert!(!run_registered(&p).unwrap().success);
+        assert_eq!(
+            std::fs::read(&p.ini).unwrap(),
+            wide("[Editor.EditorEngine]\r\nEditPackages=Core\r\n;\n")
+        );
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[test]
+    fn registration_sees_past_a_utf8_mark() {
+        let install = fixture("utf8-mark");
+        let p = plan(&install, "Hero").unwrap();
+        std::fs::write(&p.ini, "\u{feff}[Editor.EditorEngine]\nEditPackages=Hero\n").unwrap();
+        assert!(is_registered(&p));
+        assert!(!register(&p).unwrap());
+        std::fs::write(&p.ini, "\u{feff}[Editor.EditorEngine]\nEditPackages=Core\n").unwrap();
+        assert!(register(&p).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&p.ini).unwrap(),
+            "\u{feff}[Editor.EditorEngine]\nEditPackages=Core\nEditPackages=Hero\n"
+        );
         std::fs::remove_dir_all(install.root).unwrap();
     }
 

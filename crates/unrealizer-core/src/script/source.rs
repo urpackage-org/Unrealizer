@@ -155,31 +155,37 @@ pub(crate) fn package_text_buffer(
         header.generation,
         EngineGeneration::Ue1 | EngineGeneration::Ue2
     ) && !header.uses_int32_indices();
+    // Some UE1 packages write this one length as a plain int32.
+    let int32_too = header.generation == EngineGeneration::Ue1;
     let search = bytes.len().min(96);
-    for at in 8..search {
-        let mut r = BinaryReader::new(&bytes[at..]);
-        let count = if compact {
-            read_compact_index(&mut r).ok()?
-        } else {
-            match r.read_i32() {
-                Ok(c) => c,
-                Err(_) => continue,
-            }
-        };
-        let body = &bytes[at + r.position() as usize..];
-        if count > 1 && body.len() == count as usize && body[body.len() - 1] == 0 {
-            // ANSI: decode as Latin-1, which is what the games wrote.
-            return Some(body[..body.len() - 1].iter().map(|&b| b as char).collect());
-        }
-        if count < -1 && body.len() == (-(count as i64) as usize) * 2 {
-            let units: Vec<u16> = body
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            return Some(String::from_utf16_lossy(&units[..units.len() - 1]));
-        }
+    // The first prefix that fits wins: a later one could be inside the text.
+    (8..search).find_map(|at| {
+        text_at(bytes, at, compact)
+            .or_else(|| int32_too.then(|| text_at(bytes, at, false)).flatten())
+    })
+}
+
+/// The string at `at`, if its length prefix ends exactly at the end of `bytes`.
+fn text_at(bytes: &[u8], at: usize, compact: bool) -> Option<String> {
+    let mut r = BinaryReader::new(&bytes[at..]);
+    let count = if compact {
+        read_compact_index(&mut r).ok()?
+    } else {
+        r.read_i32().ok()?
+    };
+    let body = &bytes[at + r.position() as usize..];
+    if count > 1 && body.len() == count as usize && body[body.len() - 1] == 0 {
+        // ANSI: decode as Latin-1, which is what the games wrote.
+        return Some(body[..body.len() - 1].iter().map(|&b| b as char).collect());
+    }
+    if count < -1 && body.len() == (-(count as i64) as usize) * 2 {
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units[..units.len() - 1]));
     }
     None
 }
@@ -192,12 +198,17 @@ fn normalize_newlines(text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEncoding {
     Utf8,
+    /// UTF-8 after a byte order mark.
+    Utf8Bom,
     /// One byte per character, like the games.
     Latin1,
     /// Two bytes per character after a byte order mark. Unreal's own tools
     /// save text this way when one byte is not enough.
     Utf16Le,
     Utf16Be,
+    /// UTF-16 with no byte order mark.
+    Utf16LeNoBom,
+    Utf16BeNoBom,
 }
 
 impl TextEncoding {
@@ -206,8 +217,17 @@ impl TextEncoding {
         let wide = match bytes {
             [0xFF, 0xFE, ..] => TextEncoding::Utf16Le,
             [0xFE, 0xFF, ..] => TextEncoding::Utf16Be,
-            _ if std::str::from_utf8(bytes).is_ok() => return TextEncoding::Utf8,
-            _ => return TextEncoding::Latin1,
+            // Unmarked UTF-16 goes first: NUL is a character in UTF-8, so
+            // ASCII stored as UTF-16 passes for UTF-8 too.
+            _ => match [TextEncoding::Utf16LeNoBom, TextEncoding::Utf16BeNoBom]
+                .into_iter()
+                .find(|wide| wide.mostly_narrow(bytes))
+            {
+                Some(wide) => wide,
+                None if std::str::from_utf8(bytes).is_err() => return TextEncoding::Latin1,
+                None if bytes.starts_with(b"\xEF\xBB\xBF") => return TextEncoding::Utf8Bom,
+                None => return TextEncoding::Utf8,
+            },
         };
         // Text that is not really UTF-16 must survive being saved again.
         let valid = bytes.len().is_multiple_of(2)
@@ -221,15 +241,24 @@ impl TextEncoding {
 
     fn units(self, bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
         bytes.as_chunks::<2>().0.iter().map(move |&c| match self {
-            TextEncoding::Utf16Be => u16::from_be_bytes(c),
+            TextEncoding::Utf16Be | TextEncoding::Utf16BeNoBom => u16::from_be_bytes(c),
             _ => u16::from_le_bytes(c),
         })
+    }
+
+    /// Whether at least half of `bytes`, read this way, are characters below
+    /// U+0100. One-byte text without NULs never is.
+    fn mostly_narrow(self, bytes: &[u8]) -> bool {
+        let narrow = self.units(bytes).filter(|u| (1..0x100).contains(u)).count();
+        narrow > 0 && narrow * 2 >= bytes.len() / 2
     }
 
     /// The text of a file, without its byte order mark.
     pub fn decode(self, bytes: &[u8]) -> String {
         let text: String = match self {
-            TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
             TextEncoding::Latin1 => bytes.iter().map(|&b| b as char).collect(),
             _ => char::decode_utf16(self.units(bytes))
                 .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -250,8 +279,11 @@ impl TextEncoding {
                 text.chars().map(|c| c as u8).collect()
             }
             TextEncoding::Utf8 | TextEncoding::Latin1 => text.as_bytes().to_vec(),
+            TextEncoding::Utf8Bom => format!("\u{feff}{text}").into_bytes(),
             TextEncoding::Utf16Le => units().flat_map(u16::to_le_bytes).collect(),
             TextEncoding::Utf16Be => units().flat_map(u16::to_be_bytes).collect(),
+            TextEncoding::Utf16LeNoBom => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            TextEncoding::Utf16BeNoBom => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
         }
     }
 }
@@ -334,6 +366,35 @@ mod tests {
                 package_text_buffer(&buffer, &header).as_deref(),
                 Some("class X;")
             );
+        }
+    }
+
+    #[test]
+    fn ue1_text_buffers_take_compact_or_int32_lengths() {
+        let data = crate::package::fixtures::minimal_compact_package(68, false, "Class", "X");
+        let header = crate::package::PackageHeader::parse(&mut BinaryReader::new(&data)).unwrap();
+        assert_eq!(header.generation, EngineGeneration::Ue1);
+        for prefix in [vec![9], 9i32.to_le_bytes().to_vec()] {
+            let mut buffer = vec![0; 8];
+            buffer.extend(prefix);
+            buffer.extend(b"class X;\0");
+            assert_eq!(
+                package_text_buffer(&buffer, &header).as_deref(),
+                Some("class X;")
+            );
+        }
+    }
+
+    #[test]
+    fn unmarked_utf16_and_utf8_marks_survive_saving() {
+        let text = "class X extends Actor;\r\n// é\r\n";
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let marked = format!("\u{feff}{text}").into_bytes();
+        for bytes in [le, be, marked] {
+            let encoding = TextEncoding::of(&bytes);
+            assert_eq!(encoding.decode(&bytes), text, "{encoding:?}");
+            assert_eq!(encoding.encode(text), bytes, "{encoding:?}");
         }
     }
 

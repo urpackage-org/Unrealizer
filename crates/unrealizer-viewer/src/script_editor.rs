@@ -105,10 +105,14 @@ impl Buffer {
     }
 
     /// Whether saving to `path` would drop text this buffer never showed.
-    fn changed_on_disk(&self, path: &Path) -> bool {
+    /// Only a missing file is safe to assume new; other read errors are errors.
+    fn changed_on_disk(&self, path: &Path) -> std::io::Result<bool> {
         let same = |a: &str, b: &str| a.replace("\r\n", "\n") == b.replace("\r\n", "\n");
-        read_uc_file(path, self.dialect)
-            .is_ok_and(|disk| !same(&disk.text, &self.saved) && !same(&disk.text, &self.text))
+        match read_uc_file(path, self.dialect) {
+            Ok(disk) => Ok(!same(&disk.text, &self.saved) && !same(&disk.text, &self.text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -743,13 +747,23 @@ impl ScriptEditor {
     /// opened. Then ask first.
     fn save(&mut self, i: usize) -> bool {
         let b = &self.buffers[i];
-        if b.path.as_deref().is_some_and(|p| b.changed_on_disk(p)) {
-            let msg = format!("{} was changed by another program; not saved.", b.name());
-            self.pending_overwrite = Some(b.uid);
-            self.note(theme::warn(), msg);
-            return false;
+        match b.path.as_deref().map(|p| b.changed_on_disk(p)) {
+            Some(Ok(true)) => {
+                let msg = format!("{} was changed by another program; not saved.", b.name());
+                self.pending_overwrite = Some(b.uid);
+                self.note(theme::warn(), msg);
+                false
+            }
+            Some(Err(e)) => {
+                let msg = format!(
+                    "Couldn't save {}: it can't be read to check for other changes: {e}",
+                    b.name()
+                );
+                self.note(theme::error(), msg);
+                false
+            }
+            _ => self.write(i),
         }
-        self.write(i)
     }
 
     fn write(&mut self, i: usize) -> bool {
@@ -837,8 +851,12 @@ impl ScriptEditor {
     fn create_mod(&mut self, m: &NewMod) {
         let (classes, system, config) = self.mod_layout(&m.package);
         // A compiled package without sources is someone else's mod, and
-        // compiling a new one of that name would replace it.
-        let built = system.join(format!("{}.u", m.package));
+        // compiling a new one of that name would replace it. UT3 builds into
+        // its user folder, so the compiler plan says where to look.
+        let built = self
+            .current_install()
+            .and_then(|i| compile::plan(i, &m.package).ok())
+            .map_or_else(|| system.join(format!("{}.u", m.package)), |p| p.output);
         if built.is_file() && !classes.is_dir() {
             self.note(
                 theme::error(),
@@ -957,8 +975,7 @@ impl ScriptEditor {
             .map(|n| n.to_string_lossy().into_owned())
     }
 
-    /// `register`: the user agreed to list the package in the game's ini.
-    fn compile(&mut self, ctx: &egui::Context, register: bool) {
+    fn compile(&mut self, ctx: &egui::Context) {
         let Some(inst) = self.current_install().cloned() else {
             self.note(theme::warn(), "Pick a game install to compile with.");
             return;
@@ -994,15 +1011,28 @@ impl ScriptEditor {
             );
             return;
         }
-        if !register && !compile::is_registered(&plan) {
+        if !compile::is_registered(&plan) {
             self.pending_register = Some(plan);
             return;
         }
+        self.start_compile(ctx, plan);
+    }
+
+    /// Run the plan the user approved, not one rebuilt from whichever tab is
+    /// open by now.
+    fn approve_registration(&mut self, ctx: &egui::Context) {
+        if let Some(plan) = self.pending_register.take() {
+            self.start_compile(ctx, plan);
+        }
+    }
+
+    /// Save, then run a plan that passed [`Self::compile`]'s checks.
+    fn start_compile(&mut self, ctx: &egui::Context, plan: CompilePlan) {
         if !self.save_all_dirty() {
             return;
         }
         self.note(theme::text(), format!("Running {}", plan.command_line()));
-        self.busy = Some(format!("Compiling {package}…"));
+        self.busy = Some(format!("Compiling {}…", plan.package));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1093,7 +1123,9 @@ impl ScriptEditor {
         self.new_mod_window(&ctx);
         self.register_window(&ctx);
         self.close_confirm_window(&ctx);
-        self.overwrite_window(&ctx);
+        if self.has_pending_file_conflict() {
+            self.draw_pending_file_conflict(&ctx);
+        }
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1200,7 +1232,7 @@ impl ScriptEditor {
                         .on_hover_text("Saves your files and runs the game's own compiler (ucc make).")
                         .clicked()
                     {
-                        self.compile(&ctx, false);
+                        self.compile(&ctx);
                     }
                     ui.separator();
                     let edit = ui.add(
@@ -1923,16 +1955,29 @@ impl ScriptEditor {
                 });
             });
         match decided {
-            Some(true) => {
-                self.pending_register = None;
-                self.compile(ctx, true);
-            }
+            Some(true) => self.approve_registration(ctx),
             Some(false) => self.pending_register = None,
             None => {}
         }
     }
 
-    fn overwrite_window(&mut self, ctx: &egui::Context) {
+    #[cfg(test)]
+    pub(crate) fn set_active_text_for_test(&mut self, text: &str) {
+        if let Some(b) = self.active.and_then(|i| self.buffers.get_mut(i)) {
+            b.text = text.into();
+        }
+    }
+
+    /// True while an unsaved buffer waits for the user because its file
+    /// changed on disk.
+    pub(crate) fn has_pending_file_conflict(&self) -> bool {
+        self.pending_overwrite
+            .is_some_and(|uid| self.buffers.iter().any(|b| b.uid == uid))
+    }
+
+    /// Draw the "File changed on disk" window, if one is waiting. [`Self::ui`]
+    /// already does; call this only on frames where `ui` isn't drawn.
+    pub(crate) fn draw_pending_file_conflict(&mut self, ctx: &egui::Context) {
         let Some(uid) = self.pending_overwrite else {
             return;
         };
@@ -2372,11 +2417,11 @@ mod tests {
             std::fs::write(sys.join("UCC"), "").unwrap();
             let ctx = egui::Context::default();
             ed.active = Some(installed);
-            ed.compile(&ctx, false);
+            ed.compile(&ctx);
             assert!(ed.pending_register.take().is_some());
             ed.mod_dir = Some(root.join("Alpha/Classes"));
             ed.active = external;
-            ed.compile(&ctx, false);
+            ed.compile(&ctx);
             assert!(ed.pending_register.is_none());
             assert!(ed
                 .messages
@@ -2464,9 +2509,9 @@ mod tests {
             let before = "[Editor.EditorEngine]\r\nEditPackages=Core\r\n";
             std::fs::write(&ini, before).unwrap();
             let ctx = egui::Context::default();
-            ed.compile(&ctx, false);
-            assert!(ed.pending_register.take().is_some());
-            ed.compile(&ctx, true);
+            ed.compile(&ctx);
+            assert!(ed.pending_register.is_some());
+            ed.approve_registration(&ctx);
             assert!(ed.busy.is_some(), "{:?}", ed.messages);
             while ed.busy.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2502,7 +2547,7 @@ mod tests {
             ed.buffers[ed.active.unwrap()].text.push_str("\n// updated");
             ed.new_subclass("Actor");
             std::fs::create_dir(root.join("Alpha/Classes/MyActor.uc")).unwrap();
-            ed.compile(&egui::Context::default(), false);
+            ed.compile(&egui::Context::default());
             check(ed);
         });
     }
@@ -2584,9 +2629,12 @@ mod tests {
             let path = root.join("Mod.uc");
             for encoding in [
                 TextEncoding::Utf8,
+                TextEncoding::Utf8Bom,
                 TextEncoding::Latin1,
                 TextEncoding::Utf16Le,
                 TextEncoding::Utf16Be,
+                TextEncoding::Utf16LeNoBom,
+                TextEncoding::Utf16BeNoBom,
             ] {
                 std::fs::write(&path, encoding.encode("// café\r\n")).unwrap();
                 ed.open_path(&egui::Context::default(), &path);
@@ -2623,9 +2671,11 @@ mod tests {
             assert!(!ed.save_all_dirty());
             assert_eq!(read(), "theirs\r\n");
             assert_eq!(ed.pending_overwrite, Some(ed.buffers[i].uid));
+            assert!(ed.has_pending_file_conflict());
             ed.settle_overwrite(i, true);
             assert_eq!(read(), "mine two\r\n");
             assert!(ed.pending_overwrite.is_none() && !ed.buffers[i].dirty());
+            assert!(!ed.has_pending_file_conflict());
 
             std::fs::write(&path, "theirs\n").unwrap();
             ed.buffers[i].text = "mine three\n".into();
@@ -2655,6 +2705,97 @@ mod tests {
             std::fs::create_dir_all(root.join("Alpha/Classes")).unwrap();
             ed.create_mod(&test_mod());
             assert!(!ed.buffers.is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_mod_leaves_a_compiled_ut3_package_alone() {
+        with_editor(|ed, root| {
+            let steamapps = root.join("steamapps");
+            let user = steamapps.join(
+                "compatdata/13210/pfx/drive_c/users/steamuser/Documents/My Games/Unreal Tournament 3/UTGame",
+            );
+            let built = user.join("Unpublished/CookedPC/Script/Alpha.u");
+            std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+            std::fs::write(&built, "someone else's mod").unwrap();
+            // The plan only finds the prefix when a Proton build is there.
+            let wine = steamapps.join("common/Proton/files/bin/wine");
+            std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+            std::fs::write(&wine, "").unwrap();
+            ed.installs = vec![GameInstall {
+                game: Game::Ut3,
+                root: steamapps.join("common/Unreal Tournament 3"),
+            }];
+            ed.create_mod(&NewMod {
+                dialect: Dialect::Ue3,
+                ..test_mod()
+            });
+            assert!(ed.buffers.is_empty());
+            assert!(!user.join("Src").exists());
+            assert!(ed
+                .messages
+                .iter()
+                .any(|(_, m)| m.contains("already exists")));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_refuses_a_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        with_editor(|ed, root| {
+            let path = root.join("Mod.uc");
+            std::fs::write(&path, "one\n").unwrap();
+            ed.open_path(&egui::Context::default(), &path);
+            let i = ed.active.unwrap();
+            ed.buffers[i].text = "mine\n".into();
+            std::fs::write(&path, "theirs\n").unwrap();
+            let mode = |m| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+            };
+            mode(0o200);
+            // Root reads it anyway, so there is nothing to check then.
+            if std::fs::read(&path).is_err() {
+                assert!(!ed.save(i));
+                assert!(ed.buffers[i].dirty());
+            }
+            mode(0o600);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn approval_compiles_the_package_it_asked_about() {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let alpha = ed.active;
+            ed.create_mod(&NewMod {
+                package: "Beta".into(),
+                ..test_mod()
+            });
+            let beta = ed.active;
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            // A compiler that builds Alpha: `sh make` runs the script `make`.
+            std::os::unix::fs::symlink("/bin/sh", sys.join("UCC")).unwrap();
+            std::fs::write(sys.join("make"), "echo built > Alpha.u\n").unwrap();
+            let ini = sys.join("UT2004.ini");
+            std::fs::write(&ini, "[Editor.EditorEngine]\n").unwrap();
+            let ctx = egui::Context::default();
+            ed.active = alpha;
+            ed.compile(&ctx);
+            ed.active = beta;
+            ed.approve_registration(&ctx);
+            while ed.busy.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ed.poll_jobs();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&ini).unwrap(),
+                "[Editor.EditorEngine]\nEditPackages=Alpha\n"
+            );
         });
     }
 

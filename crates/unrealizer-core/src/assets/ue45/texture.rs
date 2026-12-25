@@ -106,10 +106,31 @@ pub fn read_texture(
     data: &[u8],
     ubulk: Option<&[u8]>,
 ) -> Result<IrTexture> {
+    read_texture_with_optional(pkg, export, data, ubulk, None)
+}
+
+/// [`read_texture`] with the package's `.uptnl`, which holds optional top mips.
+pub fn read_texture_with_optional(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    ubulk: Option<&[u8]>,
+    uptnl: Option<&[u8]>,
+) -> Result<IrTexture> {
     let ctx = Ctx::new(pkg)?;
     let class = export_class_name(pkg, export);
-    let mut r = BinaryReader::new(data);
-    r.seek(export.serial_offset as u64);
+    let off = u64::try_from(export.serial_offset).map_err(|_| ParseError::InvalidData {
+        offset: 0,
+        message: format!("negative serial offset on {}", export.object_name),
+    })?;
+    let end = if export.serial_size > 0 {
+        off.saturating_add(export.serial_size as u64)
+            .min(data.len() as u64) as usize
+    } else {
+        data.len()
+    };
+    let mut r = BinaryReader::new(&data[..end]);
+    r.seek(off);
     // UE 5.4+ (VER_UE5_PROPERTY_TAG_EXTENSION = 1011) serializes
     // EClassSerializationControlExtension before root UObject tagged properties.
     if !ctx.unversioned_props && ctx.ue5 >= 1011 {
@@ -125,6 +146,7 @@ pub fn read_texture(
     let files = BulkFiles {
         data,
         ubulk,
+        uptnl,
         start: pkg.header.bulk_data_start_offset,
         ue4: ctx.ue4,
     };
@@ -424,7 +446,7 @@ pub fn read_texture(
 
 /// Read UE5.1+ `FEditorBulkData` and decompress its `FCompressedBuffer`
 /// (either inline at `OffsetInFile` or via `FPackageTrailer` at EOF).
-fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Option<Vec<u8>>> {
     let at = r.position();
     let flags = r.read_u32()?;
     r.skip(16)?; // BulkDataId: FGuid
@@ -447,8 +469,8 @@ fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Option<Vec<u8>>
     }
 
     if (flags & EBD_STORED_IN_PACKAGE_TRAILER) != 0 {
-        if let Some(pos) = find_payload_in_package_trailer(data, &payload_id)? {
-            return decompress_compressed_buffer(data, pos).map(Some);
+        if let Some(payload) = find_payload_in_package_trailer(data, &payload_id)? {
+            return Ok(Some(payload));
         }
         if (flags & EBD_HAS_PAYLOAD_SIDECAR_FILE) != 0 {
             return Err(ParseError::Unsupported(
@@ -576,9 +598,9 @@ fn inflate_legacy_compressed_chunks(data: &[u8], expected_len: usize) -> Result<
     Ok(out)
 }
 
-/// Locate a payload's absolute file offset inside the package's EOF `FPackageTrailer`.
+/// Read a local payload from the package's EOF `FPackageTrailer`.
 /// Returns `Ok(None)` if the entry is virtualized or not found locally.
-fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<usize>> {
+fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<Vec<u8>>> {
     if data.len() < 20 {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -662,8 +684,8 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
     for _ in 0..num_payloads {
         let entry_id = tr.read_bytes(20)?;
         let entry_offset = tr.read_i64()?;
-        let _compressed_size = tr.read_u64()?;
-        let _raw_size = tr.read_u64()?;
+        let compressed_size = tr.read_u64()?;
+        let raw_size = tr.read_u64()?;
         if version >= 2 {
             let _flags = tr.read_u16()?;
             let _filter_flags = tr.read_u16()?;
@@ -683,15 +705,22 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
                         return Ok(None);
                     }
                     let abs = payloads_base
-                        .checked_add(entry_offset as usize)
-                        .filter(|&p| p < data.len())
+                        .checked_add(usize::try_from(entry_offset).unwrap_or(usize::MAX))
+                        .filter(|&p| p < payloads_end)
                         .ok_or_else(|| ParseError::InvalidData {
                             offset: trailer_pos as u64,
                             message: format!(
                                 "FPackageTrailer local payload offset {entry_offset} out of bounds"
                             ),
                         })?;
-                    Ok(Some(abs))
+                    super::bulk::decode_trailer_payload(
+                        &data[..payloads_end],
+                        abs,
+                        compressed_size,
+                        raw_size,
+                        decompress_compressed_buffer,
+                    )
+                    .map(Some)
                 }
                 1 => Err(ParseError::Unsupported(
                     "FPackageTrailer payload is referenced in an external workspace domain file"
@@ -1684,6 +1713,40 @@ mod tests {
             source_dir: None,
         };
         (pkg, export, data)
+    }
+
+    #[test]
+    fn inline_mip_cannot_borrow_dimensions_from_next_export() {
+        let (pkg, mut export, data) = ue54_texture_pkg(0, None, Some((1, 1, &[0, 0, 255, 255])));
+        export.serial_size -= 12;
+        assert!(read_texture(&pkg, &export, &data, None).is_err());
+        export.serial_size += 12;
+        let tex = read_texture(&pkg, &export, &data, None).unwrap();
+        assert_eq!(tex.mips[0].pixels, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn optional_top_mip_comes_from_uptnl() {
+        // Bulk flags: at end of file, separate file, optional, no offset fix-up.
+        let mut header = 0x10901u32.to_le_bytes().to_vec();
+        header.extend([4i32, 4].iter().flat_map(|v| v.to_le_bytes()));
+        header.extend(2i64.to_le_bytes());
+        let uptnl = [9, 9, 1, 2, 3, 4];
+        for (file, expected) in [
+            (Some(&uptnl[..]), Some(&uptnl[2..])),
+            (Some(&uptnl[..3]), None),
+            (None, None),
+        ] {
+            let files = BulkFiles {
+                data: &header,
+                ubulk: None,
+                uptnl: file,
+                start: 0,
+                ue4: 522,
+            };
+            let got = read_bulk(&mut BinaryReader::new(&header), &files).unwrap();
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub struct ResolvedMaterial {
     pub(crate) diffuse_object: Option<String>,
     pub(crate) normal_object: Option<String>,
     pub(crate) emissive_object: Option<String>,
+    /// Unreadable properties: the textures are a guess.
+    pub(crate) props_warning: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +132,7 @@ where
     let mut current_name = export_name.map(str::to_string);
     let mut next_parent: Option<(String, String)> = None;
     let mut parent_warning: Option<String> = None;
+    let mut props_warning: Option<String> = None;
 
     for depth in 0..MAX_PARENT_DEPTH {
         let pkg_ref: &LoadedPackage = if depth == 0 {
@@ -181,7 +184,10 @@ where
         }
 
         let class = export_class_name(&pkg_ref.package, export);
-        let props = read_export_props(pkg_ref, export, &class).unwrap_or_default();
+        let props = read_export_props(pkg_ref, export, &class).unwrap_or_else(|err| {
+            props_warning = Some(format!("material {} properties: {err}", export.object_name));
+            Props::default()
+        });
         let is_base = !class.contains("Instance");
 
         let mut candidates = collect_instance_textures(&pkg_ref.package, &props);
@@ -219,8 +225,8 @@ where
         .unwrap_or_else(|| "Material".to_string());
     let mut mat = IrMaterial::new(root_name.clone());
     mat.source_name = root_name;
-    if let Some(w) = parent_warning {
-        mat.note(&w);
+    for w in parent_warning.iter().chain(&props_warning) {
+        mat.note(w);
     }
     let mut out = ResolvedMaterial {
         material: mat,
@@ -232,6 +238,7 @@ where
         diffuse_object: None,
         normal_object: None,
         emissive_object: None,
+        props_warning,
     };
 
     // Apply scalar/vector/blend settings parent-first so child overrides win.
@@ -371,6 +378,7 @@ where
             };
             match loaded_mat {
                 Ok(rm) => {
+                    out.warnings.extend(rm.props_warning.clone());
                     cache.materials.insert(mat_key, rm.clone());
                     rm
                 }
@@ -468,7 +476,7 @@ pub fn level_slot_materials(
     if !is_mesh || names_material {
         return Vec::new();
     }
-    let needle = mesh_path.to_ascii_lowercase().into_bytes();
+    let needle = mesh_path.to_ascii_lowercase();
     let mut budget = LEVEL_SEARCH_BUDGET;
     let maps: Vec<(String, u64)> = game
         .entries()
@@ -482,7 +490,7 @@ pub fn level_slot_materials(
         budget -= size;
         // The level's name table spells out every package it imports.
         let Ok(raw) = game.read(&path) else { continue };
-        if !contains_ignore_case(&raw, &needle) {
+        if !contains_package_path(&raw, &needle) {
             continue;
         }
         drop(raw);
@@ -497,28 +505,44 @@ pub fn level_slot_materials(
             let Ok(props) = read_export_props(&level, e, &class) else {
                 continue;
             };
-            let object_path = |p: &Prop| {
-                p.as_object().and_then(|o| {
-                    resolve_object_package_path(&level.package, ObjectRef::from_raw(o))
-                })
-            };
-            let uses_mesh = props
-                .get("SkeletalMesh")
-                .and_then(object_path)
-                .is_some_and(|(p, _)| p.eq_ignore_ascii_case(&mesh_path));
-            let overrides: Vec<_> = props
-                .get("OverrideMaterials")
-                .map(Prop::as_array)
-                .unwrap_or(&[])
-                .iter()
-                .map(object_path)
-                .collect();
-            if uses_mesh && overrides.iter().any(Option::is_some) {
+            let overrides = component_materials(&level, &props, &mesh_path);
+            if overrides.iter().any(Option::is_some) {
                 return overrides;
             }
         }
     }
     Vec::new()
+}
+
+fn component_materials(
+    level: &LoadedPackage,
+    props: &Props,
+    mesh_path: &str,
+) -> Vec<Option<(String, String)>> {
+    let uses_mesh = super::level::skeletal_mesh_ref(props)
+        .and_then(|o| resolve_object_package_path(&level.package, ObjectRef::from_raw(o)))
+        .is_some_and(|(p, _)| p.eq_ignore_ascii_case(mesh_path));
+    if !uses_mesh {
+        return Vec::new();
+    }
+    props
+        .get("OverrideMaterials")
+        .map(Prop::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .map(|p| {
+            let (path, name) =
+                resolve_object_package_path(&level.package, ObjectRef::from_raw(p.as_object()?))?;
+            Some((
+                if path.is_empty() {
+                    level.path.clone()
+                } else {
+                    path
+                },
+                name,
+            ))
+        })
+        .collect()
 }
 
 /// `/Game/...` object path of an in-archive package path
@@ -532,6 +556,15 @@ fn game_object_path(archive_path: &str) -> Option<String> {
     let rest = &archive_path[at + "/content/".len()..];
     let rest = rest.rsplit_once('.').map_or(rest, |(stem, _)| stem);
     Some(format!("/Game/{rest}"))
+}
+
+fn contains_package_path(raw: &[u8], lower: &str) -> bool {
+    // Only non-ASCII names are stored as UTF-16.
+    contains_ignore_case(raw, lower.as_bytes())
+        || !lower.is_ascii() && {
+            let wide: Vec<_> = lower.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            contains_ignore_case(raw, &wide)
+        }
 }
 
 /// Whether `haystack` holds `needle` (already lower case), ignoring ASCII case.
@@ -615,11 +648,9 @@ fn is_non_2d_texture_import(pkg: &Package, obj: ObjectRef) -> bool {
 
 fn find_texture_export<'a>(pkg: &'a Package, name: Option<&str>) -> Option<&'a ExportEntry> {
     if let Some(n) = name {
-        if let Some(e) = pkg.exports.iter().find(|e| {
+        return pkg.exports.iter().find(|e| {
             e.object_name.eq_ignore_ascii_case(n) && export_class_name(pkg, e) == "Texture2D"
-        }) {
-            return Some(e);
-        }
+        });
     }
     pkg.exports
         .iter()
@@ -631,21 +662,17 @@ fn find_material_export<'a>(pkg: &'a Package, name: Option<&str>) -> Result<&'a 
         let c = export_class_name(pkg, e);
         c == "Material" || c.starts_with("MaterialInstance")
     };
-    if let Some(n) = name {
-        if let Some(e) = pkg
+    match name {
+        Some(n) => pkg
             .exports
             .iter()
-            .find(|e| e.object_name.eq_ignore_ascii_case(n))
-        {
-            return Ok(e);
-        }
+            .filter(|e| e.object_name.eq_ignore_ascii_case(n))
+            .min_by_key(|e| !is_mat(e)),
+        None => pkg.exports.iter().find(|e| is_mat(e)),
     }
-    pkg.exports
-        .iter()
-        .find(|e| is_mat(e))
-        .ok_or_else(|| ParseError::MissingExport {
-            name: name.unwrap_or("Material").to_string(),
-        })
+    .ok_or_else(|| ParseError::MissingExport {
+        name: name.unwrap_or("Material").to_string(),
+    })
 }
 
 fn read_export_props(loaded: &LoadedPackage, export: &ExportEntry, class: &str) -> Result<Props> {
@@ -654,7 +681,13 @@ fn read_export_props(loaded: &LoadedPackage, export: &ExportEntry, class: &str) 
         offset: 0,
         message: format!("negative serial offset on {}", export.object_name),
     })?;
-    let mut r = BinaryReader::new(&loaded.data);
+    let end = if export.serial_size > 0 {
+        off.saturating_add(export.serial_size as u64)
+            .min(loaded.data.len() as u64) as usize
+    } else {
+        loaded.data.len()
+    };
+    let mut r = BinaryReader::new(&loaded.data[..end]);
     r.seek(off);
     skip_class_serialization_control(&mut r, &ctx)?;
     ctx.read_object_props(&mut r, class)
@@ -1193,6 +1226,10 @@ fn is_utility_texture(package: &str, object: &str) -> bool {
 }
 
 fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
+    let tl = tex_name.to_ascii_lowercase();
+    if tl.contains("materialmask") {
+        return TexRole::Mask;
+    }
     if let Some(p) = param_name {
         let pl = p.to_ascii_lowercase();
         let has_token = |tok: &str| pl.split(['_', ' ', '-']).any(|w| w == tok);
@@ -1229,7 +1266,6 @@ fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
         }
     }
 
-    let tl = tex_name.to_ascii_lowercase();
     let trimmed = tl.trim_end_matches(|c: char| c.is_ascii_digit());
     let has_suffix = |suffixes: &[&str]| {
         suffixes
@@ -1565,9 +1601,8 @@ mod tests {
         assert_eq!(resolved.material.name, "MI_Child");
     }
 
-    #[test]
-    fn find_texture_export_and_fallback_require_texture2d_for_2d_slots() {
-        let base_header = PackageHeader {
+    fn test_header() -> PackageHeader {
+        PackageHeader {
             tag: PACKAGE_FILE_TAG,
             generation: EngineGeneration::Ue5,
             version: 1010,
@@ -1595,7 +1630,12 @@ mod tests {
             bulk_data_start_offset: 0,
             soft_object_path_count: 0,
             unversioned: false,
-        };
+        }
+    }
+
+    #[test]
+    fn find_texture_export_and_fallback_require_texture2d_for_2d_slots() {
+        let base_header = test_header();
         for cls in [
             "Texture2D",
             "TextureCube",
@@ -1637,6 +1677,26 @@ mod tests {
             );
         }
 
+        let loaded_mat = material_fixture();
+        let resolved = read_material(&loaded_mat, Some("M_Body"), &mut |_| {
+            Err(ParseError::MissingExport {
+                name: "unexpected".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            resolved.diffuse_package.as_deref(),
+            Some("/Game/Chars/Body")
+        );
+        assert_eq!(resolved.diffuse_object.as_deref(), Some("T_BodyColor"));
+        assert_eq!(
+            resolved.material.base_color_map.as_deref(),
+            Some("T_BodyColor")
+        );
+    }
+
+    fn material_fixture() -> LoadedPackage {
+        let base_header = test_header();
         // Material with a TextureCube import listed BEFORE a Texture2D import must NOT
         // let the cubemap hijack the unnamed base_color slot.
         let mat_pkg = Package {
@@ -1691,7 +1751,7 @@ mod tests {
             reverse_bytes: false,
             source_dir: None,
         };
-        let loaded_mat = LoadedPackage {
+        LoadedPackage {
             path: "/Game/Chars/M_Body".into(),
             package: mat_pkg,
             data: Vec::new(),
@@ -1699,21 +1759,137 @@ mod tests {
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),
-        };
-        let resolved = read_material(&loaded_mat, Some("M_Body"), &mut |_| {
-            Err(ParseError::MissingExport {
-                name: "unexpected".into(),
-            })
-        })
-        .unwrap();
+        }
+    }
+
+    #[test]
+    fn named_material_prefers_material_class() {
+        let mut pkg = material_fixture().package;
+        let mut mesh = pkg.exports[0].clone();
+        mesh.class = ObjectRef::Import(0);
+        pkg.imports[0].object_name = "StaticMesh".into();
+        pkg.exports.insert(0, mesh);
+        let mat = find_material_export(&pkg, Some("m_body")).unwrap();
+        assert_eq!(export_class_name(&pkg, mat), "Material");
+    }
+
+    #[test]
+    fn named_export_miss_never_returns_unrelated_asset() {
+        let mut pkg = material_fixture().package;
+        let mut tex = pkg.exports[0].clone();
+        tex.class = ObjectRef::Import(0);
+        tex.object_name = "T_Body".into();
+        pkg.imports[0].object_name = "Texture2D".into();
+        pkg.exports.push(tex);
+        assert!(find_texture_export(&pkg, Some("T_Missing")).is_none());
+        assert!(matches!(
+            find_material_export(&pkg, Some("M_Missing")),
+            Err(ParseError::MissingExport { .. })
+        ));
         assert_eq!(
-            resolved.diffuse_package.as_deref(),
-            Some("/Game/Chars/Body")
+            find_texture_export(&pkg, None).unwrap().object_name,
+            "T_Body"
         );
+        assert_eq!(
+            find_material_export(&pkg, None).unwrap().object_name,
+            "M_Body"
+        );
+    }
+
+    #[test]
+    fn material_masks_never_supply_fallback_color() {
+        let mut loaded = material_fixture();
+        for name in [
+            "T_Body_MaterialMask_Red",
+            "T_Body_MaterialMask_01",
+            "T_Body_MaterialMask01",
+        ] {
+            assert_eq!(
+                classify_texture_role(Some("BaseColor"), name),
+                TexRole::Mask
+            );
+            loaded.package.imports[3].object_name = name.into();
+            let resolved = read_material(&loaded, None, &mut |_| unreachable!()).unwrap();
+            assert!(resolved.material.base_color_map.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_override_keeps_level_path() {
+        let mut level = material_fixture();
+        level.path = "Demo/Content/Map.umap".into();
+        let props = Props(vec![
+            ("SkeletalMesh".into(), Prop::Object(-2)),
+            (
+                "OverrideMaterials".into(),
+                Prop::Array(vec![Prop::Object(1), Prop::Object(0), Prop::Object(-4)]),
+            ),
+        ]);
+        assert_eq!(
+            component_materials(&level, &props, "/Game/Env/EnvCube"),
+            [
+                Some((level.path.clone(), "M_Body".into())),
+                None,
+                Some(("/Game/Chars/Body".into(), "T_BodyColor".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn level_mesh_falls_back_to_skinned_asset() {
+        let mut level = material_fixture();
+        level.package.imports[3].class_name = "SkeletalMesh".into();
+        for (primary, alternate) in [
+            (Some(-4), None),
+            (None, Some(-4)),
+            (Some(0), Some(-4)),
+            (Some(-4), Some(-2)),
+        ] {
+            let mut props = Props(vec![(
+                "OverrideMaterials".into(),
+                Prop::Array(vec![Prop::Object(1)]),
+            )]);
+            for (key, raw) in [("SkeletalMesh", primary), ("SkinnedAsset", alternate)] {
+                if let Some(raw) = raw {
+                    props.0.push((key.into(), Prop::Object(raw)));
+                }
+            }
+            assert_eq!(super::super::level::skeletal_mesh_ref(&props), Some(-4));
+            assert_eq!(
+                component_materials(&level, &props, "/Game/Chars/Body"),
+                [Some((level.path.clone(), "M_Body".into()))]
+            );
+            assert!(component_materials(&level, &props, "/Game/Other").is_empty());
+        }
+    }
+
+    #[test]
+    fn level_search_recognizes_utf16_paths() {
+        let mut raw = (-9i32).to_le_bytes().to_vec();
+        raw.extend("/Game/英雄\0".encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(contains_package_path(&raw, "/game/英雄"));
+        assert!(!contains_package_path(&raw, "/game/other"));
+    }
+
+    #[test]
+    fn unreadable_properties_warn_and_keep_texture_fallback() {
+        let mut loaded = material_fixture();
+        loaded.package.names.push(crate::package::NameTableEntry {
+            name: "None".into(),
+            ..Default::default()
+        });
+        loaded.data = vec![0; 8];
+        loaded.package.exports[0].serial_size = 4;
+        let resolved = read_material(&loaded, None, &mut |_| unreachable!()).unwrap();
+        assert!(resolved
+            .material
+            .fidelity_note
+            .as_deref()
+            .unwrap()
+            .contains("M_Body properties"));
         assert_eq!(resolved.diffuse_object.as_deref(), Some("T_BodyColor"));
-        assert_eq!(
-            resolved.material.base_color_map.as_deref(),
-            Some("T_BodyColor")
-        );
+        loaded.package.exports[0].serial_size = 8;
+        let valid = read_material(&loaded, None, &mut |_| unreachable!()).unwrap();
+        assert!(valid.material.fidelity_note.is_none());
     }
 }

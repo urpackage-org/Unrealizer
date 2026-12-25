@@ -501,6 +501,7 @@ pub fn read_acl_database_export(
                 &BulkFiles {
                     data,
                     ubulk,
+                    uptnl: None,
                     start: pkg.header.bulk_data_start_offset,
                     ue4: ctx.ue4,
                 },

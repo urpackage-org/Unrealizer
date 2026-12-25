@@ -12,6 +12,7 @@ use super::bulk::{read_bulk, BulkFiles};
 use super::props::{skip_class_serialization_control, skip_object_guid, Ctx, Prop};
 use super::static_mesh::{
     bulk_array, count, f32_at, half, packed_normal, read_positions, read_static_vertices,
+    section_range, validate_vertex_indices,
 };
 use crate::assets::common::export_class_name;
 use crate::binary::BinaryReader;
@@ -258,6 +259,7 @@ pub fn read_skeletal_mesh(
     let files = BulkFiles {
         data,
         ubulk,
+        uptnl: None,
         start: pkg.header.bulk_data_start_offset,
         ue4: ctx.ue4,
     };
@@ -1312,8 +1314,8 @@ fn read_render_section(r: &mut BinaryReader, ctx: &Ctx) -> Result<Section> {
     let strip = r.read_bytes(2)?;
     let class_strip = strip[1];
     let material = r.read_i16()? as i32;
-    let first_index = r.read_i32()?.max(0) as u32;
-    let tris = r.read_i32()?.max(0) as u32;
+    let first_index = r.read_u32()?;
+    let tris = r.read_u32()?;
     r.skip(4)?; // bRecomputeTangent
     if ctx.at_least(4, 26) {
         r.skip(1)?; // RecomputeTangentsVertexMaskChannel
@@ -1590,25 +1592,52 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>, uncooked: boo
                 .collect();
         }
     }
-    let ni = lod.indices.len() as u32;
-    mesh.indices = lod.indices;
+    // FBX writes the entire index buffer, including any gaps between sections.
+    let mut enabled = lod.sections.iter().any(|s| s.disabled).then(Vec::new);
     let mut slots = materials.len();
     for s in &lod.sections {
         slots = slots.max(s.material.max(0) as usize + 1);
         if s.disabled {
             continue;
         }
-        let first = s.first_index.min(ni);
-        let index_count = s.tris.saturating_mul(3).min(ni - first);
-        if uncooked && (s.tris == 0 || index_count == 0) {
+        if uncooked && s.tris == 0 {
             continue;
         }
+        let index_count = s
+            .tris
+            .checked_mul(3)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: 0,
+                message: format!("skeletal mesh triangle count {} overflows", s.tris),
+            })?;
+        let range = section_range(s.first_index, index_count, lod.indices.len())?;
+        let first = if let Some(indices) = &mut enabled {
+            if range.len() > lod.indices.len() - indices.len() {
+                return Err(ParseError::InvalidData {
+                    offset: 0,
+                    message: "enabled sections exceed the index buffer".into(),
+                });
+            }
+            let start = indices.len() as u32;
+            indices.extend_from_slice(&lod.indices[range]);
+            start
+        } else {
+            range.start as u32
+        };
         mesh.sections.push(IrMeshSection {
             material_index: s.material,
             first_index: first,
             index_count,
         });
     }
+    if enabled.as_ref().is_some_and(Vec::is_empty) {
+        return Err(ParseError::Unsupported(
+            "LOD0 has no enabled triangles".into(),
+        ));
+    }
+    mesh.indices = enabled.unwrap_or(lod.indices);
+    // After dropping disabled sections: nothing writes their indices.
+    validate_vertex_indices(&mesh.indices, n)?;
     mesh.materials = (0..slots)
         .map(|i| IrMeshMaterial {
             texture_ref: materials.get(i).copied().unwrap_or(0),
@@ -1626,6 +1655,82 @@ mod tests {
     use crate::binary::BinaryWriter;
     use crate::package::ue_version::UeVersion;
     use crate::package::{EngineGeneration, Package, PackageHeader, PACKAGE_FILE_TAG};
+
+    fn two_sections() -> Lod {
+        Lod {
+            sections: (0..2)
+                .map(|i| Section {
+                    material: i as i32,
+                    first_index: i * 3,
+                    tris: 1,
+                    base_vertex: i * 3,
+                    vertices: 3,
+                    bone_map: vec![],
+                    disabled: false,
+                })
+                .collect(),
+            indices: (0..6).collect(),
+            positions: vec![[0.; 3]; 6],
+            normals: vec![],
+            uvs: vec![],
+            weights: vec![],
+        }
+    }
+
+    #[test]
+    fn fbx_omits_disabled_sections() {
+        for disabled in 0..2 {
+            let mut lod = two_sections();
+            lod.sections[disabled].disabled = true;
+            let mut mesh = IrSkeletalMesh::new("test");
+            build(&mut mesh, lod, vec![0, 0], false).unwrap();
+            assert_eq!(mesh.sections[0].first_index, 0);
+            assert_eq!(
+                mesh.indices,
+                if disabled == 0 { [3, 4, 5] } else { [0, 1, 2] }
+            );
+            let fbx = crate::export::fbx::export_mesh(&mesh).unwrap();
+            assert!(fbx.contains("PolygonVertexIndex: *3 {"));
+        }
+        // Neither a disabled nor an empty section can fail the mesh.
+        let mut lod = two_sections();
+        lod.sections[1].disabled = true;
+        lod.indices[5] = 99;
+        lod.sections[0].tris = 1;
+        lod.sections.push(Section {
+            material: 0,
+            first_index: u32::MAX,
+            tris: 0,
+            base_vertex: 0,
+            vertices: 0,
+            bone_map: vec![],
+            disabled: false,
+        });
+        let mut mesh = IrSkeletalMesh::new("test");
+        build(&mut mesh, lod, vec![0, 0], false).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        let mut lod = two_sections();
+        for s in &mut lod.sections {
+            s.disabled = true;
+        }
+        assert!(build(&mut IrSkeletalMesh::new("test"), lod, vec![], false).is_err());
+    }
+
+    #[test]
+    fn cooked_skeletal_rejects_bad_indices_and_short_sections() {
+        for bad_vertex in [true, false] {
+            let mut lod = two_sections();
+            if bad_vertex {
+                lod.indices[5] = 6;
+            } else {
+                lod.indices.pop();
+            }
+            assert!(matches!(
+                build(&mut IrSkeletalMesh::new("test"), lod, vec![], false),
+                Err(ParseError::InvalidData { .. })
+            ));
+        }
+    }
 
     #[test]
     fn read_skin_weights_rejects_zero_stride_and_huge_vertices() {

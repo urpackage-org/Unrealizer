@@ -43,6 +43,8 @@ pub struct BulkFiles<'a> {
     /// `.uasset` (+ `.uexp`) bytes.
     pub data: &'a [u8],
     pub ubulk: Option<&'a [u8]>,
+    /// Optional payloads, such as a texture's top mips.
+    pub uptnl: Option<&'a [u8]>,
     /// The summary's `BulkDataStartOffset`.
     pub start: i64,
     pub ue4: i32,
@@ -137,7 +139,12 @@ fn read_bulk_raw<'a>(
             })
     };
     if flags & OPTIONAL_PAYLOAD != 0 {
-        return Ok((BulkPayload::Empty, false));
+        // Leaving it out is normal, so a missing or short file is not an error.
+        let found = f.uptnl.and_then(|up| {
+            let pos = if up.len() == size { 0 } else { offset };
+            slice(up, pos).ok()
+        });
+        return Ok(found.map_or((BulkPayload::Empty, false), wrap));
     }
     if flags & IN_SEPARATE_FILE != 0 {
         let Some(ub) = f.ubulk else {
@@ -188,6 +195,12 @@ fn inflate_chunks(data: &[u8]) -> Result<Vec<u8>> {
         ));
     }
     let blocks = (total as u64).div_ceil(block as u64) as usize;
+    if blocks > r.remaining() / 16 {
+        return Err(bad(
+            &r,
+            format!("compressed bulk table of {blocks} blocks is truncated"),
+        ));
+    }
     let mut sizes = Vec::with_capacity(blocks);
     for _ in 0..blocks {
         let (c, u) = (r.read_i64()?, r.read_i64()?);
@@ -238,8 +251,8 @@ pub(crate) fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Opti
     }
 
     if (flags & EBD_STORED_IN_PACKAGE_TRAILER) != 0 {
-        if let Some(pos) = find_payload_in_package_trailer(data, &payload_id)? {
-            return decompress_compressed_buffer(data, pos).map(Some);
+        if let Some(payload) = find_payload_in_package_trailer(data, &payload_id)? {
+            return Ok(Some(payload));
         }
         if (flags & EBD_HAS_PAYLOAD_SIDECAR_FILE) != 0 {
             return Err(ParseError::Unsupported(
@@ -312,9 +325,9 @@ pub(crate) fn read_editor_bulk(r: &mut BinaryReader, data: &[u8]) -> Result<Opti
     decompress_compressed_buffer(data, off_usize).map(Some)
 }
 
-/// Locate a payload's absolute file offset inside the package's EOF `FPackageTrailer`.
+/// Read a local payload from the package's EOF `FPackageTrailer`.
 /// Returns `Ok(None)` if the entry is virtualized or not found locally.
-fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<usize>> {
+fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<Vec<u8>>> {
     if data.len() < 20 {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -398,8 +411,8 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
     for _ in 0..num_payloads {
         let entry_id = tr.read_bytes(20)?;
         let entry_offset = tr.read_i64()?;
-        let _compressed_size = tr.read_u64()?;
-        let _raw_size = tr.read_u64()?;
+        let compressed_size = tr.read_u64()?;
+        let raw_size = tr.read_u64()?;
         if version >= 2 {
             let _flags = tr.read_u16()?;
             let _filter_flags = tr.read_u16()?;
@@ -419,15 +432,22 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
                         return Ok(None);
                     }
                     let abs = payloads_base
-                        .checked_add(entry_offset as usize)
-                        .filter(|&p| p < data.len())
+                        .checked_add(usize::try_from(entry_offset).unwrap_or(usize::MAX))
+                        .filter(|&p| p < payloads_end)
                         .ok_or_else(|| ParseError::InvalidData {
                             offset: trailer_pos as u64,
                             message: format!(
                                 "FPackageTrailer local payload offset {entry_offset} out of bounds"
                             ),
                         })?;
-                    Ok(Some(abs))
+                    decode_trailer_payload(
+                        &data[..payloads_end],
+                        abs,
+                        compressed_size,
+                        raw_size,
+                        decompress_compressed_buffer,
+                    )
+                    .map(Some)
                 }
                 1 => Err(ParseError::Unsupported(
                     "FPackageTrailer payload is referenced in an external workspace domain file"
@@ -442,6 +462,37 @@ fn find_payload_in_package_trailer(data: &[u8], id: &[u8; 20]) -> Result<Option<
         }
     }
     Ok(None)
+}
+
+pub(super) fn decode_trailer_payload(
+    data: &[u8],
+    pos: usize,
+    compressed_size: u64,
+    raw_size: u64,
+    decode: fn(&[u8], usize) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let data = if compressed_size == 0 {
+        data
+    } else {
+        usize::try_from(compressed_size)
+            .ok()
+            .and_then(|size| data.get(..pos.checked_add(size)?))
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: pos as u64,
+                message: "payload extends past the trailer data".into(),
+            })?
+    };
+    let bytes = decode(data, pos)?;
+    if raw_size != 0 && bytes.len() as u64 != raw_size {
+        return Err(ParseError::InvalidData {
+            offset: pos as u64,
+            message: format!(
+                "trailer payload decoded {} bytes, expected {raw_size}",
+                bytes.len()
+            ),
+        });
+    }
+    Ok(bytes)
 }
 
 /// Decompress a UE5 `FCompressedBuffer` starting at `offset` inside `data`.
@@ -613,6 +664,69 @@ mod tests {
     use crate::binary::BinaryWriter;
     use std::io::Write;
 
+    #[test]
+    fn truncated_block_table_is_rejected_before_allocation() {
+        let data = [PACKAGE_FILE_TAG as i64, 1, 0, 2]
+            .map(i64::to_le_bytes)
+            .concat();
+        assert!(
+            matches!(inflate_chunks(&data), Err(ParseError::InvalidData {message,..}) if message.contains("table"))
+        );
+    }
+
+    #[test]
+    fn trailer_payload_cannot_read_next_entry() {
+        let mut w = BinaryWriter::new();
+        w.write_u64(TRAILER_HEADER_TAG);
+        w.write_u32(1);
+        let header_len = 28 + 2 * 45;
+        w.write_u32(header_len);
+        w.write_u64(130);
+        w.write_i32(2);
+        for id in 0..2 {
+            w.write_bytes(&[id; 20]);
+            w.write_i64(65 * i64::from(id));
+            w.write_u64(65);
+            w.write_u64(1);
+            w.write_u8(0);
+        }
+        for byte in [7, 9] {
+            let mut header = [0; 64];
+            header[..4].copy_from_slice(&COMPRESSED_BUFFER_MAGIC.to_be_bytes());
+            header[16..24].copy_from_slice(&1u64.to_be_bytes());
+            header[24..32].copy_from_slice(&65u64.to_be_bytes());
+            w.write_bytes(&header);
+            w.write_u8(byte);
+        }
+        w.write_u64(TRAILER_FOOTER_TAG);
+        w.write_u64(u64::from(header_len) + 130 + 20);
+        w.write_u32(PACKAGE_FILE_TAG);
+        let data = w.into_bytes();
+        let mut wrong_size = data.clone();
+        wrong_size[28 + 36] = 2; // first entry's raw size
+        let mut bad = wrong_size.clone();
+        bad[header_len as usize + 23] = 2;
+        bad[header_len as usize + 31] = 66;
+        for read in [
+            read_editor_bulk,
+            super::super::texture::read_editor_bulk,
+            super::super::sound::read_editor_bulk,
+        ] {
+            let mut meta = [0; 48];
+            meta[..4].copy_from_slice(&EBD_STORED_IN_PACKAGE_TRAILER.to_le_bytes());
+            meta[40] = 1;
+            assert!(read(&mut BinaryReader::new(&meta), &bad).is_err());
+            assert!(read(&mut BinaryReader::new(&meta), &wrong_size).is_err());
+            for (id, byte) in [(0, 7), (1, 9)] {
+                meta[20..40].fill(id);
+                assert_eq!(
+                    read(&mut BinaryReader::new(&meta), &data).unwrap(),
+                    Some(vec![byte])
+                );
+            }
+        }
+    }
+
     fn zlib(b: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         e.write_all(b).unwrap();
@@ -650,6 +764,7 @@ mod tests {
         let f = BulkFiles {
             data: &data,
             ubulk: None,
+            uptnl: None,
             start,
             ue4: 504,
         };

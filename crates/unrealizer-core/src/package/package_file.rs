@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::binary::{BinaryReader, Endianness};
 use crate::compression::{self, CompressionCodec};
+use crate::diagnose::ExportKind;
 use crate::error::{ParseError, Result};
 use crate::package::export_table::{read_export_table, ExportEntry};
 use crate::package::header::{
@@ -105,7 +106,12 @@ impl Package {
     /// [`Package::parse`].
     pub fn open(path: &Path) -> std::io::Result<(Self, Vec<u8>)> {
         let data = Self::read_bytes(path)?;
-        let mut package = Self::parse(&data).map_err(std::io::Error::other)?;
+        let package = Self::parse_from_path(&data, path).map_err(std::io::Error::other)?;
+        Ok((package, data))
+    }
+
+    pub(crate) fn parse_from_path(data: &[u8], path: &Path) -> Result<Self> {
+        let mut package = Self::parse(data)?;
         package.source_dir = path.parent().map(|p| {
             if p.as_os_str().is_empty() {
                 PathBuf::from(".")
@@ -113,7 +119,7 @@ impl Package {
                 p.to_path_buf()
             }
         });
-        Ok((package, data))
+        Ok(package)
     }
 
     /// True when this package is cooked for UT3 Xbox 360 (`v514`,
@@ -325,6 +331,13 @@ impl Package {
                         .to_ascii_lowercase()
                         .ends_with("texture")
             })
+            .or_else(|| {
+                self.exports.iter().position(|e| {
+                    named(e)
+                        && ExportKind::of_class(&crate::assets::common::export_class_name(self, e))
+                            == ExportKind::Texture
+                })
+            })
             .or_else(|| self.exports.iter().position(named))
             .ok_or_else(|| crate::error::ParseError::MissingExport { name: name.into() })?;
         crate::assets::read_texture(raw, self, idx)
@@ -427,9 +440,8 @@ fn detect_whole_file_chunk_stream(data: &[u8]) -> Option<(Endianness, i32, [Comp
 }
 
 /// Decode UE3 package chunks `(compressed, compressed offset, uncompressed
-/// offset, uncompressed size)` into `out`, in parallel when their output
-/// ranges do not overlap. The first failing chunk in table order is the
-/// error, as when they were decoded one by one.
+/// offset, uncompressed size)` into disjoint ranges of `out`. Report the
+/// first decoding error in table order.
 fn decode_chunks(
     jobs: &[(&[u8], usize, usize, usize)],
     out: &mut [u8],
@@ -450,14 +462,18 @@ fn decode_chunks(
         Ok(decoded)
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // Output ranges in offset order; any overlap keeps the sequential path
-    // (a later chunk then overwrites an earlier one, as before).
     let mut order: Vec<usize> = (0..jobs.len()).collect();
-    order.sort_by_key(|&i| jobs[i].2);
+    order.sort_by_key(|&i| (jobs[i].2, jobs[i].3));
     let disjoint = order
         .windows(2)
         .all(|w| jobs[w[0]].2 + jobs[w[0]].3 <= jobs[w[1]].2);
-    if threads < 2 || jobs.len() < 2 || !disjoint {
+    if !disjoint {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "overlapping UE3 chunk output ranges".into(),
+        });
+    }
+    if threads < 2 || jobs.len() < 2 {
         for job in jobs {
             let decoded = decode_one(job)?;
             out[job.2..job.2 + job.3].copy_from_slice(&decoded);
@@ -575,10 +591,145 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn limits_names_before_import_and_export_lookup() {
+        use crate::package::fixtures::{minimal_compact_package, minimal_ue3_package};
+        for len in [1023, 1024] {
+            let name = "A".repeat(len);
+            for data in [
+                minimal_compact_package(68, false, "Mesh", &name),
+                minimal_ue3_package(512, &name, "Rock"),
+            ] {
+                assert_eq!(Package::parse(&data).is_ok(), len < 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_table_names_keep_their_suffix() {
+        use crate::package::fixtures::minimal_ue3_package;
+        let data = minimal_ue3_package(512, "StaticMesh", "Rock");
+        let h = PackageHeader::parse(&mut BinaryReader::new(&data)).unwrap();
+        let mut numbered = data;
+        // The number follows each FName index.
+        for at in [h.import_offset as usize + 24, h.export_offset as usize + 16] {
+            numbered[at..at + 4].copy_from_slice(&3i32.to_le_bytes());
+        }
+        let pkg = Package::parse(&numbered).unwrap();
+        assert!(pkg.imports[0].object_name.ends_with("_2"));
+        assert_eq!(pkg.exports[0].object_name, "Rock_2");
+    }
+
+    #[test]
+    fn ue1_outer_index_starts_at_version_50() {
+        use crate::package::ObjectRef;
+        // A v50 import row: two names, int32 PackageIndex, object name.
+        let mut data = build_minimal_ue1_package();
+        let h = PackageHeader::parse(&mut BinaryReader::new(&data)).unwrap();
+        data[4..6].copy_from_slice(&50u16.to_le_bytes());
+        let at = h.import_offset as usize;
+        data.truncate(at);
+        data.extend([0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0]);
+        let mut h = h;
+        h.version = 50;
+        h.import_count = 1;
+        let names =
+            crate::package::name_table::read_name_table(&mut BinaryReader::new(&data), &h).unwrap();
+        let imports = crate::package::import_table::read_import_table(
+            &mut BinaryReader::new(&data),
+            &h,
+            &names,
+        )
+        .unwrap();
+        assert_eq!(imports[0].outer, ObjectRef::Import(1));
+    }
+
+    #[test]
+    fn rejects_negative_table_counts() {
+        for at in [12, 20, 28] {
+            let mut data = build_minimal_ue1_package();
+            for offset in [12, 20, 28] {
+                data[offset..offset + 4].fill(0);
+            }
+            data[at..at + 4].copy_from_slice(&(-1i32).to_le_bytes());
+            assert!(Package::parse(&data).is_err(), "count at {at}");
+        }
+    }
+
+    #[test]
+    fn rejects_negative_import_and_export_names() {
+        let data = build_minimal_ue1_package();
+        let h = PackageHeader::parse(&mut BinaryReader::new(&data)).unwrap();
+        for at in [h.import_offset, h.export_offset + 6] {
+            let mut bad = data.clone();
+            bad[at as usize] = 0x81; // compact -1
+            assert!(matches!(
+                Package::parse(&bad),
+                Err(ParseError::IndexOutOfRange { index: -1, .. })
+            ));
+        }
+    }
+
+    #[test]
     fn truncated_package_returns_error_not_panic() {
         let mut bytes = build_minimal_ue1_package();
         bytes.truncate(bytes.len() / 2);
         assert!(Package::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn texture_lookup_prefers_supported_classes_with_duplicate_names() {
+        let mut data = BinaryWriter::new();
+        for word in [
+            0, 1, 0, 2, 0, 8, 0, 3, 0, 0, 0, // NetIndex, Format = PF_DXT5, None
+            0, 0, 0, 0, // empty SourceArt
+            1, 0, 16, 16, -1, // one inline mip
+        ] {
+            data.write_i32(word);
+        }
+        data.write_bytes(&[0; 16]);
+        data.write_i32(4);
+        data.write_i32(4);
+        let data = data.into_bytes();
+        for class in [
+            "Texture2D",
+            "TextureCube",
+            "Cubemap",
+            "Texture2DArray",
+            "TextureCubeArray",
+        ] {
+            let bytes = crate::package::fixtures::minimal_ue3_package(512, class, "Tex0");
+            let mut pkg = Package::parse(&bytes).unwrap();
+            for (entry, name) in
+                pkg.names
+                    .iter_mut()
+                    .zip(["None", "Format", "ByteProperty", "PF_DXT5"])
+            {
+                entry.name = name.into();
+            }
+            let mut other = pkg.exports[0].clone();
+            other.class = crate::package::ObjectRef::Import(1);
+            other.serial_offset = data.len() as i64;
+            pkg.exports.push(other);
+            pkg.imports.push(pkg.imports[0].clone());
+            for other_class in ["StaticMesh", "Palette"] {
+                pkg.imports[1].object_name = other_class.into();
+                for _ in 0..2 {
+                    pkg.exports.reverse();
+                    let tex = pkg.texture_by_name("tex0", &data).unwrap();
+                    assert_eq!((tex.width, tex.height), (4, 4));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_chunk_output() {
+        let jobs = [(b"abcd".as_slice(), 0, 2, 4), (b"efgh".as_slice(), 4, 0, 4)];
+        let mut out = [0; 6];
+        assert!(
+            decode_chunks(&jobs, &mut out, CompressionCodec::None, Endianness::Little).is_err()
+        );
+        assert_eq!(out, [0; 6]);
     }
 
     #[test]

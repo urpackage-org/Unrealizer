@@ -6,10 +6,7 @@
 //!
 //! - Byte 0: bit 7 = sign, bit 6 = "more bytes follow", bits 5-0 = value bits 0-5
 //! - Bytes 1-3 (if present): bit 7 = "more bytes follow", bits 6-0 = next 7 value bits
-//! - Byte 4 (if present): all 8 bits = final value bits, no continuation flag
-//!
-//! This gives up to 35 magnitude bits, comfortably covering the full `i32`
-//! range, so a well-formed compact index never needs more than 5 bytes.
+//! - Byte 4 (if present): bits 4-0 = final magnitude bits, upper bits must be zero
 
 use crate::binary::{BinaryReader, BinaryWriter};
 use crate::error::{ParseError, Result};
@@ -41,6 +38,9 @@ pub fn read_compact_index(r: &mut BinaryReader) -> Result<i32> {
 
                 if b3 & CONTINUE_BIT != 0 {
                     let b4 = r.read_u8()?;
+                    if b4 > 0x1F {
+                        return Err(ParseError::CompactIndexTooLong { offset: start });
+                    }
                     value |= (b4 as u32) << 27;
                 }
             }
@@ -191,6 +191,15 @@ mod tests {
         let mut w = BinaryWriter::new();
         write_compact_index(&mut w, 0);
         assert_eq!(w.into_bytes(), vec![0]);
+    }
+
+    #[test]
+    fn rejects_overflow_in_fifth_byte() {
+        let bytes = [0x41, 0x80, 0x80, 0x80, 0x20];
+        assert!(matches!(
+            read_compact_index(&mut BinaryReader::new(&bytes)),
+            Err(ParseError::CompactIndexTooLong { offset: 0 })
+        ));
     }
 
     #[test]

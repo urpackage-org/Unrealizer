@@ -293,7 +293,7 @@ impl Lzxd {
                 idata[pos + 4],
             ]);
             if (abs_val >= -(current_pointer as i32)) && abs_val < translation_size {
-                let rel_val = if abs_val.is_positive() {
+                let rel_val = if abs_val >= 0 {
                     abs_val.wrapping_sub(current_pointer as i32)
                 } else {
                     abs_val.wrapping_add(translation_size)
@@ -452,6 +452,14 @@ mod tests {
         lzxd.reset();
         let res = lzxd.decompress_next(&data, 3);
         assert_eq!(res.unwrap(), [b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn e8_zero_target_is_relative_to_current_pointer() {
+        let mut data = [0u8; 16];
+        data[2] = 0xE8;
+        Lzxd::postprocess(100, 10, &mut data).unwrap();
+        assert_eq!(data[3..7], (-12i32).to_le_bytes());
     }
 
     #[test]

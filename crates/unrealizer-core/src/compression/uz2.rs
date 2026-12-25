@@ -111,6 +111,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_understated_chunk_length() {
+        let mut packed = compress(b"abc");
+        packed[4..8].copy_from_slice(&2i32.to_le_bytes());
+        assert!(decompress(&packed).is_err());
+    }
+
+    #[test]
     fn round_trips_multiple_chunks() {
         let original: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let packed = compress(&original);

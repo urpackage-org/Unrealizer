@@ -21,7 +21,12 @@ pub fn decompress(data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
         offset: 0,
         message: format!("lzo1x: {e}"),
     })?;
-    out.truncate(n);
+    if n != expected_size {
+        return Err(ParseError::DecompressionFailed {
+            offset: 0,
+            message: format!("lzo1x: produced {n} of {expected_size} bytes"),
+        });
+    }
     Ok(out)
 }
 
@@ -41,6 +46,16 @@ mod tests {
     fn decompresses_known_vector() {
         let out = decompress(HELLO_COMPRESSED, 17).unwrap();
         assert_eq!(out, b"hello, lzo world!");
+    }
+
+    #[test]
+    fn rejects_wrong_lzo_output_size() {
+        for size in [16, 18] {
+            assert!(matches!(
+                decompress(HELLO_COMPRESSED, size),
+                Err(ParseError::DecompressionFailed { .. })
+            ));
+        }
     }
 
     #[test]

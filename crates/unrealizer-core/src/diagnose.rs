@@ -95,7 +95,8 @@ impl ExportKind {
             "SkeletalMesh" => Self::SkeletalMesh,
             "LodMesh" | "Mesh" => Self::VertexMesh,
             "StaticMesh" => Self::StaticMesh,
-            "Texture" | "Texture2D" | "TextureCube" | "Cubemap" => Self::Texture,
+            "Texture" | "Texture2D" | "TextureCube" | "Cubemap" | "Texture2DArray"
+            | "TextureCubeArray" => Self::Texture,
             "FractalTexture" | "FireTexture" | "WaterTexture" | "WaveTexture" | "WetTexture"
             | "IceTexture" => Self::ProceduralTexture,
             "Sound" | "SoundNodeWave" | "SoundWave" => Self::Sound,
@@ -203,25 +204,51 @@ impl PackageContents {
     }
 }
 
-/// Names of the packages this one imports from (top-level `Package`
-/// imports), e.g. `Engine`, `Core`, or another mod's `MyModTextures`.
+/// Names of the packages this one imports from, e.g. `Engine` or `Core`.
 pub fn dependencies(pkg: &Package) -> Vec<String> {
-    let mut deps: Vec<String> = pkg
+    let mut deps: Vec<&str> = pkg
         .imports
         .iter()
-        .filter(|i| i.outer == ObjectRef::Null && i.class_name.eq_ignore_ascii_case("Package"))
-        .map(|i| i.object_name.clone())
+        .filter_map(|i| {
+            if i.outer == ObjectRef::Null {
+                return i
+                    .class_name
+                    .eq_ignore_ascii_case("Package")
+                    .then_some(i.object_name.as_str());
+            }
+            // Cooked UE3 imports can point through groups to a Package export.
+            if pkg.header.generation != EngineGeneration::Ue3 {
+                return None;
+            }
+            let mut outer = i.outer;
+            for _ in 0..64 {
+                outer = match outer {
+                    ObjectRef::Import(n) => pkg.imports.get(n as usize)?.outer,
+                    ObjectRef::Export(n) => {
+                        let e = pkg.exports.get(n as usize)?;
+                        if e.outer == ObjectRef::Null {
+                            return export_class_name(pkg, e)
+                                .eq_ignore_ascii_case("Package")
+                                .then_some(e.object_name.as_str());
+                        }
+                        e.outer
+                    }
+                    ObjectRef::Null => return None,
+                };
+            }
+            None
+        })
         .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("None"))
         .collect();
     deps.sort_by_key(|d| d.to_ascii_lowercase());
     deps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    deps
+    deps.into_iter().map(str::to_owned).collect()
 }
 
 /// Read and parse a package, turning any failure into a [`Problem`].
 pub fn open_package(path: &Path) -> Result<(Package, Vec<u8>), Problem> {
     let data = read_bytes(path)?;
-    match Package::parse(&data) {
+    match Package::parse_from_path(&data, path) {
         Ok(pkg) => Ok((pkg, data)),
         Err(err) => Err(explain(path, &data, &err)),
     }
@@ -245,10 +272,27 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>, Problem> {
                 Some("Download it again, or use the uncompressed package from the mod's own download."),
                 technical,
             )
+        } else if let Some(err) = e.get_ref().and_then(|err| err.downcast_ref::<ParseError>()) {
+            compression_problem("package", err, technical)
         } else {
             Problem::new("The file couldn't be read from disk.", None, technical)
         }
     })
+}
+
+fn compression_problem(ident: &str, err: &ParseError, technical: Option<String>) -> Problem {
+    match err {
+        ParseError::UnsupportedCompression { codec } => Problem::new(
+            format!("This {ident} is compressed with {codec}, which Unrealizer can't unpack yet."),
+            Some(REPORT_HINT),
+            technical,
+        ),
+        _ => Problem::new(
+            format!("This {ident} is compressed, and its compressed data is damaged."),
+            Some("Download or copy it again."),
+            technical,
+        ),
+    }
 }
 
 /// Explain why `data` (the bytes of `path`) failed to parse with `err`.
@@ -299,16 +343,9 @@ pub fn explain(path: &Path, data: &[u8], err: &ParseError) -> Problem {
             Some(REPORT_HINT),
             technical,
         ),
-        ParseError::UnsupportedCompression { codec } => Problem::new(
-            format!("This {ident} is compressed with {codec}, which Unrealizer can't unpack yet."),
-            Some(REPORT_HINT),
-            technical,
-        ),
-        ParseError::DecompressionFailed { .. } => Problem::new(
-            format!("This {ident} is compressed, and its compressed data is damaged."),
-            Some("Download or copy it again."),
-            technical,
-        ),
+        ParseError::UnsupportedCompression { .. } | ParseError::DecompressionFailed { .. } => {
+            compression_problem(&ident, err, technical)
+        }
         _ if header.licensee_version != 0 => Problem::new(
             format!(
                 "This {ident} uses a game-specific variant of the package format (licensee {}) whose tables Unrealizer can't read yet.",
@@ -456,6 +493,7 @@ fn looks_like_text(data: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::package::build_minimal_ue1_package;
+    use crate::package::fixtures::{minimal_ue3_package, minimal_ue4_5_package};
 
     fn explain_bytes(name: &str, data: &[u8]) -> Problem {
         let err = Package::parse(data).expect_err("should fail to parse");
@@ -492,6 +530,75 @@ mod tests {
         class.object_name = "AoMonsterAI".into();
         pkg.exports.push(class);
         assert_eq!(PackageContents::of(&pkg).classes, 1);
+    }
+
+    #[test]
+    fn discovers_texture_arrays() {
+        for class in ["Texture2DArray", "TextureCubeArray"] {
+            let data = minimal_ue4_5_package(-7, 522, 0, class, "Tiles");
+            let pkg = Package::parse(&data).unwrap();
+            assert_eq!(export_kinds(&pkg), [(0, ExportKind::Texture)]);
+            let contents = PackageContents::of(&pkg);
+            assert_eq!(contents.textures, ["Tiles"]);
+            assert_eq!(contents.other, 0);
+        }
+    }
+
+    #[test]
+    fn finds_only_imported_root_package_exports() {
+        let mut pkg = Package::parse(&minimal_ue3_package(512, "Package", "Materials")).unwrap();
+        let mut root = pkg.exports[0].clone();
+        root.object_name = "CH_IronGuard_Male".into();
+        pkg.exports.push(root.clone());
+        root.object_name = "LocalGroup".into();
+        pkg.exports.push(root);
+        pkg.exports[0].outer = ObjectRef::Export(1);
+        let mut material = pkg.imports[0].clone();
+        material.class_name = "Material".into();
+        material.outer = ObjectRef::Export(0);
+        pkg.imports.extend([material.clone(), material]);
+        assert_eq!(dependencies(&pkg), ["CH_IronGuard_Male"]);
+        pkg.exports[1].outer = ObjectRef::Import(1);
+        assert!(dependencies(&pkg).is_empty());
+        pkg.exports[1].outer = ObjectRef::Null;
+        pkg.exports[1].class = ObjectRef::Null;
+        assert!(dependencies(&pkg).is_empty());
+    }
+
+    #[test]
+    fn open_package_keeps_texture_cache_directory() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-tfc-open-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("Tiles.upk");
+        std::fs::write(&path, minimal_ue3_package(512, "Texture2D", "Tiles")).unwrap();
+        let (pkg, _) = open_package(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(pkg.source_dir.as_deref(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn distinguishes_compression_errors_from_disk_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-compressed-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("Broken.upk");
+        assert!(open_package(&path)
+            .unwrap_err()
+            .summary
+            .contains("doesn't exist"));
+        let mut data = minimal_ue3_package(512, "StaticMesh", "Rock");
+        let (_, patch) = PackageHeader::parse_with_offsets(&mut BinaryReader::new(&data)).unwrap();
+        let at = patch.package_flags_offset;
+        data[at..at + 4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        for (flags, message) in [(8u32, "can't unpack"), (1, "damaged")] {
+            let at = patch.compression_flags_offset.unwrap();
+            let table = [flags, 1, 128, 4, 128, 4].map(u32::to_le_bytes).concat();
+            data[at..at + table.len()].copy_from_slice(&table);
+            std::fs::write(&path, &data).unwrap();
+            let problem = open_package(&path).unwrap_err();
+            assert!(problem.summary.contains(message), "{problem}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

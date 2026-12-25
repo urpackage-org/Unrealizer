@@ -15,6 +15,7 @@ pub fn decompress(data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
         .by_ref()
         .take(expected_size as u64)
         .read_to_end(&mut out)
+        .and_then(|_| super::check_eof(decoder))
         .map_err(|e| ParseError::DecompressionFailed {
             offset: 0,
             message: format!("zlib: {e}"),

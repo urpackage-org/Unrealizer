@@ -15,7 +15,8 @@
 //!   joint-center residual.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+// Ordered maps and sets only: hash order changes per run and so would the rig.
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use crate::error::{ParseError, Result};
 use crate::ir::{IrBone, IrSkeleton};
@@ -171,11 +172,11 @@ fn pick_biped_bind_frame(welded: &WeldedMesh) -> usize {
         // Require BOTH legs to exist as two separate connected components below 0.28 H
         // (rejecting single-leg lunges like `TSkM Thrust[6]` where mirror rotation slices 1 calf),
         // and penalize high foot asymmetry (`SGirl Taunt1[12]`).
-        let low_set: HashSet<usize> = (0..nw)
+        let low_set: BTreeSet<usize> = (0..nw)
             .filter(|&u| (pts[u][2] - lo[2]) / h <= 0.28)
             .collect();
         let mut leg_comps: Vec<(usize, f32, f32)> = Vec::new();
-        let mut vis = HashSet::with_capacity(low_set.len());
+        let mut vis = BTreeSet::new();
         for &s in &low_set {
             if !vis.insert(s) {
                 continue;
@@ -658,11 +659,11 @@ fn find_biped_axes(welded: &WeldedMesh, bind_frame: usize) -> Option<BipedAxes> 
 
     // Extract lower-body two-leg separation direction so symmetric coronal planes
     // (`TSkM` wide stance) never masquerade as the sagittal L/R mirror plane.
-    let low_set: HashSet<usize> = (0..nw)
+    let low_set: BTreeSet<usize> = (0..nw)
         .filter(|&u| (pts[u][2] - z0) / h_raw <= 0.34)
         .collect();
     let mut leg_comps: Vec<(usize, [f32; 2])> = Vec::new();
-    let mut vis = HashSet::with_capacity(low_set.len());
+    let mut vis = BTreeSet::new();
     for &s in &low_set {
         if !vis.insert(s) {
             continue;
@@ -846,7 +847,7 @@ fn has_four_arms(welded: &WeldedMesh, bind_frame: usize, axes: &BipedAxes) -> bo
         let fwd_ax = [lat_ax[1], -lat_ax[0], 0.0];
 
         // Topological exterior arm components (`>= 10` verts, `|mean_lat| >= 0.095 H`).
-        let ext: HashSet<usize> = (0..pts.len())
+        let ext: BTreeSet<usize> = (0..pts.len())
             .filter(|&u| {
                 let zf = (pts[u][2] - lo[2]) / h_raw;
                 let rel = [pts[u][0] - cx, pts[u][1] - cy, 0.0];
@@ -855,7 +856,7 @@ fn has_four_arms(welded: &WeldedMesh, bind_frame: usize, axes: &BipedAxes) -> bo
                 (0.40..=0.88).contains(&zf) && lat.hypot(fwd) > 0.135 * h_raw
             })
             .collect();
-        let mut vis = HashSet::new();
+        let mut vis = BTreeSet::new();
         let mut l_cnt = 0usize;
         let mut r_cnt = 0usize;
         for &u in &ext {
@@ -1297,7 +1298,7 @@ fn label_motion_clusters_as_biped(
     };
 
     // Compute cluster adjacency, shared edge counts, and boundary points.
-    let mut c_adj = vec![HashSet::<usize>::new(); k];
+    let mut c_adj = vec![BTreeSet::<usize>::new(); k];
     let mut shared_edges = vec![vec![0usize; k]; k];
     let mut boundary_pts = vec![vec![Vec::<[f32; 3]>::new(); k]; k];
     for &(u, v) in &welded.edges {
@@ -1746,7 +1747,7 @@ fn label_motion_clusters_as_biped(
 
     // Step 3: Assign Core clusters (`Pelvis` -> `Spine` -> `Spine1` -> `Spine2`).
     let core_verts: Vec<usize> = (0..nw).filter(|&u| region_of[u] == REG_CORE).collect();
-    let mut core_by_cluster: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut core_by_cluster: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &u in &core_verts {
         core_by_cluster.entry(raw_labels[u]).or_default().push(u);
     }
@@ -1872,7 +1873,7 @@ fn label_motion_clusters_as_biped(
         }
 
         // Preserve exact rigid-motion cluster segments ordered along proximal->distal geodesic `t`.
-        let mut by_c: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+        let mut by_c: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         for &(u, t) in &ordered {
             by_c.entry(raw_labels[u]).or_default().push((u, t));
         }
@@ -1968,9 +1969,9 @@ fn classify_leg_tubes_reeb(
 ) -> Vec<i8> {
     let nw = pts.len();
     let lat_of = |p: [f32; 3]| dot3(sub3(p, axes.center), axes.lat_axis);
-    let below: HashSet<usize> = (0..nw).filter(|&u| pts[u][2] <= z_cut).collect();
+    let below: BTreeSet<usize> = (0..nw).filter(|&u| pts[u][2] <= z_cut).collect();
     let mut comps: Vec<Vec<usize>> = Vec::new();
-    let mut vis = HashSet::new();
+    let mut vis = BTreeSet::new();
     for &s in &below {
         if !vis.insert(s) {
             continue;
@@ -2039,7 +2040,7 @@ fn limb_geodesic_order(
     if verts.is_empty() {
         return Vec::new();
     }
-    let vert_set: HashSet<usize> = verts.iter().copied().collect();
+    let vert_set: BTreeSet<usize> = verts.iter().copied().collect();
     let main_set = largest_subgraph_component(welded, &vert_set);
 
     // Anchor proximal root near the true shoulder/hip joint socket (with mesh-core seam bonus)
@@ -2084,7 +2085,7 @@ fn limb_geodesic_order(
             .fold(1e-4, f32::max);
     }
 
-    let mut t_map: HashMap<usize, f32> = HashMap::with_capacity(verts.len());
+    let mut t_map: BTreeMap<usize, f32> = BTreeMap::new();
     for &u in &main_set {
         let d = d_geo
             .get(&u)
@@ -2135,7 +2136,7 @@ fn refine_biped_clusters(
 
     let lat_of = |p: [f32; 3]| dot3(sub3(p, axes.center), axes.lat_axis);
 
-    let mut cluster_fits: HashMap<usize, Vec<Transform3>> = HashMap::new();
+    let mut cluster_fits: BTreeMap<usize, Vec<Transform3>> = BTreeMap::new();
     for iter in 0..10 {
         cluster_fits.clear();
         let core_all: Vec<usize> = (0..nw).filter(|&u| lm.region_of[u] == REG_CORE).collect();
@@ -2171,7 +2172,7 @@ fn refine_biped_clusters(
             break;
         }
 
-        let mut errs_by_bone: HashMap<usize, Vec<f32>> = HashMap::new();
+        let mut errs_by_bone: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
         for (&b, xfs) in &cluster_fits {
             let mut ev = vec![f32::INFINITY; nw];
             for (u, p0) in pts.iter().enumerate() {
@@ -2356,11 +2357,11 @@ fn fit_cluster_full_frames(
     pts: &[[f32; 3]],
     label: &[usize],
     region_of: &[u8],
-) -> (HashMap<usize, Vec<Transform3>>, HashMap<usize, Vec<f32>>) {
+) -> (BTreeMap<usize, Vec<Transform3>>, BTreeMap<usize, Vec<f32>>) {
     let nw = pts.len();
     let f_count = welded.frame_count();
-    let mut full_fits = HashMap::new();
-    let mut full_fit_rms = HashMap::new();
+    let mut full_fits = BTreeMap::new();
+    let mut full_fit_rms = BTreeMap::new();
 
     for &b in &DRIVING_BONES {
         let idx: Vec<usize> = if b == B_PELVIS {
@@ -2405,8 +2406,8 @@ fn solve_biped_joint_centers(
     axes: &BipedAxes,
     lm: &BipedLandmarks,
     label: &[usize],
-    full_fits: &HashMap<usize, Vec<Transform3>>,
-    full_fit_rms: &HashMap<usize, Vec<f32>>,
+    full_fits: &BTreeMap<usize, Vec<Transform3>>,
+    full_fit_rms: &BTreeMap<usize, Vec<f32>>,
 ) -> Vec<[f32; 3]> {
     let nw = pts.len();
     let f_count = welded.frame_count();
@@ -2754,8 +2755,8 @@ fn solve_biped_joint_centers(
 
 #[allow(clippy::too_many_arguments)]
 fn solve_pair_joint_inner(
-    full_fits: &HashMap<usize, Vec<Transform3>>,
-    full_fit_rms: &HashMap<usize, Vec<f32>>,
+    full_fits: &BTreeMap<usize, Vec<Transform3>>,
+    full_fit_rms: &BTreeMap<usize, Vec<f32>>,
     f_count: usize,
     h: f32,
     p: usize,
@@ -3254,7 +3255,7 @@ fn discover_rigid_clusters(
                           respect_comp: bool|
      -> Vec<usize> {
         let mut next = cur_labels.to_vec();
-        let mut cluster_comp_mask: Vec<HashSet<usize>> = vec![HashSet::new(); k_cur];
+        let mut cluster_comp_mask: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); k_cur];
         for (u, &l) in cur_labels.iter().enumerate() {
             cluster_comp_mask[l].insert(comp_of[u]);
         }
@@ -3443,7 +3444,7 @@ fn discover_rigid_clusters(
     let mut used_ids = labels.clone();
     used_ids.sort_unstable();
     used_ids.dedup();
-    let mut remap = HashMap::new();
+    let mut remap = BTreeMap::new();
     for (new_i, &old_i) in used_ids.iter().enumerate() {
         remap.insert(old_i, new_i);
     }
@@ -3673,7 +3674,7 @@ fn build_kinematic_mst(
     let mut weights: Vec<Vec<(usize, f32)>> = Vec::with_capacity(nw);
     for (u, &cu) in labels.iter().enumerate() {
         let bu = cluster_to_bone[cu];
-        let mut nb_counts: HashMap<usize, usize> = HashMap::new();
+        let mut nb_counts: BTreeMap<usize, usize> = BTreeMap::new();
         for &(nb, _) in &welded.adj[u] {
             let cn = labels[nb];
             if cn != cu && (cluster_parent[cu] == Some(cn) || cluster_parent[cn] == Some(cu)) {
@@ -3719,14 +3720,14 @@ fn connected_components(nw: usize, adj: &[Vec<(usize, f32)>]) -> Vec<Vec<usize>>
     comps
 }
 
-fn largest_subgraph_component(welded: &WeldedMesh, nodes: &HashSet<usize>) -> HashSet<usize> {
-    let mut best = HashSet::new();
-    let mut vis = HashSet::with_capacity(nodes.len());
+fn largest_subgraph_component(welded: &WeldedMesh, nodes: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut best = BTreeSet::new();
+    let mut vis = BTreeSet::new();
     for &start in nodes {
         if !vis.insert(start) {
             continue;
         }
-        let mut comp = HashSet::new();
+        let mut comp = BTreeSet::new();
         let mut q = VecDeque::new();
         comp.insert(start);
         q.push_back(start);
@@ -3794,9 +3795,9 @@ fn top_fraction_centroid(
 
 fn subgraph_dijkstra(
     welded: &WeldedMesh,
-    nodes: &HashSet<usize>,
+    nodes: &BTreeSet<usize>,
     start: usize,
-) -> HashMap<usize, f32> {
+) -> BTreeMap<usize, f32> {
     #[derive(Copy, Clone)]
     struct State {
         d: f32,
@@ -3822,7 +3823,7 @@ fn subgraph_dijkstra(
         }
     }
 
-    let mut dist: HashMap<usize, f32> = HashMap::with_capacity(nodes.len());
+    let mut dist: BTreeMap<usize, f32> = BTreeMap::new();
     let mut pq = BinaryHeap::new();
     dist.insert(start, 0.0);
     pq.push(State { d: 0.0, u: start });
@@ -3905,4 +3906,38 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrSkeletalMesh, IrVertex};
+
+    #[test]
+    fn neighbour_ties_give_the_same_weights_every_time() {
+        // Five columns in three clusters; each middle vertex touches both
+        // neighbouring clusters equally often.
+        let mut mesh = IrSkeletalMesh::new("Strip");
+        let mut pts = Vec::new();
+        for x in 0..5 {
+            for z in 0..2 {
+                let p = [x as f32, 0.0, z as f32];
+                mesh.add_vertex(IrVertex::new(p, [0.0; 2]));
+                pts.push(p);
+            }
+        }
+        mesh.indices = vec![
+            0, 2, 1, 1, 2, 3, // columns 0-1
+            2, 4, 3, 3, 4, 5, // 1-2
+            4, 6, 7, 4, 7, 5, // 2-3
+            6, 8, 7, 7, 8, 9, // 3-4
+        ];
+        let welded = WeldedMesh::from_mesh(&mesh).unwrap();
+        let labels = [0, 0, 0, 0, 1, 1, 2, 2, 2, 2];
+        let weights = || build_kinematic_mst(&welded, &pts, 1.0, &labels).2;
+        let first = weights();
+        for _ in 0..32 {
+            assert_eq!(weights(), first);
+        }
+    }
 }

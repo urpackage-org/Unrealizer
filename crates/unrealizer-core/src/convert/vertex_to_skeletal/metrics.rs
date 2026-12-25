@@ -115,6 +115,7 @@ pub fn evaluate_bake_report(
             .collect()
     };
 
+    let mut seen = vec![false; welded.frame_count()];
     for (si, seq) in character.animations.iter().enumerate() {
         let start_global = seq_starts.get(si).copied().unwrap_or(0);
         let n_seq_frames =
@@ -135,6 +136,10 @@ pub fn evaluate_bake_report(
 
         for k in 0..n_seq_frames {
             let gf = start_global + k;
+            if seen[gf] {
+                continue;
+            }
+            seen[gf] = true;
             let locals: Vec<([f32; 4], [f32; 3])> = (0..bone_count)
                 .map(|b| {
                     if let Some(tr) = track_by_bone[b] {

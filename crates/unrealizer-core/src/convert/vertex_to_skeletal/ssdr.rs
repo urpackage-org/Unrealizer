@@ -4,7 +4,7 @@
 //! via Alternating Block Coordinate Descent, sparse simplex-projected NNLS,
 //! kinematic core anchors, and adaptive `Aux_*` helper bone spawning.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::ir::IrBone;
 
@@ -187,7 +187,7 @@ pub fn optimize_ssdr(
 
             // Gather compatible local patch (1-ring + close 2-ring within 0.07 H).
             let patch_radius = 0.07 * height;
-            let mut patch_set: HashSet<usize> = HashSet::new();
+            let mut patch_set: BTreeSet<usize> = BTreeSet::new();
             patch_set.insert(u_seed);
             for &(nb1, _) in &welded.adj[u_seed] {
                 if !is_incompat(
@@ -325,7 +325,36 @@ pub fn optimize_ssdr(
         );
     }
 
+    follow_parents_without_weights(rig);
     aux_count
+}
+
+/// A virtual root is placed after its children, which leaves unskinned ones
+/// (attach bones) behind. Runs last: no vertex moves and no weight changes.
+fn follow_parents_without_weights(rig: &mut RigTransferOutput) {
+    let n_bones = rig.skeleton.bones.len();
+    let mut skinned = vec![false; n_bones];
+    for &(b, w) in rig.weights.iter().flatten() {
+        if w > 0.0 && b < n_bones {
+            skinned[b] = true;
+        }
+    }
+    for (b, bone) in rig.skeleton.bones.iter().enumerate().skip(1) {
+        let p = bone.parent as usize;
+        if p >= b || skinned[b] {
+            continue;
+        }
+        let (rp, tp) = rig.bind_globals[p];
+        let (rb, tb) = rig.bind_globals[b];
+        let to_parent = mat3_transpose(&rp);
+        let local_t = mat3_mul_vec(&to_parent, sub3(tb, tp));
+        let local_r = mat3_mul(&to_parent, &rb);
+        for f in 0..rig.bone_poses[b].len() {
+            let (rp, tp) = rig.bone_poses[p][f];
+            let t = add3(tp, mat3_mul_vec(&rp, local_t));
+            rig.bone_poses[b][f] = (mat3_mul(&rp, &local_r), t);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

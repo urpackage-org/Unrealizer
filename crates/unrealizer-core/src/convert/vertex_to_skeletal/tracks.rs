@@ -135,6 +135,8 @@ pub fn build_character(
 
     // Build output IrSkeletalMesh preserving UVs, indices, sections, materials, sockets.
     let mut out_mesh = IrSkeletalMesh::new(orig_mesh.name.clone());
+    out_mesh.meters_per_uu = orig_mesh.meters_per_uu;
+    out_mesh.legacy_placement = orig_mesh.legacy_placement;
     out_mesh.vertices = orig_mesh
         .vertices
         .iter()
@@ -353,9 +355,14 @@ fn solve_weapon_bone_tracks(orig_mesh: &IrSkeletalMesh, rig: &mut RigTransferOut
         }
     };
 
+    let mut last_rotation = None;
     for (f, tri) in orig_mesh.weapon_triangle_frames.iter().enumerate() {
         if let Some(xf) = weapon_frame_from_tri(*tri) {
+            last_rotation = Some(xf.0);
             rig.bone_poses[wb][f] = xf;
+        } else if tri[0].iter().all(|x| x.is_finite()) {
+            let pose = &mut rig.bone_poses[wb][f];
+            *pose = (last_rotation.unwrap_or(pose.0), tri[0]);
         }
     }
     if rig.bind_frame < f_count {

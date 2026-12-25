@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::Serialize;
 use unrealizer_core::assets::common::export_class_name;
+use unrealizer_core::diagnose;
 use unrealizer_core::games::catalog::{
     self, identify_install, identify_package, sniff_file, AssetKind, FileKind, Level, Title,
 };
-use unrealizer_core::package::{EngineGeneration, Package};
+use unrealizer_core::package::EngineGeneration;
 
 /// How many object names to print per group before "and N more".
 const SHOW: usize = 5;
@@ -556,22 +557,28 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
         }
     }
 
-    let (pkg, _raw) = match Package::open(path) {
+    let (pkg, _raw) = match diagnose::open_package(path) {
         Ok(ok) => ok,
-        Err(e) => {
+        Err(problem) => {
             // Header-only fallback so we can still say which game it is.
             let head = std::fs::read(path)?;
             let mut r = unrealizer_core::binary::BinaryReader::new(&head);
-            if let Ok(h) = unrealizer_core::package::PackageHeader::parse(&mut r) {
-                report.engine = Some(h.generation.to_string());
-                report.version = Some(format!("{} (licensee {})", h.version, h.licensee_version));
-                report.games = identify_package(&h, path)
-                    .into_iter()
-                    .map(|t| catalog::info(t).name)
-                    .collect();
-            }
+            let h = match unrealizer_core::package::PackageHeader::parse(&mut r) {
+                Ok(h) if !h.unversioned => h,
+                _ => {
+                    report.advice.push(problem.to_string());
+                    return Ok(report);
+                }
+            };
+            report.engine = Some(h.generation.to_string());
+            report.version = Some(format!("{} (licensee {})", h.version, h.licensee_version));
+            report.games = identify_package(&h, path)
+                .into_iter()
+                .map(|t| catalog::info(t).name)
+                .collect();
+            let why = problem.technical.unwrap_or(problem.summary);
             report.advice.push(format!(
-                "The package header reads, but its tables do not ({e}). This game's packages are not supported yet; see `unrealizer support`."
+                "The package header reads, but its tables do not ({why}). This game's packages are not supported yet; see `unrealizer support`."
             ));
             return Ok(report);
         }

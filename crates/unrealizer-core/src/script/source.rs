@@ -210,8 +210,8 @@ impl TextEncoding {
             _ => return TextEncoding::Latin1,
         };
         // Text that is not really UTF-16 must survive being saved again.
-        let valid =
-            bytes.len() % 2 == 0 && char::decode_utf16(wide.units(bytes)).all(|c| c.is_ok());
+        let valid = bytes.len().is_multiple_of(2)
+            && char::decode_utf16(wide.units(bytes)).all(|c| c.is_ok());
         if valid {
             wide
         } else {

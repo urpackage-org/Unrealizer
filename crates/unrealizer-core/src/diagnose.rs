@@ -11,7 +11,9 @@ use serde::Serialize;
 use crate::assets::common::export_class_name;
 use crate::binary::BinaryReader;
 use crate::error::ParseError;
-use crate::package::{EngineGeneration, ObjectRef, Package, PackageHeader, PACKAGE_FILE_TAG};
+use crate::package::{
+    ue_version, EngineGeneration, ObjectRef, Package, PackageHeader, PACKAGE_FILE_TAG,
+};
 
 /// File extensions that hold (or wrap) Unreal packages, lower case.
 pub const PACKAGE_EXTENSIONS: &[&str] = &[
@@ -310,7 +312,25 @@ pub fn explain(path: &Path, data: &[u8], err: &ParseError) -> Problem {
         return Problem::new(summary, hint, technical);
     }
 
-    let Ok(header) = PackageHeader::parse(&mut BinaryReader::new(data)) else {
+    let header = PackageHeader::parse(&mut BinaryReader::new(data));
+    // A wrong engine version can read garbage tables as well as a garbage header.
+    if lacks_engine_version(data) && header.as_ref().map_or(true, |h| h.unversioned) {
+        return match ue_version::default_version() {
+            None => Problem::new(
+                "This UE4/UE5 package doesn't say which engine version made it, as is usual for cooked games.",
+                Some("Give the game's engine version, for example --ue 4.27 or --ue 5.1."),
+                technical,
+            ),
+            Some(v) => Problem::new(
+                format!(
+                    "This UE4/UE5 package doesn't say which engine version made it, and it doesn't read as {v}."
+                ),
+                Some("Try the game's real engine version (--ue X.Y). If that is the right one, download or copy the file again."),
+                technical,
+            ),
+        };
+    }
+    let Ok(header) = header else {
         return if matches!(err, ParseError::UnexpectedEof { .. }) {
             Problem::new(
                 "The file is cut off before the end of its header, so it's incomplete.",
@@ -371,6 +391,20 @@ fn has_package_tag(data: &[u8]) -> bool {
     data.get(0..4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .is_some_and(|t| t == PACKAGE_FILE_TAG || t.swap_bytes() == PACKAGE_FILE_TAG)
+}
+
+/// Whether this is a UE4/UE5 package cooked without its engine version: the
+/// header stores 0 for it.
+fn lacks_engine_version(data: &[u8]) -> bool {
+    let word = |i: usize| {
+        data.get(i * 4..i * 4 + 4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let Some(legacy) = word(1).filter(|v| *v < 0) else {
+        return false;
+    };
+    let ue4 = if legacy == -4 { 2 } else { 3 };
+    word(ue4) == Some(0) && (legacy > -8 || word(ue4 + 1) == Some(0))
 }
 
 /// "UE2 package (version 128, licensee 29)".
@@ -616,6 +650,34 @@ mod tests {
         // UE1/UE2 packages leave `Default__*` untouched.
         pkg.header.generation = EngineGeneration::Ue1;
         assert_eq!(PackageContents::of(&pkg).textures, ["Default__Texture2D"]);
+    }
+
+    #[test]
+    fn asks_for_the_engine_version_a_cooked_package_leaves_out() {
+        let _lock = ue_version::test_lock();
+        let data = minimal_ue4_5_package(-8, 0, 0, "StaticMesh", "Rock");
+        ue_version::set_thread_override(None);
+        if ue_version::default_version().is_none() {
+            let p = explain_bytes("Rock.uasset", &data);
+            assert!(p.summary.contains("which engine version"), "{p}");
+            assert!(p.hint.unwrap().contains("--ue"));
+        }
+        // The wrong version is not a damaged file either.
+        let err = ParseError::UnexpectedEof {
+            offset: 154,
+            needed: 1,
+            available: 0,
+        };
+        ue_version::set_thread_override(Some(ue_version::ue(5, 0)));
+        let p = explain(Path::new("Rock.uasset"), &data, &err);
+        ue_version::set_thread_override(None);
+        assert!(p.summary.contains("doesn't read as 5.0"), "{p}");
+        assert!(p.hint.unwrap().contains("--ue"));
+
+        // A package that stores its version is judged as before.
+        let data = minimal_ue4_5_package(-7, 522, 0, "StaticMesh", "Rock");
+        let p = explain(Path::new("Rock.uasset"), &data[..60], &err);
+        assert!(p.summary.contains("cut off"), "{p}");
     }
 
     #[test]

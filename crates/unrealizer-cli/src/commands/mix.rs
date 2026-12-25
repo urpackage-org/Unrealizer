@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
-use unrealizer_core::files::write_atomic;
+use unrealizer_core::files::{write_atomic, OutputGuard};
 use unrealizer_core::games::{
     apply_install, default_steam_roots, detect_installs, identify, plan_character_install,
     sanitize_name, ut2004, Game, GameInstall,
@@ -90,6 +90,14 @@ pub fn run(
         payloads.insert(Path::new("textures").join(file), png);
     }
 
+    let packages = recipe.sources.values().map(|s| s.package.as_path());
+    let mut guard = OutputGuard::new(packages.chain([recipe_path]));
+    let mut names: Vec<_> = payloads.keys().collect();
+    names.sort();
+    for rel in names {
+        guard.export(&output.join(rel))?;
+    }
+    guard.export(&output.join("mix-report.json"))?;
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
     for (rel, bytes) in &payloads {

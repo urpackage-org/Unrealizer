@@ -11,6 +11,7 @@ use crate::assets::common::export_class_name;
 use crate::assets::{ue1, ue2, ue3};
 use crate::convert::character::load_ue2_closure;
 use crate::convert::map::{default_search_dirs, load_map, PackageSearch};
+use crate::files::write_atomic;
 use crate::games::catalog::{identify_package, Title};
 use crate::ir::closure::CharacterSource;
 use crate::ir::level::IrActor;
@@ -540,13 +541,13 @@ pub fn export_gltf(
         crate::ir::ExportScaleMode::Physical,
     )?;
     let path = dir.join(format!("{stem}.gltf"));
-    std::fs::write(&path, &doc.json)?;
-    std::fs::write(dir.join(&bin), &doc.bin)?;
+    write_atomic(&path, doc.json.as_bytes())?;
+    write_atomic(&dir.join(&bin), &doc.bin)?;
     for (file, texture) in
         crate::export::gltf::slot_texture_files(scene.materials.len(), &scene.textures, &[])
     {
         let png = crate::export::encode_texture_png(texture)?;
-        std::fs::write(dir.join("textures").join(file), png)?;
+        write_atomic(&dir.join("textures").join(file), &png)?;
     }
     Ok((path, scene.warnings))
 }

@@ -44,6 +44,47 @@ fn ue45_write_failure_never_announces_success() {
 }
 
 #[test]
+fn outputs_never_replace_what_a_command_reads() {
+    let dir = temp_file("keep-inputs");
+    std::fs::create_dir(&dir).unwrap();
+    // A Dreamcast picture of 2x1 pixels, without an extension.
+    let pvr = b"PVRT\x0c\0\0\0\0\x09\0\0\x02\0\x01\0\0\xfc\0\xfc";
+    std::fs::write(dir.join("Picture"), pvr).unwrap();
+    std::fs::write(dir.join("Hero.recipe.json"), "{}").unwrap();
+    std::fs::write(dir.join("T.utx"), build_texture_package(1)).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(bin());
+        command.current_dir(&dir).args(args).output().unwrap()
+    };
+    let refused = |args: &[&str]| {
+        let result = run(args);
+        let text = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(!result.status.success(), "{args:?}");
+        assert!(text.contains("refusing to overwrite"), "{args:?}: {text}");
+    };
+    let ok = run(&["export-texture", "Picture", "-o", "Picture.png"]);
+    assert!(ok.status.success(), "{ok:?}");
+    refused(&["export-texture", "Picture", "-o", "Picture"]);
+    refused(&["recipe", "gallery", ".", "-o", "Hero.recipe.json"]);
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(dir.join("out")).unwrap();
+        let link = |name: &str| std::os::unix::fs::symlink("../T.utx", dir.join(name)).unwrap();
+        link("out/batch-report.json");
+        link("out/T.png");
+        refused(&["batch", "T.utx", "-o", "out"]);
+        refused(&["export-texture", "T.utx", "-o", "out/T.png"]);
+    }
+    assert_eq!(std::fs::read(dir.join("Picture")).unwrap(), pvr);
+    assert_eq!(std::fs::read(dir.join("Hero.recipe.json")).unwrap(), b"{}");
+    assert_eq!(
+        std::fs::read(dir.join("T.utx")).unwrap(),
+        build_texture_package(1)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn modern_map_prints_one_json_result() {
     let dir = temp_file("map-json");
     std::fs::create_dir(&dir).unwrap();

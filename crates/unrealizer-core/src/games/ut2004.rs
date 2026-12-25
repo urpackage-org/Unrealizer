@@ -1094,7 +1094,7 @@ pub fn compile_package(
         patched_meshes = patch_compiled_skeletal_mesh_material_indices(&mut bytes)
             .map_err(std::io::Error::other)?;
         if patched_meshes > 0 {
-            std::fs::write(&plan.output, bytes)?;
+            crate::files::write_atomic(&plan.output, &bytes)?;
         }
         Ok(())
     })?;

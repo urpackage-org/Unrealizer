@@ -26,15 +26,10 @@ pub fn run(file: &Path, source_out: Option<&Path>, json: bool) -> anyhow::Result
         let text = source
             .as_deref()
             .context("no local GemAgent source to extract")?;
-        if path
-            .canonicalize()
-            .is_ok_and(|p| Some(p) == file.canonicalize().ok())
-        {
-            anyhow::bail!("--source-out must differ from the input file");
-        }
+        unrealizer_core::files::OutputGuard::new([file]).export(path)?;
         // Undo the reader's Latin-1 mapping to preserve the original bytes and CRLF.
         let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
-        std::fs::write(path, bytes)
+        unrealizer_core::files::write_atomic(path, &bytes)
             .with_context(|| format!("failed to write {}", path.display()))?;
     }
 

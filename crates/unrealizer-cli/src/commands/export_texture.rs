@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context};
 use unrealizer_core::assets;
 use unrealizer_core::codecs::texture::pvr;
 use unrealizer_core::export::texture as texture_export;
+use unrealizer_core::files::OutputGuard;
 use unrealizer_core::ir::{IrTexture, IrTextureMip, TextureKind};
 use unrealizer_core::package::{EngineGeneration, Package};
 
@@ -23,13 +24,14 @@ pub fn run(
     all: bool,
     mip: usize,
 ) -> anyhow::Result<()> {
+    let guard = &mut super::ue45::output_guard(package_path)?;
     if super::ue45::using_game() {
         let lp = super::ue45::load(package_path)?;
         if all {
-            return export_all_ue45(&lp, output, mip);
+            return export_all_ue45(&lp, output, mip, guard);
         }
         let texture = super::ue45::read_texture(&lp, object)?;
-        return write_mip(&texture, output, mip);
+        return write_mip(&texture, output, mip, guard);
     }
     if assets::linear::is_ps2_linear_path(package_path) {
         let data = std::fs::read(package_path)
@@ -52,9 +54,9 @@ pub fn run(
                         package_path.display()
                     )
                 })?;
-            return write_mip(&texture.texture, output, mip);
+            return write_mip(&texture.texture, output, mip, guard);
         }
-        return write_all_mips(textures.iter().map(|t| &t.texture), output, mip);
+        return write_all_mips(textures.iter().map(|t| &t.texture), output, mip, guard);
     }
     if sniff_header(package_path, 64).is_some_and(|h| pvr::is_pvr(&h)) {
         if all {
@@ -74,7 +76,7 @@ pub fn run(
             height,
             pixels,
         })?;
-        return write_mip(&texture, output, mip);
+        return write_mip(&texture, output, mip, guard);
     }
     if sniff_header(package_path, 4).is_some_and(|h| assets::ue2::xpr::is_xpr1(&h)) {
         let data = std::fs::read(package_path)
@@ -100,14 +102,14 @@ pub fn run(
             } else {
                 &textures[0].1
             };
-            return write_mip(chosen, output, mip);
+            return write_mip(chosen, output, mip, guard);
         }
         std::fs::create_dir_all(output)
             .with_context(|| format!("failed to create {}", output.display()))?;
         let mut used_names = std::collections::HashSet::new();
         for (index, (name, tex)) in textures.iter().enumerate() {
             let stem = unique_stem(name, index, tex, &mut used_names);
-            write_mip(tex, &output.join(format!("{stem}.png")), mip)?;
+            write_mip(tex, &output.join(format!("{stem}.png")), mip, guard)?;
         }
         println!(
             "Exported {} texture(s) to {}",
@@ -124,14 +126,14 @@ pub fn run(
         )
         .with_context(|| format!("failed to read textures from {}", package_path.display()))?;
         if !all {
-            return write_mip(&textures[0], output, mip);
+            return write_mip(&textures[0], output, mip, guard);
         }
         std::fs::create_dir_all(output)
             .with_context(|| format!("failed to create {}", output.display()))?;
         let mut used_names = std::collections::HashSet::new();
         for (index, tex) in textures.iter().enumerate() {
             let stem = unique_stem(&tex.name, index, tex, &mut used_names);
-            write_mip(tex, &output.join(format!("{stem}.png")), 0)?;
+            write_mip(tex, &output.join(format!("{stem}.png")), 0, guard)?;
         }
         println!(
             "Exported {} texture(s) to {}",
@@ -147,11 +149,11 @@ pub fn run(
         return match package.header.generation {
             // UE1 and UE2 share the `UTexture` reader.
             EngineGeneration::Ue1 | EngineGeneration::Ue2 => {
-                export_all(&package, &raw, output, mip)
+                export_all(&package, &raw, output, mip, guard)
             }
-            EngineGeneration::Ue3 => export_all_ue3(&package, &raw, output, mip),
+            EngineGeneration::Ue3 => export_all_ue3(&package, &raw, output, mip, guard),
             EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-                export_all_ue45(&super::ue45::load(package_path)?, output, mip)
+                export_all_ue45(&super::ue45::load(package_path)?, output, mip, guard)
             }
         };
     }
@@ -234,7 +236,7 @@ pub fn run(
         }
     };
 
-    write_mip(&texture, output, mip)
+    write_mip(&texture, output, mip, guard)
 }
 
 fn is_texture2d_class(class: &str) -> bool {
@@ -299,7 +301,12 @@ fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn save_mip_image(level: &IrTextureMip, output: &Path) -> anyhow::Result<()> {
+fn save_mip_image(
+    level: &IrTextureMip,
+    output: &Path,
+    guard: &mut OutputGuard,
+) -> anyhow::Result<()> {
+    guard.export(output)?;
     match output
         .extension()
         .and_then(|e| e.to_str())
@@ -317,7 +324,12 @@ fn save_mip_image(level: &IrTextureMip, output: &Path) -> anyhow::Result<()> {
 /// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).
 /// For multi-layer textures (`Cube`, `Array2D`), layer 0 is written to `output`
 /// and each layer `i` is also written as `<stem>_{face|layer}{i}.{ext}`.
-fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<()> {
+fn write_mip(
+    texture: &IrTexture,
+    output: &Path,
+    mip: usize,
+    guard: &mut OutputGuard,
+) -> anyhow::Result<()> {
     let level = texture.mips.get(mip).ok_or_else(|| {
         anyhow!(
             "mip level {mip} out of range: texture has {} level(s)",
@@ -325,7 +337,7 @@ fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<(
         )
     })?;
 
-    save_mip_image(level, output)?;
+    save_mip_image(level, output, guard)?;
 
     let layer_count = texture.layer_count();
     if layer_count > 1 {
@@ -339,7 +351,7 @@ fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<(
         for layer_idx in 0..layer_count {
             if let Some(layer_mip) = texture.layer_mips(layer_idx).and_then(|ms| ms.get(mip)) {
                 let layer_path = parent.join(format!("{stem}_{kind_tag}{layer_idx}.{ext}"));
-                save_mip_image(layer_mip, &layer_path)?;
+                save_mip_image(layer_mip, &layer_path, guard)?;
             }
         }
     }
@@ -355,7 +367,13 @@ fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<(
     Ok(())
 }
 
-fn export_all(package: &Package, raw: &[u8], dir: &Path, mip: usize) -> anyhow::Result<()> {
+fn export_all(
+    package: &Package,
+    raw: &[u8],
+    dir: &Path,
+    mip: usize,
+    guard: &mut OutputGuard,
+) -> anyhow::Result<()> {
     let textures =
         assets::texture::read_all_textures(package, raw).context("failed to read textures")?;
     if textures.is_empty() {
@@ -365,13 +383,14 @@ fn export_all(package: &Package, raw: &[u8], dir: &Path, mip: usize) -> anyhow::
         bail!("no Texture exports found in package");
     }
 
-    write_all_mips(textures.iter(), dir, mip)
+    write_all_mips(textures.iter(), dir, mip, guard)
 }
 
 fn write_all_mips<'a>(
     textures: impl IntoIterator<Item = &'a IrTexture>,
     dir: &Path,
     mip: usize,
+    guard: &mut OutputGuard,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
 
@@ -384,18 +403,25 @@ fn write_all_mips<'a>(
         let stem = unique_stem(&tex.name, index, tex, &mut used_names);
         let path = dir.join(format!("{stem}.png"));
         let target_mip = mip.min(tex.mips.len().saturating_sub(1));
-        write_mip(tex, &path, target_mip)?;
+        write_mip(tex, &path, target_mip, guard)?;
         count += 1;
     }
     println!("Exported {count} texture(s) to {}", dir.display());
     Ok(())
 }
 
-fn export_all_ue3(package: &Package, raw: &[u8], dir: &Path, mip: usize) -> anyhow::Result<()> {
+fn export_all_ue3(
+    package: &Package,
+    raw: &[u8],
+    dir: &Path,
+    mip: usize,
+    guard: &mut OutputGuard,
+) -> anyhow::Result<()> {
     export_all_texture2d(
         package,
         dir,
         mip,
+        guard,
         " (streamed in .tfc, empty, or unsupported format)",
         |idx| assets::ue3::texture::read_texture(raw, package, idx).map_err(anyhow::Error::from),
     )
@@ -405,8 +431,9 @@ fn export_all_ue45(
     lp: &unrealizer_core::archive::LoadedPackage,
     dir: &Path,
     mip: usize,
+    guard: &mut OutputGuard,
 ) -> anyhow::Result<()> {
-    export_all_texture2d(&lp.package, dir, mip, "", |idx| {
+    export_all_texture2d(&lp.package, dir, mip, guard, "", |idx| {
         lp.read_texture(&lp.package.exports[idx])
             .map_err(anyhow::Error::from)
     })
@@ -416,6 +443,7 @@ fn export_all_texture2d<F>(
     package: &Package,
     dir: &Path,
     mip: usize,
+    guard: &mut OutputGuard,
     skip_note: &str,
     mut read_fn: F,
 ) -> anyhow::Result<()>
@@ -462,7 +490,7 @@ where
                 if target_mip != mip {
                     clamped += 1;
                 }
-                write_mip(&tex, &path, target_mip)?;
+                write_mip(&tex, &path, target_mip, guard)?;
                 ok += 1;
             }
             Err(e) => {
@@ -633,7 +661,7 @@ fn unique_stem(
 
 #[cfg(test)]
 mod tests {
-    use super::unique_stem;
+    use super::{unique_stem, OutputGuard};
     use std::collections::HashSet;
 
     #[test]
@@ -754,7 +782,7 @@ mod tests {
                 .unwrap();
         }
         let cube_out = dir.join("cube.png");
-        super::write_mip(&cube, &cube_out, 0).unwrap();
+        super::write_mip(&cube, &cube_out, 0, &mut OutputGuard::default()).unwrap();
         assert!(cube_out.exists());
         for f in 0..6 {
             assert!(dir.join(format!("cube_face{f}.png")).exists());
@@ -772,7 +800,7 @@ mod tests {
                 .unwrap();
         }
         let arr_out = dir.join("arr.png");
-        super::write_mip(&arr, &arr_out, 0).unwrap();
+        super::write_mip(&arr, &arr_out, 0, &mut OutputGuard::default()).unwrap();
         assert!(arr_out.exists());
         for s in 0..3 {
             assert!(dir.join(format!("arr_layer{s}.png")).exists());

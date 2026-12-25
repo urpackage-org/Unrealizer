@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Error, ErrorKind, Result, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::diagnose::is_package_path;
@@ -56,7 +56,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let (tmp, mut file) = match create_temp(dir) {
         Ok(created) => created,
         // The file can be written but its folder can't take a new one.
-        Err(_) if existing.is_some() => return std::fs::write(&target, bytes),
+        Err(_) if existing.is_some() => return write_in_place(&target, bytes),
         Err(e) => return Err(e),
     };
     if let Some(meta) = &existing {
@@ -74,12 +74,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         // Another program holds the file open, or it is a mount of its own.
         // It could be opened for writing, so write it in place.
         return if existing.is_some() {
-            std::fs::write(&target, bytes)
+            write_in_place(&target, bytes)
         } else {
             Err(e)
         };
     }
     Ok(())
+}
+
+/// Writes into an existing file, and puts the old bytes back when that fails.
+fn write_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
+    let old = std::fs::read(path)?;
+    std::fs::write(path, bytes).inspect_err(|_| {
+        // They fitted before, so they normally fit again.
+        let _ = std::fs::write(path, &old);
+    })
 }
 
 fn create_temp(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
@@ -100,6 +109,32 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
 type FileId = (u64, u64);
 #[cfg(not(unix))]
 type FileId = String;
+
+/// Where a write to `path` lands: links are followed, also one that points at
+/// nothing yet, and so is `new/../Hero.ukx`, where the folder `new` is only
+/// made for the output.
+fn destination(path: &Path) -> PathBuf {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&at) else {
+            break;
+        };
+        at.pop();
+        at.push(next);
+    }
+    if !at.components().any(|part| part == Component::ParentDir) {
+        return at;
+    }
+    let mut out = PathBuf::new();
+    for part in at.components() {
+        if part == Component::ParentDir && !out.as_os_str().is_empty() && !out.exists() {
+            out.pop();
+        } else {
+            out.push(part);
+        }
+    }
+    out
+}
 
 /// Which existing file `path` is, also through links.
 fn file_id(path: &Path) -> Option<FileId> {
@@ -123,6 +158,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// Whether writing to both paths would write one file, also when it does not
 /// exist yet.
 pub fn same_destination(a: &Path, b: &Path) -> bool {
+    let (a, b) = (&destination(a), &destination(b));
     if a == b || same_file(a, b) {
         return true;
     }
@@ -201,21 +237,23 @@ impl OutputGuard {
     /// Checks a file that is not a game file itself, such as a glTF, a picture,
     /// a sound or a report.
     pub fn export(&mut self, path: &Path) -> Result<()> {
-        self.check_input(path)?;
-        if is_game_file(path) && path.is_file() {
+        let dest = destination(path);
+        self.check_input(&dest)?;
+        if (is_game_file(path) || is_game_file(&dest)) && dest.is_file() {
             return Err(refuse(format!(
                 "refusing to overwrite the game file {}; choose another output name",
-                path.display()
+                dest.display()
             )));
         }
-        self.claim(path)
+        self.claim(dest)
     }
 
     /// Checks a file that is an Unreal package. It may replace an older package,
     /// but not one the command reads.
     pub fn package(&mut self, path: &Path) -> Result<()> {
-        self.check_input(path)?;
-        self.claim(path)
+        let dest = destination(path);
+        self.check_input(&dest)?;
+        self.claim(dest)
     }
 
     fn check_input(&self, path: &Path) -> Result<()> {
@@ -232,28 +270,25 @@ impl OutputGuard {
         }
     }
 
-    fn claim(&mut self, path: &Path) -> Result<()> {
+    fn claim(&mut self, path: PathBuf) -> Result<()> {
         let name = path.file_name().unwrap_or_default();
         let name = name.to_string_lossy().to_lowercase();
-        let id = file_id(path);
+        let id = file_id(&path);
         // Two names are one file only through a link, so only equal names and
         // the file itself need a closer look. Exports can have thousands of
         // files, often on a network drive.
         let linked = id.as_ref().and_then(|id| self.existing.get(id));
         let mut candidates = self.outputs.get(&name).into_iter().flatten().chain(linked);
-        if candidates.any(|o| same_destination(o, path)) {
+        if candidates.any(|o| same_destination(o, &path)) {
             return Err(refuse(format!(
                 "two outputs would both be written to {}; choose another name for one of them",
                 path.display()
             )));
         }
         if let Some(id) = id {
-            self.existing.insert(id, path.to_path_buf());
+            self.existing.insert(id, path.clone());
         }
-        self.outputs
-            .entry(name)
-            .or_default()
-            .push(path.to_path_buf());
+        self.outputs.entry(name).or_default().push(path);
         Ok(())
     }
 }
@@ -375,6 +410,51 @@ mod tests {
     }
 
     #[test]
+    fn a_write_in_place_replaces_the_whole_file() {
+        let dir = TempDir::new("in-place");
+        let path = dir.file("a.json", b"a longer old text");
+        write_in_place(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(write_in_place(&dir.0.join("none.json"), b"x").is_err());
+        assert_eq!(dir.names(), ["a.json"]);
+    }
+
+    /// A full disk after the file was opened. The limit holds for the whole
+    /// process, so this runs in one of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_write_in_place_brings_the_old_bytes_back() {
+        const CHILD: &str = "UNREALIZER_TEST_SMALL_FILES";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(path);
+            assert!(write_in_place(&path, &[7; 64 * 1024]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            std::fs::write(path.with_extension("ran"), b"").unwrap();
+            return;
+        }
+        let dir = TempDir::new("in-place-full");
+        let path = dir.file("a.json", b"old");
+        let me = std::env::current_exe().unwrap();
+        // `ulimit -f` counts blocks of 512 or 1024 bytes. The ignored signal
+        // turns the limit into a plain write error.
+        let status = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+            .arg(me)
+            .args([
+                "--exact",
+                "files::tests::a_failed_write_in_place_brings_the_old_bytes_back",
+            ])
+            .env(CHILD, &path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(dir.names(), ["a.json", "a.ran"]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    #[test]
     fn guard_refuses_inputs_their_parts_and_game_files() {
         let dir = TempDir::new("guard");
         let src = dir.file("Hero.uasset", b"a");
@@ -392,6 +472,11 @@ mod tests {
         // A second output with the same name would replace the first.
         assert!(guard.export(&dir.0.join("Hero.bin")).is_err());
         assert!(guard.export(&dir.0.join("./Hero.gltf")).is_err());
+        // The folder is made before the file is written.
+        let detour = dir.0.join("new/deep/../../Hero.uasset");
+        assert!(guard.package(&detour).is_err());
+        let detour = dir.0.join("new/../Hero.gltf");
+        assert!(guard.export(&detour).is_err());
     }
 
     #[cfg(unix)]
@@ -412,6 +497,17 @@ mod tests {
         guard.export(&hard).unwrap();
         assert!(guard.export(&soft).is_err());
         assert!(guard.export(&src).is_err());
+        // A link to a game file, whatever the link is called.
+        let game = dir.file("Skins.utx", b"game");
+        let mesh = dir.0.join("mesh.psk");
+        std::os::unix::fs::symlink(&game, &mesh).unwrap();
+        assert!(OutputGuard::default().export(&mesh).is_err());
+        // A link to an output that isn't there yet.
+        let buffer = dir.0.join("New.bin");
+        std::os::unix::fs::symlink("New.gltf", &buffer).unwrap();
+        let mut new = OutputGuard::default();
+        new.export(&dir.0.join("New.gltf")).unwrap();
+        assert!(new.export(&buffer).is_err());
         // The same name in another folder is another file.
         guard.export(&dir.0.join("textures/hard.png")).unwrap();
         guard.export(&dir.0.join("HARD.png")).unwrap();

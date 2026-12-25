@@ -24,10 +24,13 @@ use unrealizer_core::assets::sound::read_sound_export;
 use unrealizer_core::assets::xact;
 use unrealizer_core::convert::map::{default_search_dirs, expand_search_dir, PackageSearch};
 use unrealizer_core::diagnose::{self, export_kinds, ExportKind, PackageContents, Problem};
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::games::{header_game, install_search_dirs, Game};
 use unrealizer_core::package::{EngineGeneration, Package};
 
 use super::export_sound::{export_xact, is_xact_path, xact_track_names};
+
+const REPORT_FILE: &str = "batch-report.json";
 
 /// Options for [`run`].
 pub struct BatchOptions {
@@ -190,6 +193,7 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
     let output = output
         .canonicalize()
         .with_context(|| format!("failed to resolve {}", output.display()))?;
+    super::ue45::output_guard(source)?.export(&output.join(REPORT_FILE))?;
 
     let mut packages = if archives {
         match run_archives(source, &output, opts) {
@@ -312,7 +316,7 @@ fn finish_batch(
         summary,
         packages,
     };
-    let report_path = output.join("batch-report.json");
+    let report_path = output.join(REPORT_FILE);
     super::write_json_atomic(&report_path, &report)?;
 
     if opts.json {
@@ -481,7 +485,7 @@ fn run_archives_inner(
                     let bulk = loaded.bulk.as_deref();
                     let mut write = |path: &Path, bytes: &[u8]| -> anyhow::Result<()> {
                         std::fs::create_dir_all(path.parent().unwrap_or(output))?;
-                        std::fs::write(path, bytes)?;
+                        write_atomic(path, bytes)?;
                         rep.outputs
                             .push(path.strip_prefix(output)?.display().to_string());
                         Ok(())
@@ -1354,7 +1358,7 @@ fn convert_items(
                 let png = unrealizer_core::export::encode_texture_png(&texture)?;
                 let dir = output.join("textures");
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(unique_output(&mut used, &dir, &file, ".png"), png)?;
+                write_atomic(&unique_output(&mut used, &dir, &file, ".png"), &png)?;
                 Ok(())
             }),
             ExportKind::Sound => item(result, &format!("sound {name}"), || {
@@ -1362,8 +1366,8 @@ fn convert_items(
                 let dir = output.join("sounds");
                 std::fs::create_dir_all(&dir)?;
                 let ext = sound.format.extension();
-                std::fs::write(
-                    unique_output(&mut used, &dir, &file, &format!(".{ext}")),
+                write_atomic(
+                    &unique_output(&mut used, &dir, &file, &format!(".{ext}")),
                     &sound.data,
                 )?;
                 Ok(())

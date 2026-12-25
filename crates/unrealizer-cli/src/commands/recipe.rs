@@ -95,6 +95,7 @@ pub fn gallery(dir: &Path, output: &Path) -> anyhow::Result<()> {
     let mut paths = Vec::new();
     find_recipes(dir, &mut paths).with_context(|| format!("failed to read {}", dir.display()))?;
     paths.sort();
+    unrealizer_core::files::OutputGuard::new(&paths).export(output)?;
     let out_dir = output.parent().unwrap_or(Path::new("."));
 
     let mut cards = String::new();

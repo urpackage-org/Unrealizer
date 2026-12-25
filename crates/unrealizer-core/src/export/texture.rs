@@ -18,6 +18,7 @@ use exr::prelude::{Image, SpecificChannels, Vec2, WritableImage};
 use image::{ImageFormat, RgbaImage};
 
 use crate::error::{ParseError, Result};
+use crate::files::write_atomic;
 use crate::ir::IrTextureMip;
 
 fn to_rgba_image(mip: &IrTextureMip) -> Result<RgbaImage> {
@@ -39,14 +40,14 @@ fn write_failed(path: &Path, error: impl std::fmt::Display) -> ParseError {
     }
 }
 
-/// Encode in memory, then write: a picture the format can't hold must leave an
+/// Encode in memory, then write: a picture that can't be saved must leave an
 /// existing file at `path` alone.
 fn save_via_image_crate(mip: &IrTextureMip, path: &Path, format: ImageFormat) -> Result<()> {
     let mut encoded = Cursor::new(Vec::new());
     to_rgba_image(mip)?
         .write_to(&mut encoded, format)
         .map_err(|e| write_failed(path, e))?;
-    std::fs::write(path, encoded.into_inner()).map_err(|e| write_failed(path, e))
+    write_atomic(path, encoded.get_ref()).map_err(|e| write_failed(path, e))
 }
 
 pub fn save_png(mip: &IrTextureMip, path: &Path) -> Result<()> {
@@ -76,7 +77,7 @@ pub fn save_exr(mip: &IrTextureMip, path: &Path) -> Result<()> {
         .write()
         .to_buffered(&mut encoded)
         .map_err(|e| write_failed(path, e))?;
-    std::fs::write(path, encoded.into_inner()).map_err(|e| write_failed(path, e))
+    write_atomic(path, encoded.get_ref()).map_err(|e| write_failed(path, e))
 }
 
 #[cfg(test)]

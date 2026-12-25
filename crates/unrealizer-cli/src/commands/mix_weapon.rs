@@ -335,6 +335,7 @@ fn load_ue45_mesh(
         &lp,
         &mesh,
         super::ue45::content_root_for(package).as_deref(),
+        &[],
     );
     let mut ch = IrCharacter::new(mesh.name.clone());
     if mesh.skeleton.bones.is_empty() {

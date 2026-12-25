@@ -1292,7 +1292,10 @@ fn convert_items(
             ExportKind::StaticMesh
                 if !matches!(
                     generation,
-                    EngineGeneration::Ue2 | EngineGeneration::Ue4 | EngineGeneration::Ue5
+                    EngineGeneration::Ue2
+                        | EngineGeneration::Ue3
+                        | EngineGeneration::Ue4
+                        | EngineGeneration::Ue5
                 ) =>
             {
                 result.notes.push(format!(
@@ -1301,12 +1304,14 @@ fn convert_items(
             }
             ExportKind::StaticMesh if is_ue45 => {
                 item(result, &format!("static mesh {name}"), || {
-                    super::ue45::export_textured_gltf(
+                    super::ue45::export_textured_gltf_with_search(
                         src,
                         Some(name),
                         &[],
+                        search,
                         &unique_output(&mut used, &output.join("static-meshes"), &file, ""),
                         false,
+                        super::convert::Outputs::new(src, None)?,
                     )
                 })
             }

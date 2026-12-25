@@ -1710,6 +1710,29 @@ fn mix_installs_character_and_weapon_into_ut2004_folder() {
     assert!(game_dir.join("InstallCAR/Models/InstallCAR.psk").is_file());
 }
 
+#[test]
+fn batch_tries_ue3_static_meshes() {
+    let dir = temp_file("ue3-batch");
+    std::fs::create_dir(&dir).unwrap();
+    // The mesh has no data, so reading it must fail.
+    let bytes = unrealizer_core::package::fixtures::minimal_ue3_package(512, "StaticMesh", "Rock");
+    std::fs::write(dir.join("Rocks.upk"), bytes).unwrap();
+    let out = dir.join("out");
+    let args = [
+        "batch".as_ref(),
+        dir.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+    ];
+    Command::new(bin()).args(args).output().unwrap();
+    let report = std::fs::read_to_string(out.join("batch-report.json")).unwrap();
+    assert!(
+        report.contains("Couldn't convert static mesh Rock"),
+        "{report}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A UE2 package with one triangle `StaticMesh` per width, all called "Rock"
 /// as if they sat in different groups.
 fn rocks(widths: &[f32]) -> Vec<u8> {

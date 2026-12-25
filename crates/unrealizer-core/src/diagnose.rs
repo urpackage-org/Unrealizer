@@ -404,7 +404,9 @@ fn lacks_engine_version(data: &[u8]) -> bool {
         return false;
     };
     let ue4 = if legacy == -4 { 2 } else { 3 };
-    word(ue4) == Some(0) && (legacy > -8 || word(ue4 + 1) == Some(0))
+    let last = if legacy > -8 { ue4 } else { ue4 + 1 };
+    // The licensee version follows. A file that ends before it is cut off.
+    word(ue4) == Some(0) && word(last) == Some(0) && word(last + 1).is_some()
 }
 
 /// "UE2 package (version 128, licensee 29)".
@@ -673,6 +675,10 @@ mod tests {
         ue_version::set_thread_override(None);
         assert!(p.summary.contains("doesn't read as 5.0"), "{p}");
         assert!(p.hint.unwrap().contains("--ue"));
+
+        // It ends before the version is complete.
+        let p = explain(Path::new("Rock.uasset"), &data[..20], &err);
+        assert!(p.summary.contains("cut off"), "{p}");
 
         // A package that stores its version is judged as before.
         let data = minimal_ue4_5_package(-7, 522, 0, "StaticMesh", "Rock");

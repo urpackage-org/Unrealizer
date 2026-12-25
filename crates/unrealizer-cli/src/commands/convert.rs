@@ -1477,7 +1477,8 @@ fn choose_static_mesh<'a>(
     if let Some(name) = asset {
         return exports
             .iter()
-            .find(|(obj, cls)| obj.eq_ignore_ascii_case(name) && cls == "StaticMesh")
+            .filter(|(obj, cls)| obj.eq_ignore_ascii_case(name) && cls == "StaticMesh")
+            .min_by_key(|(obj, _)| *obj != name)
             .map(|(obj, _)| (*obj, 0));
     }
     if exports.iter().any(|(_, cls)| cls == "SkeletalMesh") {
@@ -2184,6 +2185,11 @@ mod tests {
         assert_eq!(
             choose_static_mesh(EngineGeneration::Ue2, &usx_like, Some("cancertrims")),
             Some(("CancerTrims", 0))
+        );
+        let two = ["Rock", "ROCK"].map(|name| (name, "StaticMesh".to_string()));
+        assert_eq!(
+            choose_static_mesh(EngineGeneration::Ue2, &two, Some("ROCK")),
+            Some(("ROCK", 0))
         );
         // Packages holding SkeletalMesh keep character/weapon routing unless `--asset` names a StaticMesh.
         let ukx_like = vec![

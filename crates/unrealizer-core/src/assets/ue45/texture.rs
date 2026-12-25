@@ -8,7 +8,7 @@
 //! Mips whose bytes live in a `.ubulk` we were not given are skipped, so a
 //! texture still exports at the largest size that is present.
 
-use super::bulk::{read_bulk, read_bulk_inflated, BulkFiles};
+use super::bulk::{read_bulk_inflated, BulkFiles};
 use super::props::{skip_object_guid, Ctx, Prop, Props};
 use crate::assets::common::export_class_name;
 use crate::assets::ue4::texture::{expected_mip_bytes, format_from_pixel_format_string};
@@ -261,7 +261,7 @@ pub fn read_texture_with_optional(
             r.skip(4)?; // bCooked
         }
         let bytes = if with_mips {
-            read_bulk(&mut r, &files)?
+            read_bulk_inflated(&mut r, &files)?
         } else {
             None
         };
@@ -1744,9 +1744,29 @@ mod tests {
                 start: 0,
                 ue4: 522,
             };
-            let got = read_bulk(&mut BinaryReader::new(&header), &files).unwrap();
-            assert_eq!(got, expected);
+            let got = read_bulk_inflated(&mut BinaryReader::new(&header), &files).unwrap();
+            assert_eq!(got.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn a_compressed_mip_is_inflated() {
+        use std::io::Write;
+        let pixels = [0u8, 0, 255, 255]; // BGRA red
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        zlib.write_all(&pixels).unwrap();
+        let packed = zlib.finish().unwrap();
+        let (small, full) = (packed.len() as i64, pixels.len() as i64);
+        // Tag, block size, both total sizes, then both sizes of the only block.
+        let head = [PACKAGE_FILE_TAG as i64, 1 << 17, small, full, small, full];
+        let mut chunk: Vec<u8> = head.iter().flat_map(|v| v.to_le_bytes()).collect();
+        chunk.extend(packed);
+        let (pkg, export, mut data) = ue54_texture_pkg(0, None, Some((1, 1, &chunk)));
+        // The 20-byte bulk header sits before the payload and the mip's size.
+        let flags = data.len() - 12 - chunk.len() - 20;
+        data[flags] = 2; // BULKDATA_SerializeCompressedZLIB
+        let tex = read_texture(&pkg, &export, &data, None).unwrap();
+        assert_eq!(tex.mips[0].pixels, [255, 0, 0, 255]);
     }
 
     #[test]

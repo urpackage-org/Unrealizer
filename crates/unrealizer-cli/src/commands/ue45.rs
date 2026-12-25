@@ -171,7 +171,7 @@ fn load_from_content(pkg_path: &str, content_root: Option<&Path>) -> Result<Load
     bail!("cannot resolve external package {pkg_path} without --game")
 }
 
-fn load_map_dependency(
+fn load_dependency(
     pkg_path: &str,
     content: Option<&Path>,
     search: &[PathBuf],
@@ -289,17 +289,19 @@ pub fn read_mesh(p: &LoadedPackage) -> Result<IrSkeletalMesh> {
     read_mesh_named(p, None).map(|(m, _)| m)
 }
 
-/// Resolves materials and textures for `mesh` if `--game` or a `Content/` root is available.
+/// Resolves materials and textures for `mesh` if `--game`, a `Content/` root or
+/// `search` folders are available.
 pub fn resolve_materials_for(
     mesh_pkg: &LoadedPackage,
     mesh: &IrSkeletalMesh,
     content_root: Option<&Path>,
+    search: &[PathBuf],
 ) -> ResolvedMeshMaterials {
-    if !using_game() && content_root.is_none() {
+    if !using_game() && content_root.is_none() && search.is_empty() {
         return ResolvedMeshMaterials::default();
     }
     resolve_mesh_materials(mesh_pkg, mesh, &mut |pkg_path| {
-        load_relative(pkg_path, content_root)
+        load_dependency(pkg_path, content_root, search)
             .map_err(|e| unrealizer_core::ParseError::Unsupported(format!("{e:#}")))
     })
 }
@@ -504,23 +506,9 @@ pub(crate) fn load_anims_for_mesh_with_search(
     Ok(out)
 }
 
-/// Exports a cooked UE4/UE5 mesh to `<output_dir>/<Name>.gltf` + `.bin` + `textures/*.png`.
-pub fn export_textured_gltf(
-    source: &Path,
-    asset: Option<&str>,
-    anims: &[PathBuf],
-    output_dir: &Path,
-    json: bool,
-) -> Result<()> {
-    let mut outputs = super::convert::Outputs::new(source, None)?;
-    for anim in anims {
-        outputs.guard.protect(anim);
-    }
-    export_textured_gltf_with_search(source, asset, anims, &[], output_dir, json, outputs)
-}
-
 /// Exports a cooked UE4/UE5 mesh to `<output_dir>/<Name>.gltf` + `.bin` + `textures/*.png`,
-/// also searching `search` directories for companion animation databases/settings.
+/// also searching `search` directories for materials, textures and companion
+/// animation databases/settings.
 pub(super) fn export_textured_gltf_with_search(
     source: &Path,
     asset: Option<&str>,
@@ -533,7 +521,7 @@ pub(super) fn export_textured_gltf_with_search(
     let loaded = load(source)?;
     let content_root = content_root_for(source);
     let (mesh, is_skeletal) = read_mesh_named(&loaded, asset)?;
-    let mut resolved = resolve_materials_for(&loaded, &mesh, content_root.as_deref());
+    let mut resolved = resolve_materials_for(&loaded, &mesh, content_root.as_deref(), search);
     let mesh_name = mesh.name.clone();
     let safe_name = sanitize_stem(&mesh_name);
     let loaded_anims = if is_skeletal && !mesh.skeleton.bones.is_empty() && !anims.is_empty() {
@@ -644,7 +632,13 @@ pub(super) fn export_textured_gltf_with_search(
         .with_context(|| format!("failed to write {}", output_dir.join(&bin_name).display()))?;
 
     outputs.summary(source, "gltf", &mesh_name, &gltf_path)?;
+    let print_warnings = || {
+        for w in resolved.warnings.iter().take(5) {
+            eprintln!("  warning: {w}");
+        }
+    };
     if outputs.quiet {
+        print_warnings();
         return Ok(());
     }
     if json {
@@ -670,9 +664,7 @@ pub(super) fn export_textured_gltf_with_search(
         println!(
             "  {verts} vertices, {tris} triangles, {bones} bone(s), {anim_count} animation(s), {slot_count} material(s), {tex_written} texture(s)"
         );
-        for w in resolved.warnings.iter().take(5) {
-            eprintln!("  warning: {w}");
-        }
+        print_warnings();
     }
     Ok(())
 }
@@ -845,7 +837,7 @@ pub(super) fn convert_map_with_search(
     let mut missing = Vec::new();
     let mut actors = Vec::new();
 
-    let load_dep = |path: &str| load_map_dependency(path, content_root.as_deref(), search);
+    let load_dep = |path: &str| load_dependency(path, content_root.as_deref(), search);
     let world_meshes = collect_landscapes(&mut level, &map, |path| {
         if source.is_file() && Path::new(path).is_file() {
             Ok(LoadedPackage::open(Path::new(path))?)
@@ -1099,8 +1091,8 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(load_map_dependency("/Game/Props/Box", None, &[]).is_err());
-        let found = load_map_dependency("/Game/Props/Box", None, &[root]).unwrap();
+        assert!(load_dependency("/Game/Props/Box", None, &[]).is_err());
+        let found = load_dependency("/Game/Props/Box", None, &[root]).unwrap();
         assert_eq!(found.package.exports[0].object_name, "Box");
     }
 

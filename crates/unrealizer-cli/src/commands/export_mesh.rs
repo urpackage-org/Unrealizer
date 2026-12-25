@@ -61,8 +61,12 @@ pub fn run(package_path: &Path, output: &Path, asset: Option<&str>) -> anyhow::R
         "gltf" => {
             if let Some(loaded) = ue45_pkg {
                 let content_root = super::ue45::content_root_for(package_path);
-                let resolved =
-                    super::ue45::resolve_materials_for(&loaded, &mesh, content_root.as_deref());
+                let resolved = super::ue45::resolve_materials_for(
+                    &loaded,
+                    &mesh,
+                    content_root.as_deref(),
+                    &[],
+                );
                 for w in &resolved.warnings {
                     eprintln!("  warning: {w}");
                 }

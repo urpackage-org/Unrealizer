@@ -116,7 +116,7 @@ enum Command {
         /// Extra package(s) to resolve slot textures from (e.g. PlayerSkins.utx); `--to gltf` only
         #[arg(long)]
         skins: Vec<PathBuf>,
-        /// Directory to search for packages a map imports (Textures/, System/, StaticMeshes/...); repeatable. `--to gltf` maps only
+        /// Directory to search for packages a map or mesh needs (Textures/, System/, StaticMeshes/...); repeatable
         #[arg(long)]
         search: Vec<PathBuf>,
         /// UE4/UE5 `AnimSequence` package(s) to bake into `--to gltf` character animations; repeatable

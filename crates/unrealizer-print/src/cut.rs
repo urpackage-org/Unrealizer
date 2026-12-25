@@ -129,38 +129,11 @@ fn cap(mesh: &mut Mesh, axis: usize, at: f32, facing_positive: bool, material: u
     if next.is_empty() {
         return true;
     }
-    for ends in next.values_mut() {
-        ends.sort_unstable();
-    }
     let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
-    let mut loops: Vec<Vec<u32>> = Vec::new();
-    let mut closed_all = true;
-    let mut starts: Vec<u32> = next.keys().copied().collect();
-    starts.sort_unstable();
-    for s in starts {
-        while let Some(n) = next.get_mut(&s).and_then(|v| v.pop()) {
-            let mut lp = vec![s];
-            let mut cur = n;
-            let mut ok = false;
-            for _ in 0..1_000_000 {
-                if cur == s {
-                    ok = true;
-                    break;
-                }
-                lp.push(cur);
-                match next.get_mut(&cur).and_then(|v| v.pop()) {
-                    Some(x) => cur = x,
-                    None => break,
-                }
-            }
-            if ok && lp.len() >= 3 {
-                // Caps walk the outline backwards.
-                lp.reverse();
-                loops.push(lp);
-            } else {
-                closed_all = false;
-            }
-        }
+    let (mut loops, mut closed_all) = repair::closed_loops(next);
+    for lp in &mut loops {
+        // Caps walk the outline backwards.
+        lp.reverse();
     }
     let p2 = |m: &Mesh, i: u32| {
         let p = m.positions[i as usize];
@@ -188,12 +161,14 @@ fn cap(mesh: &mut Mesh, axis: usize, at: f32, facing_positive: bool, material: u
     });
     let mut assigned: Vec<Vec<Vec<u32>>> = vec![Vec::new(); outers.len()];
     for h in holes {
-        let pt = p2(mesh, h[0]);
-        // Smallest outer outline containing the hole.
-        if let Some(o) = outers
-            .iter()
-            .position(|o| point_in_polygon(pt, &o.iter().map(|&i| p2(mesh, i)).collect::<Vec<_>>()))
-        {
+        // Smallest outer outline containing the hole. Corners they share say
+        // nothing about that.
+        if let Some(o) = outers.iter().position(|o| {
+            let outline: Vec<_> = o.iter().map(|&i| p2(mesh, i)).collect();
+            h.iter()
+                .find(|v| !o.contains(v))
+                .is_some_and(|&v| point_in_polygon(p2(mesh, v), &outline))
+        }) {
             assigned[o].push(h);
         } else {
             closed_all = false;
@@ -354,8 +329,51 @@ mod tests {
         m.append(&other, 0);
         weld(&mut m, 1e-4);
         let (first, _, _) = cut(&m, 2, 4.0, 0);
+        assert!((0..first.triangles.len()).all(|t| first.area(t) > 0.0));
         for _ in 0..32 {
             assert_eq!(cut(&m, 2, 4.0, 0).0.triangles, first.triangles);
+        }
+    }
+
+    #[test]
+    fn a_cavity_that_touches_the_outline_stays_open() {
+        // Upright walls around an outline, from z 0 to 10.
+        let walls = |outline: &[(f32, f32)]| {
+            let mut m = Mesh::default();
+            for (i, &(x, y)) in outline.iter().enumerate() {
+                let (x2, y2) = outline[(i + 1) % outline.len()];
+                let at = m.positions.len() as u32;
+                m.positions.extend(
+                    [(x, y, 0.0), (x2, y2, 0.0), (x2, y2, 10.0), (x, y, 10.0)].map(Vec3::from),
+                );
+                m.triangles
+                    .extend([[at, at + 1, at + 2], [at, at + 2, at + 3]]);
+                m.material.extend([0, 0]);
+            }
+            m
+        };
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        // It touches the square in one corner, wherever its walls start.
+        let mut kite = [(8.0, 6.0), (6.0, 6.0), (6.0, 8.0), (10.0, 10.0)];
+        for turn in 0..8 {
+            kite.rotate_left(1);
+            let (mut m, other) = if turn < 4 {
+                (walls(&square), walls(&kite))
+            } else {
+                (walls(&kite), walls(&square))
+            };
+            m.append(&other, 0);
+            weld(&mut m, 1e-4);
+            let (below, above, capped) = cut(&m, 2, 5.0, 0);
+            assert!(capped);
+            for part in [below, above] {
+                let flat = |t: &usize| (0..3).all(|k| part.corner(*t, k).z == 5.0);
+                let cap: f32 = (0..part.triangles.len())
+                    .filter(flat)
+                    .map(|t| part.area(t))
+                    .sum();
+                assert!((cap - 92.0).abs() < 1e-3, "{cap}");
+            }
         }
     }
 

@@ -265,13 +265,16 @@ pub struct StaticMeshClosure {
     pub normal_textures: Vec<Option<IrTexture>>,
 }
 
-/// The first `StaticMesh` export called `name`. Groups may repeat a name.
+/// The first `StaticMesh` export called `name`, if possible in exactly this
+/// spelling. Groups may repeat a name.
 pub fn static_mesh_index(pkg: &Package, name: &str) -> Result<usize> {
-    pkg.exports
-        .iter()
-        .position(|e| {
-            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
+    (0..pkg.exports.len())
+        .filter(|&i| {
+            let e = &pkg.exports[i];
+            e.object_name.eq_ignore_ascii_case(name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case("StaticMesh")
         })
+        .min_by_key(|&i| pkg.exports[i].object_name != name)
         .ok_or_else(|| ParseError::MissingExport { name: name.into() })
 }
 
@@ -3104,6 +3107,19 @@ fn local_search_dirs(map_path: &Path, maps_dir: &Path, mut dirs: Vec<PathBuf>) -
 mod tests {
     use super::*;
     use crate::ir::IrTextureMip;
+
+    #[test]
+    fn a_static_mesh_is_found_in_its_exact_spelling_first() {
+        let bytes = crate::package::fixtures::minimal_ue3_package(512, "StaticMesh", "Rock");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let mut second = pkg.exports[0].clone();
+        second.object_name = "ROCK".into();
+        pkg.exports.push(second);
+        assert_eq!(static_mesh_index(&pkg, "Rock").unwrap(), 0);
+        assert_eq!(static_mesh_index(&pkg, "ROCK").unwrap(), 1);
+        assert_eq!(static_mesh_index(&pkg, "rock").unwrap(), 0);
+        assert!(static_mesh_index(&pkg, "Stone").is_err());
+    }
 
     #[test]
     fn relative_maps_find_neighboring_packages() {

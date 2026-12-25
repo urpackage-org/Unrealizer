@@ -379,6 +379,43 @@ pub(crate) fn orient_pieces(mesh: &mut Mesh, hollow: bool) -> usize {
     flipped
 }
 
+/// Follow directed edges (start → ends) into closed loops. Outlines that share
+/// a corner come out as separate loops, so no loop visits a vertex twice. Edges
+/// that lead nowhere are left out, and then the bool is false.
+pub(crate) fn closed_loops(mut edges: HashMap<u32, Vec<u32>>) -> (Vec<Vec<u32>>, bool) {
+    // Outlines that touch are always walked in the same order.
+    for ends in edges.values_mut() {
+        ends.sort_unstable();
+    }
+    let mut starts: Vec<u32> = edges.keys().copied().collect();
+    starts.sort_unstable();
+    let (mut loops, mut all_closed) = (Vec::new(), true);
+    for s in starts {
+        while let Some(first) = edges.get_mut(&s).and_then(|v| v.pop()) {
+            let mut path = vec![s];
+            let mut place = HashMap::from([(s, 0)]);
+            let mut next = Some(first);
+            while let Some(v) = next {
+                if let Some(&i) = place.get(&v) {
+                    // Back on the path: that part is a loop, go on from `v`.
+                    let lp = path.split_off(i);
+                    for gone in &lp {
+                        place.remove(gone);
+                    }
+                    if lp.len() >= 3 {
+                        loops.push(lp);
+                    }
+                }
+                place.insert(v, path.len());
+                path.push(v);
+                next = edges.get_mut(&v).and_then(|ends| ends.pop());
+            }
+            all_closed &= path.len() == 1;
+        }
+    }
+    (loops, all_closed)
+}
+
 /// Close every boundary loop with new triangles (planar-ish holes get a
 /// clean ear-clipped cap, twisted ones a fan around their centre). Returns
 /// the number of holes filled.
@@ -398,10 +435,6 @@ pub fn fill_holes(mesh: &mut Mesh) -> usize {
         };
         out_edges.entry(from).or_default().push(to);
     }
-    // Holes that touch are always walked in the same order.
-    for ends in out_edges.values_mut() {
-        ends.sort_unstable();
-    }
     // Per-vertex UV and material to paint the patches with.
     let mut rep: HashMap<u32, (u32, [f32; 2])> = HashMap::new();
     for (t, tri) in mesh.triangles.iter().enumerate() {
@@ -417,36 +450,14 @@ pub fn fill_holes(mesh: &mut Mesh) -> usize {
         }
     }
 
-    let mut starts: Vec<u32> = out_edges.keys().copied().collect();
-    starts.sort_unstable();
-    let mut filled = 0;
     let mut new_tris: Vec<[u32; 3]> = Vec::new();
-    for s in starts {
-        while let Some(next) = out_edges.get_mut(&s).and_then(|v| v.pop()) {
-            // Walk the loop s → next → … → s.
-            let mut lp = vec![s];
-            let mut cur = next;
-            let mut closed = false;
-            for _ in 0..1_000_000 {
-                if cur == s {
-                    closed = true;
-                    break;
-                }
-                lp.push(cur);
-                match out_edges.get_mut(&cur).and_then(|v| v.pop()) {
-                    Some(n) => cur = n,
-                    None => break,
-                }
-            }
-            if !closed || lp.len() < 3 {
-                continue;
-            }
-            // The patch walks the loop backwards so its edges pair up with
-            // the existing faces.
-            lp.reverse();
-            triangulate_loop(&mut mesh.positions, &lp, &mut new_tris);
-            filled += 1;
-        }
+    let (loops, _) = closed_loops(out_edges);
+    let filled = loops.len();
+    for mut lp in loops {
+        // The patch walks the loop backwards so its edges pair up with
+        // the existing faces.
+        lp.reverse();
+        triangulate_loop(&mut mesh.positions, &lp, &mut new_tris);
     }
     let uvs = mesh.has_uvs();
     let colors = mesh.has_colors();
@@ -667,6 +678,45 @@ pub(crate) mod tests {
         for _ in 0..32 {
             assert_eq!(filled(m.clone()), first);
         }
+    }
+
+    #[test]
+    fn holes_that_share_a_corner_are_filled_one_by_one() {
+        // Two open-bottomed pyramids, tips up and down, meeting at vertex 2.
+        let at = [
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let mut m = Mesh {
+            positions: at.map(Vec3::from).to_vec(),
+            triangles: vec![
+                [0, 1, 5],
+                [1, 2, 5],
+                [2, 0, 5],
+                [2, 3, 6],
+                [3, 4, 6],
+                [4, 2, 6],
+            ],
+            material: vec![0; 6],
+            ..Default::default()
+        };
+        assert_eq!(fill_holes(&mut m), 2);
+        assert_eq!(m.triangles.len(), 8);
+        assert!((0..8).all(|t| m.area(t) > 0.0), "{:?}", m.triangles);
+        assert_eq!(analyze(&m).open_edges, 0);
+    }
+
+    #[test]
+    fn a_loop_on_the_way_to_a_dead_end_is_kept() {
+        let edges = [(0, vec![1]), (1, vec![2]), (2, vec![1, 3]), (3, vec![1])];
+        let (loops, closed) = closed_loops(edges.into());
+        assert_eq!(loops, [[1, 2, 3]]);
+        assert!(!closed);
     }
 
     #[test]

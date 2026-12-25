@@ -1221,6 +1221,16 @@ mod tests {
         assert!(err.contains("did not make the package Hero"), "{err}");
         assert_eq!(std::fs::read(root.join(&model)).unwrap(), b"handmade");
         assert!(!root.join(&entry).exists());
+        // Several files in the way: the message names the same one every time.
+        std::fs::create_dir_all(root.join("Hero/Textures")).unwrap();
+        let mut many = files.clone();
+        for i in 0..9 {
+            let skin = PathBuf::from(format!("Hero/Textures/Skin{i}.tga"));
+            std::fs::write(root.join(&skin), "handmade").unwrap();
+            many.insert(skin, b"new".to_vec());
+        }
+        let err = write_staged_files(&root, &many).unwrap_err().to_string();
+        assert!(err.contains("HeroMesh.psk"), "{err}");
         // The same content is fine, and so is a package we made.
         std::fs::write(root.join(&model), "new").unwrap();
         write_staged_files(&root, &files).unwrap();

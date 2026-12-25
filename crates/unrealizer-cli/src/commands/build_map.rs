@@ -68,7 +68,7 @@ pub fn run(
     let mut cache = PieceCache::default();
     let t3d_out = t3d::write(&project, &mut cache);
     let t3d_name = format!("{safe_name}.t3d");
-    std::fs::write(output.join(&t3d_name), &t3d_out.text)?;
+    unrealizer_core::files::write_atomic(&output.join(&t3d_name), t3d_out.text.as_bytes())?;
     if starter.is_some() {
         unrealizer_core::files::write_atomic(&project_file, project.to_json().as_bytes())?;
     }

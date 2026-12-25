@@ -244,10 +244,19 @@ pub fn package_game(path: &Path) -> Option<Game> {
     if u32::from_le_bytes([head[0], head[1], head[2], head[3]]) != 0x9E2A_83C1 {
         return None;
     }
-    let version = u16::from_le_bytes([head[4], head[5]]);
-    match (version, u16::from_le_bytes([head[6], head[7]])) {
+    let word = |i| i32::from(u16::from_le_bytes([head[i], head[i + 1]]));
+    versions_game(word(4), word(6))
+}
+
+/// [`package_game`] of a package that is already open.
+pub fn header_game(header: &crate::package::PackageHeader) -> Option<Game> {
+    versions_game(header.version, header.licensee_version)
+}
+
+fn versions_game(version: i32, licensee: i32) -> Option<Game> {
+    match (version, licensee) {
         (110, 1331 | 1585 | 2481 | 2609) | (119, 28..=30) => None,
-        _ => game_for_package_version(i32::from(version)),
+        _ => game_for_package_version(version),
     }
 }
 
@@ -706,6 +715,7 @@ mod tests {
             bytes.extend(lic.to_le_bytes());
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(package_game(&path), want);
+            assert_eq!(versions_game(v.into(), lic.into()), want);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -46,6 +46,8 @@ struct ConversionReport {
 pub(super) struct Outputs<'a> {
     pub guard: OutputGuard,
     pub report: Option<&'a Path>,
+    /// Print no result: the conversion is a step of a command that prints its own.
+    pub quiet: bool,
 }
 
 impl<'a> Outputs<'a> {
@@ -53,7 +55,14 @@ impl<'a> Outputs<'a> {
         Ok(Self {
             guard: super::ue45::output_guard(source)?,
             report,
+            quiet: false,
         })
+    }
+
+    pub fn quiet(source: &Path) -> anyhow::Result<Self> {
+        let mut outputs = Self::new(source, None)?;
+        outputs.quiet = true;
+        Ok(outputs)
     }
 
     pub fn claim_report(&mut self) -> anyhow::Result<()> {
@@ -293,7 +302,7 @@ pub fn run(
         if !anims.is_empty() {
             eprintln!("warning: --anim is ignored for --to ut2004");
         }
-        return run_ut2004_static_mesh(source, asset, _output, json, outputs);
+        return run_ut2004_static_mesh(source, asset, _output, search, json, outputs);
     }
     if !anims.is_empty() {
         eprintln!("warning: --anim is ignored for --to {target}");
@@ -1466,16 +1475,16 @@ fn pick_gltf_static_mesh<'a>(
     choose_static_mesh(pkg.header.generation, &exports, asset)
 }
 
-/// Write a UE2/UE3 `StaticMesh` as `<asset>.gltf` + `.bin` with its slot
-/// textures in `output_dir/textures/`, resolving companion packages through
-/// `search` (shared, so `batch` loads each texture package once).
+/// Write static mesh export `index` for `batch`, which puts many meshes in one
+/// folder. `pictures` remembers what the texture files there show.
 pub(crate) fn write_gltf_static_mesh(
     source: &Path,
     pkg: &unrealizer_core::package::Package,
     data: &[u8],
-    name: &str,
+    index: usize,
     output_dir: &Path,
     search: &mut unrealizer_core::convert::map::PackageSearch,
+    pictures: &mut std::collections::HashMap<std::path::PathBuf, u64>,
 ) -> anyhow::Result<(
     std::path::PathBuf,
     unrealizer_core::convert::map::StaticMeshClosure,
@@ -1484,42 +1493,89 @@ pub(crate) fn write_gltf_static_mesh(
         source,
         pkg,
         data,
-        name,
+        index,
         output_dir,
         search,
         ExportScaleMode::Physical,
         &mut super::ue45::output_guard(source)?,
+        Some(pictures),
     )
 }
 
+/// The texture folder for a mesh in `output_dir`: the shared one, or its own
+/// when it would replace another mesh's picture of the same name.
+fn texture_folder(
+    pictures: &mut std::collections::HashMap<std::path::PathBuf, u64>,
+    output_dir: &Path,
+    mesh: &str,
+    files: &[(String, &unrealizer_core::ir::IrTexture)],
+) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let shown: Vec<_> = files
+        .iter()
+        .map(|(file, texture)| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            if let Some(mip) = texture.base() {
+                (mip.width, mip.height, &mip.pixels).hash(&mut hasher);
+            }
+            (output_dir.join(file.to_lowercase()), hasher.finish())
+        })
+        .collect();
+    if shown
+        .iter()
+        .any(|(path, hash)| pictures.get(path).is_some_and(|old| old != hash))
+    {
+        return format!("textures_{mesh}");
+    }
+    pictures.extend(shown);
+    "textures".into()
+}
+
+/// Write a UE2/UE3 `StaticMesh` as `<asset>.gltf` + `.bin` with its slot
+/// textures in `output_dir/textures/`, resolving companion packages through
+/// `search` (shared, so `batch` loads each texture package once).
 #[allow(clippy::too_many_arguments)]
 fn write_gltf_static_mesh_with_scale(
     source: &Path,
     pkg: &unrealizer_core::package::Package,
     data: &[u8],
-    name: &str,
+    index: usize,
     output_dir: &Path,
     search: &mut unrealizer_core::convert::map::PackageSearch,
     scale: ExportScaleMode,
     guard: &mut OutputGuard,
+    pictures: Option<&mut std::collections::HashMap<std::path::PathBuf, u64>>,
 ) -> anyhow::Result<(
     std::path::PathBuf,
     unrealizer_core::convert::map::StaticMeshClosure,
 )> {
-    use unrealizer_core::convert::map::{collision_meshes, load_static_mesh, load_ue3_static_mesh};
+    use unrealizer_core::convert::map::{
+        collision_meshes, load_static_mesh_at, load_ue3_static_mesh_at,
+    };
     use unrealizer_core::package::EngineGeneration;
 
+    let name = &pkg.exports[index].object_name;
     let closure = if pkg.header.generation == EngineGeneration::Ue3 {
-        load_ue3_static_mesh(pkg, data, name, search)
+        load_ue3_static_mesh_at(pkg, data, index, search)
     } else {
-        load_static_mesh(pkg, data, name, search)
+        load_static_mesh_at(pkg, data, index, search)
     }
     .with_context(|| format!("failed to load StaticMesh {name}"))
     .map_err(|e| super::explain_missing_asset(e, source))?;
     let safe_mesh = sanitize_output_stem(name);
     let mut meshes = vec![closure.mesh.clone()];
     meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
-    std::fs::create_dir_all(output_dir.join("textures"))
+    let files = unrealizer_core::export::gltf::slot_texture_files(
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+    );
+    let texture_dir = pictures.map_or_else(
+        || "textures".to_string(),
+        |pictures| texture_folder(pictures, output_dir, &safe_mesh, &files),
+    );
+    std::fs::create_dir_all(output_dir.join(&texture_dir))
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let gltf_path = output_dir.join(format!("{safe_mesh}.gltf"));
     let bin_name = format!("{safe_mesh}.bin");
@@ -1533,19 +1589,15 @@ fn write_gltf_static_mesh_with_scale(
         &closure.textures,
         &closure.normal_textures,
         &bin_name,
-        "textures",
+        &texture_dir,
         closure.mesh.meters_per_uu,
         scale,
     )
     .context("failed to build glTF document")?;
-    let pngs: Vec<_> = unrealizer_core::export::gltf::slot_texture_files(
-        closure.materials.len(),
-        &closure.textures,
-        &closure.normal_textures,
-    )
-    .into_iter()
-    .map(|(file_name, texture)| (output_dir.join("textures").join(file_name), texture))
-    .collect();
+    let pngs: Vec<_> = files
+        .into_iter()
+        .map(|(file_name, texture)| (output_dir.join(&texture_dir).join(file_name), texture))
+        .collect();
     super::claim_gltf(guard, &gltf_path)?;
     for (path, _) in &pngs {
         guard.export(path)?;
@@ -1573,8 +1625,11 @@ fn run_gltf_static_mesh(
     scale: ExportScaleMode,
     mut outputs: Outputs<'_>,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::convert::map::{default_search_dirs, PackageSearch};
+    use unrealizer_core::convert::map::{default_search_dirs, static_mesh_index, PackageSearch};
 
+    let index = static_mesh_index(pkg, name)
+        .with_context(|| format!("failed to load StaticMesh {name}"))
+        .map_err(|e| super::explain_missing_asset(e, source))?;
     let manifest = output_dir.join("closure.json");
     outputs.guard.export(&manifest)?;
     outputs.claim_report()?;
@@ -1583,11 +1638,12 @@ fn run_gltf_static_mesh(
         source,
         pkg,
         data,
-        name,
+        index,
         output_dir,
         &mut search,
         scale,
         &mut outputs.guard,
+        None,
     )?;
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
     let unresolved = closure.texture_status.len() - resolved;
@@ -1646,6 +1702,7 @@ fn run_ut2004_static_mesh(
     source: &Path,
     asset: Option<&str>,
     output: &Path,
+    search: &[std::path::PathBuf],
     json: bool,
     mut outputs: Outputs<'_>,
 ) -> anyhow::Result<()> {
@@ -1660,7 +1717,7 @@ fn run_ut2004_static_mesh(
     };
     let (pkg, data) =
         Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
-    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
+    let mut search = PackageSearch::new(default_search_dirs(source, search));
     let closure = match pkg.header.generation {
         EngineGeneration::Ue3 => load_ue3_static_mesh(&pkg, &data, name, &mut search),
         EngineGeneration::Ue2 => load_static_mesh(&pkg, &data, name, &mut search),
@@ -1690,7 +1747,7 @@ fn run_ut2004_static_mesh(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, &files[rel])
+        write_atomic(&dest, &files[rel])
             .with_context(|| format!("failed to write {}", dest.display()))?;
         written.push(dest.display().to_string());
     }
@@ -1774,6 +1831,27 @@ mod tests {
             std::env::temp_dir().join(format!("unrealizer-convert-{label}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn clashing_textures_get_their_own_folder() {
+        use unrealizer_core::ir::{IrTexture, IrTextureMip};
+        let skin = |red| {
+            let mut t = IrTexture::new("Skin");
+            t.push_mip(IrTextureMip::new(1, 1, vec![red, 0, 0, 255]).unwrap())
+                .unwrap();
+            t
+        };
+        let (red, dark) = (skin(255), skin(9));
+        let mut pictures = std::collections::HashMap::new();
+        let mut folder = |mesh: &str, file: &str, texture: &IrTexture| {
+            let files = [(file.to_string(), texture)];
+            texture_folder(&mut pictures, Path::new("out"), mesh, &files)
+        };
+        assert_eq!(folder("Rock", "Skin.png", &red), "textures");
+        assert_eq!(folder("Wall", "skin.png", &red), "textures");
+        assert_eq!(folder("Tree", "Skin.png", &dark), "textures_Tree");
+        assert_eq!(folder("Bush", "Skin.png", &red), "textures");
     }
 
     fn texture_package() -> Vec<u8> {

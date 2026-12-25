@@ -458,6 +458,7 @@ pub(crate) fn load_subject(
 }
 
 fn check_outputs(args: &RenderArgs, settings: &PhotoSettings) -> anyhow::Result<()> {
+    photo::picture_format(&args.output)?;
     let mut guard = super::ue45::output_guard(&args.input)?;
     if let Some(path) = &args.recipe {
         guard.protect(path);
@@ -605,9 +606,7 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
     if let Some(dir) = args.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    image
-        .save(&args.output)
-        .with_context(|| format!("writing {}", args.output.display()))?;
+    photo::save_picture(&image, &args.output)?;
     eprintln!(
         "Wrote {} ({}×{}, {:.0} ms)",
         args.output.display(),

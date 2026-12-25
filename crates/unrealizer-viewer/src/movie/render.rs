@@ -551,14 +551,6 @@ fn finish_frame(
     Ok(())
 }
 
-/// Encode before replacing an existing frame.
-pub fn write_frame(path: &Path, img: &image::RgbaImage) -> anyhow::Result<()> {
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut bytes, image::ImageFormat::from_path(path)?)?;
-    unrealizer_core::files::write_atomic(path, bytes.get_ref())
-        .with_context(|| format!("writing {}", path.display()))
-}
-
 /// The sound failed: keep the film rather than lose the render, but never put
 /// it over an older video.
 fn keep_silent_film(film: &TempOutput, path: &Path, e: anyhow::Error) -> anyhow::Result<()> {
@@ -943,7 +935,7 @@ pub fn render_movie(
                     (Some(enc), _) => enc.write(&f.image),
                     (None, Output::Frames(dir)) => {
                         let path = dir.join(format!("frame_{:05}.png", f.index + 1));
-                        write_frame(&path, &f.image)
+                        crate::photo::save_picture(&f.image, &path)
                     }
                     _ => Ok(()),
                 }
@@ -1267,7 +1259,7 @@ mod tests {
         std::fs::write(&path, "old").unwrap();
         std::fs::hard_link(&path, &old).unwrap();
         let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([9, 7, 2, 255]));
-        write_frame(&path, &img).unwrap();
+        crate::photo::save_picture(&img, &path).unwrap();
         assert_eq!(std::fs::read(old).unwrap(), b"old");
         assert_eq!(image::open(path).unwrap().into_rgba8(), img);
         std::fs::remove_dir_all(dir).unwrap();

@@ -8,7 +8,7 @@
 //! crashes or hangs on an odd community package only costs that package;
 //! the batch carries on and the report says what happened.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use unrealizer_core::assets::sound::read_sound_export;
 use unrealizer_core::assets::xact;
 use unrealizer_core::convert::map::{default_search_dirs, expand_search_dir, PackageSearch};
 use unrealizer_core::diagnose::{self, export_kinds, ExportKind, PackageContents, Problem};
-use unrealizer_core::games::{game_for_package_version, install_search_dirs, Game};
+use unrealizer_core::games::{header_game, install_search_dirs, Game};
 use unrealizer_core::package::{EngineGeneration, Package};
 
 use super::export_sound::{export_xact, is_xact_path, xact_track_names};
@@ -313,8 +313,7 @@ fn finish_batch(
         packages,
     };
     let report_path = output.join("batch-report.json");
-    std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
-        .with_context(|| format!("failed to write {}", report_path.display()))?;
+    super::write_json_atomic(&report_path, &report)?;
 
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -733,7 +732,7 @@ fn process(
                     String::new()
                 }
             );
-            let game = game_for_package_version(pkg.header.version);
+            let game = header_game(&pkg.header);
             (contents, deps, engine, game)
         })
     }));
@@ -1241,6 +1240,7 @@ fn convert_items(
     };
     let (bulk, optional) = (payload("ubulk"), payload("uptnl"));
     let mut used = HashSet::new();
+    let mut mesh_pictures = HashMap::new();
     let mut mesh_names = HashSet::new();
     let mut procedural = 0usize;
     let mut cubemaps = 0usize;
@@ -1252,11 +1252,12 @@ fn convert_items(
         let export = &pkg.exports[index];
         let name = export.object_name.as_str();
         let file = safe_name(name);
-        if matches!(
-            kind,
-            ExportKind::SkeletalMesh | ExportKind::VertexMesh | ExportKind::StaticMesh
-        ) && !mesh_names.insert(name.to_ascii_lowercase())
-        {
+        let by_name = match kind {
+            ExportKind::SkeletalMesh | ExportKind::VertexMesh => true,
+            ExportKind::StaticMesh => is_ue45,
+            _ => false,
+        };
+        if by_name && !mesh_names.insert(name.to_ascii_lowercase()) {
             result.notes.push(format!(
                 "Multiple meshes are named {name}. The mesh reader selects by name, so separate outputs may contain the same mesh."
             ));
@@ -1316,7 +1317,15 @@ fn convert_items(
                 if !used.insert(dir.join(stem.to_lowercase())) {
                     dir.push(format!("duplicate-{index}"));
                 }
-                super::convert::write_gltf_static_mesh(src, pkg, raw, name, &dir, search)?;
+                super::convert::write_gltf_static_mesh(
+                    src,
+                    pkg,
+                    raw,
+                    index,
+                    &dir,
+                    search,
+                    &mut mesh_pictures,
+                )?;
                 Ok(())
             }),
             // A UE2 `Cubemap` / UE3 `TextureCube` without pixels of its own
@@ -1432,7 +1441,8 @@ fn safe_name(name: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+    let cleaned = unrealizer_core::export::gltf::windows_safe_stem(&cleaned);
+    if cleaned.is_empty() {
         "unnamed".into()
     } else {
         cleaned
@@ -1853,6 +1863,8 @@ mod tests {
         assert_eq!(safe_name("../evil"), ".._evil");
         assert_eq!(safe_name(".."), "unnamed");
         assert_eq!(safe_name(""), "unnamed");
+        assert_eq!(safe_name("nul"), "_nul");
+        assert_eq!(safe_name("Rock.."), "Rock");
     }
 
     #[cfg(unix)]

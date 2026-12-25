@@ -178,11 +178,17 @@ pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     if trimmed.is_empty() {
         return fallback.to_string();
     }
-    let head = trimmed.split('.').next().unwrap_or("");
-    if is_windows_reserved_name(head) {
-        format!("_{trimmed}")
+    windows_safe_stem(trimmed)
+}
+
+/// `stem` as a name Windows can open: it drops dots at the end and refuses
+/// device names such as `CON` and `nul.txt`.
+pub fn windows_safe_stem(stem: &str) -> String {
+    let stem = stem.trim_end_matches('.');
+    if is_windows_reserved_name(stem.split('.').next().unwrap_or("")) {
+        format!("_{stem}")
     } else {
-        trimmed.to_string()
+        stem.to_string()
     }
 }
 
@@ -2968,6 +2974,9 @@ mod tests {
         assert_eq!(sanitize_file_stem("nul.txt", "x"), "_nul.txt");
         assert_eq!(sanitize_file_stem("COM1", "x"), "_COM1");
         assert_eq!(sanitize_file_stem("lpt9", "x"), "_lpt9");
+        assert_eq!(windows_safe_stem("Rock..1.."), "Rock..1");
+        assert_eq!(windows_safe_stem("Con.01"), "_Con.01");
+        assert_eq!(windows_safe_stem("Console"), "Console");
         assert_eq!(sanitize_file_stem("...", "fallback"), "_");
         assert_eq!(sanitize_file_stem(".", "fallback"), "fallback");
     }

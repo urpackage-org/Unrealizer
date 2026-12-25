@@ -331,6 +331,24 @@ fn import_name(used: &mut std::collections::HashSet<String>, map: &str, scene: &
     format!("{stem}.movie.json")
 }
 
+/// Whether `output` is one shot file rather than a folder for all `scenes`.
+fn import_to_file(output: &Path, scenes: &[&str]) -> anyhow::Result<bool> {
+    let is_json = output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json || output.is_dir() {
+        return Ok(false);
+    }
+    if scenes.len() > 1 {
+        bail!(
+            "{} scenes match, so -o must be a folder; or pick one with --scene: {}",
+            scenes.len(),
+            scenes.join(", ")
+        );
+    }
+    Ok(true)
+}
+
 fn import(args: &ImportArgs) -> anyhow::Result<()> {
     let scenes = read_scenes(&args.map)?;
     let picked: Vec<_> = scenes
@@ -371,12 +389,13 @@ fn import(args: &ImportArgs) -> anyhow::Result<()> {
         other => bail!("unknown --orientation {other:?}; use interpolate, face-path or none"),
     };
     let map = std::fs::canonicalize(&args.map).unwrap_or_else(|_| args.map.clone());
-    let single = picked.len() == 1 && args.output.extension().is_some_and(|e| e == "json");
+    let names: Vec<&str> = picked.iter().map(|s| s.name.as_str()).collect();
+    let to_file = import_to_file(&args.output, &names)?;
     let mut used = std::collections::HashSet::new();
     let mut guard = unrealizer_core::files::OutputGuard::new([&map]);
     let mut planned = Vec::new();
     for s in picked {
-        let path = if single {
+        let path = if to_file {
             args.output.clone()
         } else {
             let stem = map
@@ -623,6 +642,7 @@ fn frame(
     let mut guard = m.output_guard();
     guard.protect(path);
     guard.export(output)?;
+    photo::picture_format(output)?;
     let mut stage = MovieStage::load(&m, &loader)?;
     if let Some(c) = m.camera_at(t) {
         eprintln!(
@@ -647,7 +667,7 @@ fn frame(
     if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    movie_render::write_frame(output, &img)?;
+    photo::save_picture(&img, output)?;
     eprintln!("Wrote {} (t={t:.2}s)", output.display());
     Ok(())
 }
@@ -844,6 +864,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("movie-cli-{label}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn several_scenes_need_a_folder() {
+        let file = Path::new("shots/intro.movie.json");
+        assert!(import_to_file(file, &["Intro"]).unwrap());
+        assert!(!import_to_file(Path::new("shots"), &["Intro", "Outro"]).unwrap());
+        let err = import_to_file(file, &["Intro", "Outro"]).unwrap_err();
+        assert!(err.to_string().contains("Intro, Outro"), "{err}");
     }
 
     #[test]

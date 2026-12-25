@@ -6,8 +6,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use unrealizer_core::convert::weight_transfer::{transfer_mesh_weights, TransferOptions};
+use unrealizer_core::files::{write_atomic, OutputGuard};
 
 pub fn run(source: &Path, target: &Path, output: &Path, opts: &TransferOptions) -> Result<()> {
+    OutputGuard::new([source, target]).export(output)?;
     let read = |p: &Path| -> Result<_> {
         let bytes = std::fs::read(p).with_context(|| format!("can't read {}", p.display()))?;
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
@@ -22,7 +24,7 @@ pub fn run(source: &Path, target: &Path, output: &Path, opts: &TransferOptions) 
     let (mut target_mesh, names) = read(target)?;
     let report = transfer_mesh_weights(&source_mesh, &mut target_mesh, opts)?;
     let bytes = unrealizer_core::export::psk::export_psk(&target_mesh, &names)?;
-    std::fs::write(output, bytes).with_context(|| format!("can't write {}", output.display()))?;
+    write_atomic(output, &bytes).with_context(|| format!("can't write {}", output.display()))?;
 
     let pct = |n: usize| 100.0 * n as f64 / report.vertices.max(1) as f64;
     println!(
@@ -52,4 +54,25 @@ pub fn run(source: &Path, target: &Path, output: &Path, opts: &TransferOptions) 
     }
     println!("  Still in testing: check the weights in the viewer or UnrealEd before you share the mesh.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_never_replaces_an_input() {
+        let dir = std::env::temp_dir().join(format!("transfer-weights-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (source, target) = (dir.join("rig.psk"), dir.join("mesh.psk"));
+        std::fs::write(&source, b"rig").unwrap();
+        std::fs::write(&target, b"mesh").unwrap();
+        for output in [&source, &target] {
+            let err = run(&source, &target, output, &TransferOptions::default()).unwrap_err();
+            assert!(err.to_string().contains("refusing"), "{err}");
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"rig");
+        assert_eq!(std::fs::read(&target).unwrap(), b"mesh");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

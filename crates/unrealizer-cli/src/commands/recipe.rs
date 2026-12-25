@@ -145,7 +145,7 @@ a {{ color:var(--accent); }}
 </main></body></html>
 "#
     );
-    std::fs::write(output, html)
+    unrealizer_core::files::write_atomic(output, html.as_bytes())
         .with_context(|| format!("failed to write {}", output.display()))?;
     println!("wrote {} ({count} recipe(s))", output.display());
     Ok(())

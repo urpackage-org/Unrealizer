@@ -25,7 +25,7 @@ use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::script::compile as script_compile;
 use unrealizer_core::ut2004_port::port::{
-    check_staged_classes, merge_staged_pack, remove_old_voice,
+    check_staged_classes, merge_staged_pack, remove_old_voice, staged_order,
 };
 use unrealizer_core::ut2004_port::team::team_search_paths;
 use unrealizer_core::ut2004_port::{
@@ -2014,7 +2014,7 @@ fn write_staged_files_in_root(
         }
     }
     check_staged_classes(stage_root, files).map_err(|e| e.to_string())?;
-    for (rel, bytes) in files {
+    for (rel, bytes) in staged_order(files) {
         write_safe_file(stage_root, stage_real, rel, packs.get(rel).unwrap_or(bytes))?;
     }
     remove_old_voice(stage_real, files).map_err(|e| e.to_string())

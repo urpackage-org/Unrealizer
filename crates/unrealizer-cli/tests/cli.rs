@@ -1668,3 +1668,125 @@ fn mix_installs_character_and_weapon_into_ut2004_folder() {
         .is_file());
     assert!(game_dir.join("InstallCAR/Models/InstallCAR.psk").is_file());
 }
+
+/// A UE2 package with one triangle `StaticMesh` per width, all called "Rock"
+/// as if they sat in different groups.
+fn rocks(widths: &[f32]) -> Vec<u8> {
+    let names = ["None", "Engine", "Class", "StaticMesh", "Rock"];
+    let mesh = |width: f32| {
+        let mut b = Vec::new();
+        fname(&mut b, 0); // no properties
+        fbox(&mut b);
+        fsphere(&mut b);
+        ci(&mut b, 1); // one section
+        i32(&mut b, 0);
+        for v in [0, 0, 2, 3, 1] {
+            u16(&mut b, v);
+        }
+        fbox(&mut b);
+        ci(&mut b, 3); // vertices
+        for (x, y) in [(0.0, 0.0), (width, 0.0), (0.0, 10.0)] {
+            vec3(&mut b, x, y, 0.0);
+            vec3(&mut b, 0.0, 0.0, 1.0);
+        }
+        i32(&mut b, 0);
+        for _ in 0..2 {
+            ci(&mut b, 0); // no colours, no alphas
+            i32(&mut b, 0);
+        }
+        ci(&mut b, 0); // no UV sets
+        ci(&mut b, 3); // indices
+        for v in [0, 1, 2] {
+            u16(&mut b, v);
+        }
+        i32(&mut b, 0);
+        ci(&mut b, 0); // no wireframe
+        i32(&mut b, 0);
+        ci(&mut b, 0); // no collision model
+        b
+    };
+    const HEADER: usize = 56;
+    let mut body = Vec::new();
+    for name in names {
+        fstring(&mut body, name);
+        u32(&mut body, 0);
+    }
+    let import_offset = HEADER + body.len();
+    ci(&mut body, 1);
+    ci(&mut body, 2);
+    i32(&mut body, 0);
+    ci(&mut body, 3);
+    let mut spans = Vec::new();
+    for &width in widths {
+        let data = mesh(width);
+        spans.push((data.len(), HEADER + body.len()));
+        body.extend(data);
+    }
+    let export_offset = HEADER + body.len();
+    for (size, offset) in spans {
+        ci(&mut body, -1);
+        ci(&mut body, 0);
+        i32(&mut body, 0);
+        ci(&mut body, 4);
+        u32(&mut body, 0);
+        ci(&mut body, size as i32);
+        ci(&mut body, offset as i32);
+    }
+    let mut out = Vec::new();
+    u32(&mut out, 0x9E2A_83C1);
+    u16(&mut out, 128);
+    u16(&mut out, 0);
+    u32(&mut out, 0);
+    for (count, offset) in [
+        (names.len(), HEADER),
+        (widths.len(), export_offset),
+        (1, import_offset),
+    ] {
+        i32(&mut out, count as i32);
+        i32(&mut out, offset as i32);
+    }
+    out.extend([0; 20]); // guid, generations
+    assert_eq!(out.len(), HEADER);
+    out.extend(body);
+    out
+}
+
+#[test]
+fn batch_writes_every_static_mesh_of_one_name() {
+    let dir = std::env::temp_dir().join(format!("unrealizer-rocks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("Rocks.usx");
+    std::fs::write(&src, rocks(&[100.0, 300.0])).unwrap();
+    let out = dir.join("out");
+    let run = Command::new(bin())
+        .args(["batch".as_ref(), src.as_os_str(), "-o".as_ref()])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mut found = Vec::new();
+    let mut folders = vec![out];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "gltf") {
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let at = doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"].clone();
+                let max = &doc["accessors"][at.as_u64().unwrap() as usize]["max"];
+                found.push(max.to_string());
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_ne!(found[0], found[1], "the same rock was written twice");
+    std::fs::remove_dir_all(dir).unwrap();
+}

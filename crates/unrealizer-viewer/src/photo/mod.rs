@@ -954,9 +954,35 @@ fn resolve_pose(scene: &Scene, choice: &PoseChoice) -> anyhow::Result<Option<(us
     Ok(Some((index, time)))
 }
 
+/// The format a render is saved in, from its file name.
+pub fn picture_format(path: &Path) -> anyhow::Result<image::ImageFormat> {
+    use image::ImageFormat::{Jpeg, Png, Tga};
+    match image::ImageFormat::from_path(path) {
+        Ok(format @ (Jpeg | Png | Tga)) => Ok(format),
+        _ => anyhow::bail!("Choose a PNG, TGA or JPEG file for the render"),
+    }
+}
+
+/// Encode a render first and write it after, so a failure keeps an older picture.
+pub fn save_picture(image: &image::RgbaImage, path: &Path) -> anyhow::Result<()> {
+    let format = picture_format(path)?;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    if format == image::ImageFormat::Jpeg {
+        let mut flat = image.clone();
+        flatten_on_black(&mut flat);
+        image::DynamicImage::ImageRgba8(flat)
+            .into_rgb8()
+            .write_to(&mut bytes, format)?;
+    } else {
+        image.write_to(&mut bytes, format)?;
+    }
+    unrealizer_core::files::write_atomic(path, bytes.get_ref())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// For formats without alpha (JPEG): lay the picture on black, so soft edges
 /// stay soft.
-pub fn flatten_on_black(image: &mut image::RgbaImage) {
+fn flatten_on_black(image: &mut image::RgbaImage) {
     for p in image.pixels_mut() {
         let a = u32::from(p[3]);
         for c in &mut p.0[..3] {

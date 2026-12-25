@@ -265,22 +265,36 @@ pub struct StaticMeshClosure {
     pub normal_textures: Vec<Option<IrTexture>>,
 }
 
-/// Load the `StaticMesh` export `name` of `pkg`, following each section's
-/// material (Shader, FinalBlend, ...) to a texture in `pkg` or in packages
-/// found through `search`.
+/// The first `StaticMesh` export called `name`. Groups may repeat a name.
+pub fn static_mesh_index(pkg: &Package, name: &str) -> Result<usize> {
+    pkg.exports
+        .iter()
+        .position(|e| {
+            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
+        })
+        .ok_or_else(|| ParseError::MissingExport { name: name.into() })
+}
+
+/// [`load_static_mesh_at`] for the first `StaticMesh` called `name`.
 pub fn load_static_mesh(
     pkg: &Package,
     data: &[u8],
     name: &str,
     search: &mut PackageSearch,
 ) -> Result<StaticMeshClosure> {
-    let index = pkg
-        .exports
-        .iter()
-        .position(|e| {
-            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
-        })
-        .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+    load_static_mesh_at(pkg, data, static_mesh_index(pkg, name)?, search)
+}
+
+/// Load the UE2 `StaticMesh` export `index` of `pkg`, following each section's
+/// material (Shader, FinalBlend, ...) to a texture in `pkg` or in packages
+/// found through `search`.
+pub fn load_static_mesh_at(
+    pkg: &Package,
+    data: &[u8],
+    index: usize,
+    search: &mut PackageSearch,
+) -> Result<StaticMeshClosure> {
+    let name = &pkg.exports[index].object_name;
     // Parse once up front so a broken mesh reports its real reason
     // (`load_placed_mesh` only says whether it worked).
     crate::assets::ue2::read_static_mesh_export(pkg, &pkg.exports[index], data).map_err(|e| {
@@ -470,30 +484,33 @@ pub(crate) fn resolve_package_object_material(
     out
 }
 
-/// Load the UE3 `StaticMesh` export `name` of `pkg` with its kDOP collision
-/// triangles. Each section's material is followed to its diffuse texture,
-/// in `pkg` or, for an import, in the package `search` finds by name.
+/// [`load_ue3_static_mesh_at`] for the first `StaticMesh` called `name`.
 pub fn load_ue3_static_mesh(
     pkg: &Package,
     data: &[u8],
     name: &str,
     search: &mut PackageSearch,
 ) -> Result<StaticMeshClosure> {
+    load_ue3_static_mesh_at(pkg, data, static_mesh_index(pkg, name)?, search)
+}
+
+/// Load the UE3 `StaticMesh` export `index` of `pkg` with its kDOP collision
+/// triangles. Each section's material is followed to its diffuse texture,
+/// in `pkg` or, for an import, in the package `search` finds by name.
+pub fn load_ue3_static_mesh_at(
+    pkg: &Package,
+    data: &[u8],
+    index: usize,
+    search: &mut PackageSearch,
+) -> Result<StaticMeshClosure> {
     use crate::assets::common::object_name;
     use crate::assets::ue3;
 
-    let export = pkg
-        .exports
-        .iter()
-        .find(|e| {
-            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
-        })
-        .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
     let ue3::static_mesh::Ue3StaticMesh {
         mesh,
         collision,
         hulls,
-    } = ue3::static_mesh::parse_static_mesh(pkg, export, data)?;
+    } = ue3::static_mesh::parse_static_mesh(pkg, &pkg.exports[index], data)?;
     let mut closure = StaticMeshClosure {
         mesh,
         materials: Vec::new(),
@@ -1042,11 +1059,11 @@ fn sanitize_texture_name(name: &str) -> String {
             }
         })
         .collect();
-    let trimmed = base.trim_matches('.').to_string();
+    let trimmed = base.trim_matches('.');
     if trimmed.is_empty() {
         "texture".to_string()
     } else {
-        trimmed
+        crate::export::gltf::windows_safe_stem(trimmed)
     }
 }
 

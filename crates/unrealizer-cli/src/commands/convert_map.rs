@@ -70,7 +70,7 @@ pub(super) fn run_guarded(
     let mut embed_images = false;
     let closure = match Package::open(source) {
         Ok((pkg, data)) => {
-            game = unrealizer_core::games::game_for_package_version(pkg.header.version);
+            game = unrealizer_core::games::header_game(&pkg.header);
             load_map(&source.display().to_string(), &pkg, &data, &mut search)
                 .context("failed to load map")?
         }
@@ -285,6 +285,9 @@ pub(super) fn run_guarded(
         super::write_json_atomic(path, &manifest)?;
     }
 
+    if outputs.quiet {
+        return Ok(());
+    }
     let placed = closure.actors.iter().filter(|(_, m)| m.is_some()).count();
     if json {
         let out = serde_json::json!({

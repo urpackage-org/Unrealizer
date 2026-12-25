@@ -644,6 +644,9 @@ pub(super) fn export_textured_gltf_with_search(
         .with_context(|| format!("failed to write {}", output_dir.join(&bin_name).display()))?;
 
     outputs.summary(source, "gltf", &mesh_name, &gltf_path)?;
+    if outputs.quiet {
+        return Ok(());
+    }
     if json {
         let out = serde_json::json!({
             "source": loaded.path,
@@ -992,7 +995,9 @@ pub(super) fn convert_map_with_search(
     });
     super::write_json_atomic(&map_path, &report)?;
     let mut summary = outputs.summary(source, "gltf", &name, &gltf_path)?;
-    if json {
+    if outputs.quiet {
+        // The caller prints the result; the hint below still helps.
+    } else if json {
         summary["placed"] = actors.len().into();
         summary["meshes"] = meshes.len().into();
         summary["landscapes"] = world_meshes.len().into();

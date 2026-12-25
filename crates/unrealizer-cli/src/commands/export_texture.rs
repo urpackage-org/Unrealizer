@@ -593,6 +593,7 @@ fn sanitize_name(name: &str, index: usize) -> String {
             }
         })
         .collect();
+    let cleaned = unrealizer_core::export::gltf::windows_safe_stem(&cleaned);
     if cleaned.is_empty() {
         format!("texture_{index}")
     } else {

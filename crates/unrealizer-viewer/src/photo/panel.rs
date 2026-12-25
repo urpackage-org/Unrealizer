@@ -156,30 +156,6 @@ fn free_path(path: &Path, with_recipe: bool) -> PathBuf {
         .expect("some free name")
 }
 
-fn export_format(path: &Path) -> anyhow::Result<image::ImageFormat> {
-    use image::ImageFormat::{Jpeg, Png, Tga};
-    match image::ImageFormat::from_path(path) {
-        Ok(format @ (Jpeg | Png | Tga)) => Ok(format),
-        _ => anyhow::bail!("Choose a PNG, TGA or JPEG file for the render"),
-    }
-}
-
-fn save_render(
-    image: image::RgbaImage,
-    path: &Path,
-    format: image::ImageFormat,
-) -> image::ImageResult<()> {
-    if format == image::ImageFormat::Jpeg {
-        let mut image = image;
-        super::flatten_on_black(&mut image);
-        image::DynamicImage::ImageRgba8(image)
-            .into_rgb8()
-            .save_with_format(path, format)
-    } else {
-        image.save_with_format(path, format)
-    }
-}
-
 impl PhotoPanel {
     pub fn is_active(&self) -> bool {
         self.active
@@ -586,7 +562,7 @@ impl PhotoPanel {
         pose: PoseChoice,
     ) -> anyhow::Result<()> {
         let output = PathBuf::from(self.output.trim());
-        let format = export_format(&output)?;
+        super::picture_format(&output)?;
         let state = frame
             .wgpu_render_state()
             .ok_or_else(|| anyhow::anyhow!("no GPU renderer"))?;
@@ -617,7 +593,7 @@ impl PhotoPanel {
                     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                         std::fs::create_dir_all(dir)?;
                     }
-                    save_render(image, &path, format)?;
+                    super::save_picture(&image, &path)?;
                     settings.save(&path.with_extension("json"))?;
                     Ok(path)
                 })();
@@ -1306,24 +1282,20 @@ mod tests {
 
     #[test]
     fn export_encodes_jpeg_and_rejects_hdr() {
+        use super::super::{picture_format, save_picture};
         with_dir(|dir| {
             for ext in ["jpg", "JPEG", "png", "tga"] {
                 let path = dir.join(format!("shot.{ext}"));
-                save_render(
-                    image::RgbaImage::new(2, 1),
-                    &path,
-                    export_format(&path).unwrap(),
-                )
-                .unwrap();
+                save_picture(&image::RgbaImage::new(2, 1), &path).unwrap();
                 assert_eq!(image::open(path).unwrap().width(), 2);
             }
             let path = dir.join("clear.jpg");
             let soft = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 128]));
-            save_render(soft, &path, export_format(&path).unwrap()).unwrap();
+            save_picture(&soft, &path).unwrap();
             let grey = image::open(path).unwrap().to_rgb8().get_pixel(4, 4)[0];
             assert!(grey.abs_diff(128) <= 2);
             for ext in ["hdr", "exr"] {
-                assert!(export_format(&dir.join(format!("shot.{ext}"))).is_err());
+                assert!(picture_format(&dir.join(format!("shot.{ext}"))).is_err());
             }
         });
     }

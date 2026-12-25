@@ -195,7 +195,7 @@ impl ViewerPrefs {
 
     /// Record a recently opened file (newest first, deduplicated, capped).
     pub fn push_recent(&mut self, path: &Path) {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || path.to_str().is_none() {
             return;
         }
         self.recent_files.retain(|p| p != path);
@@ -312,7 +312,18 @@ impl ViewerPrefs {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_else(|_| {
+            let Ok(mut fields) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+            else {
+                return Self::default();
+            };
+            // A newer viewer may have saved an enum value we don't know.
+            fields.retain(|key, value| {
+                serde_json::from_value::<Self>(serde_json::json!({ (key): value })).is_ok()
+            });
+            serde_json::from_value(fields.into()).unwrap_or_default()
+        });
         // Prefs saved before Auto existed keep a size the user picked by hand.
         if !raw.contains("\"ui_scale_auto\"") && (prefs.ui_scale - 1.0).abs() > 0.005 {
             prefs.ui_scale_auto = false;
@@ -328,7 +339,10 @@ impl ViewerPrefs {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        let json = serde_json::to_string_pretty(self)
+        let mut saved = self.clone();
+        saved.last_folder = saved.last_folder.filter(|p| p.to_str().is_some());
+        saved.recent_files.retain(|p| p.to_str().is_some());
+        let json = serde_json::to_string_pretty(&saved)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Err(e) = std::fs::write(&tmp, json) {
             let _ = std::fs::remove_file(&tmp);
@@ -415,6 +429,47 @@ mod tests {
         assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
         prefs.clear_recent();
         assert!(prefs.recent_files.is_empty());
+    }
+
+    #[test]
+    fn a23_invalid_setting_keeps_other_preferences() {
+        let dir = std::env::temp_dir().join(format!("prefs-field-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("viewer.json");
+        std::fs::write(
+            &path,
+            r#"{"theme":"unknown","show_grid":false,"ui_scale":1.5}"#,
+        )
+        .unwrap();
+        let prefs = ViewerPrefs::load_from(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(prefs.theme, ViewerPrefs::default().theme);
+        assert!(!prefs.show_grid);
+        assert!(!prefs.ui_scale_auto);
+        assert_eq!(prefs.ui_scale, 1.5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a23_non_unicode_paths_do_not_block_saving() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("prefs-bytes-{}", std::process::id()));
+        let path = dir.join("viewer.json");
+        let bad = dir.join(std::ffi::OsString::from_vec(vec![0xff]));
+        let mut prefs = ViewerPrefs {
+            last_folder: Some(bad.clone()),
+            ..Default::default()
+        };
+        prefs.push_recent(Path::new("good.png"));
+        prefs.push_recent(&bad.join("bad.png"));
+        assert_eq!(prefs.recent_files.len(), 1);
+        prefs.theme = ThemeKind::WarmPaper;
+        prefs.save_to(&path).unwrap();
+        let loaded = ViewerPrefs::load_from(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(loaded.theme, ThemeKind::WarmPaper);
+        assert_eq!(loaded.recent_files, prefs.recent_files);
+        assert_eq!(loaded.last_folder, None);
     }
 
     #[test]

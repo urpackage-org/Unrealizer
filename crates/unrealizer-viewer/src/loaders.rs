@@ -7,7 +7,7 @@
 //! glTF folders load through the `gltf` crate and are mapped back to Unreal
 //! space (the exporter writes `(x, z, y) * 0.01`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub const BROWSABLE_EXTENSIONS: &[&str] = &[
     // Unreal packages & archives
     "u", "ucx", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
     "uasset", "umap", "pak", "utoc", "uz", "uz2", "gem", // 3D
-    "gltf", "glb", "3d", "mac", // Images
+    "gltf", "glb", "3d", "mac", "psk", "psa", // Images
     "png", "tga", "jpg", "jpeg", "hdr", "exr", // Audio
     "wav", "ogg", "mp3", "flac", "opus", // Scripts & configs
     "uc", "uci", "ini", "int", "upl", "t3d", "json",
@@ -77,6 +77,13 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "Class",
 ];
 
+pub(crate) fn is_mesh_or_map_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "level" | "skeletalmesh" | "ecamesh" | "staticmesh" | "lodmesh" | "mesh"
+    )
+}
+
 /// True when `class` is a texture export class.
 pub fn is_texture_class(class: &str) -> bool {
     matches!(
@@ -99,7 +106,10 @@ pub fn is_material_class(class: &str) -> bool {
     unrealizer_core::assets::ue2::material::is_ue2_material_class(class)
         || matches!(
             class.to_ascii_lowercase().as_str(),
-            "material" | "materialinstance" | "materialinstanceconstant"
+            "material"
+                | "materialinstance"
+                | "materialinstanceconstant"
+                | "materialinstancetimevarying"
         )
 }
 
@@ -447,6 +457,9 @@ pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<
         }
         "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => load_image_asset(path, &ext),
         "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
+        "lin" if object.is_none() && unrealizer_core::assets::linear::is_ps2_linear_path(path) => {
+            Ok(LoadedAsset::Mesh(load(path, object)?))
+        }
         "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
         "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path, None)?)),
         "psk" | "psa" => Ok(LoadedAsset::Mesh(load_psk(path)?)),
@@ -500,7 +513,7 @@ pub(crate) fn load_asset_from_archive_with_key(
         .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
     let source = format!("{} · {entry_path}", file_label(archive_path));
     let ext_actors = archive_actors(&vfs, entry_path);
-    load_ue45_asset_from_loaded(&lp, None, source, Some(&ext_actors), |rel| {
+    load_ue45_asset_from_loaded(&lp, None, source, Some(&ext_actors), None, |rel| {
         vfs.load_package(rel)
     })
 }
@@ -806,6 +819,27 @@ fn view_material_from_ir_parts(
         },
         summary,
     }
+}
+
+fn ue3_slot_material(
+    name: &str,
+    res: unrealizer_core::convert::map::ResolvedUe3Material,
+) -> ResolvedSlotMaterial {
+    let mut slot = view_material_from_ir_parts(
+        name,
+        &res.material,
+        res.diffuse.as_ref(),
+        res.emissive.as_ref(),
+        None,
+        Some(res.summary),
+    );
+    slot.material.normal_map = res
+        .normal
+        .and_then(|n| n.to_gltf_normal())
+        .as_ref()
+        .and_then(ViewImage::from_ir)
+        .map(Arc::new);
+    slot
 }
 
 fn view_material_from_legacy_texture(
@@ -1156,12 +1190,7 @@ pub fn load_slot_material(
         }
     }
 
-    if generation == EngineGeneration::Ue3
-        && matches!(
-            obj_class.to_ascii_lowercase().as_str(),
-            "material" | "materialinstance" | "materialinstanceconstant"
-        )
-    {
+    if generation == EngineGeneration::Ue3 && is_material_class(&obj_class) {
         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
         if let Some(res) = unrealizer_core::convert::map::resolve_ue3_material_export(
@@ -1170,14 +1199,7 @@ pub fn load_slot_material(
             idx,
             &mut search,
         ) {
-            return Ok(view_material_from_ir_parts(
-                &obj_name,
-                &res.material,
-                res.diffuse.as_ref(),
-                None,
-                None,
-                Some(res.summary),
-            ));
+            return Ok(ue3_slot_material(&obj_name, res));
         }
     }
 
@@ -1376,6 +1398,7 @@ fn load_ue45_asset_from_loaded<F>(
     object: Option<&PackageEntry>,
     source: String,
     external_actors: Option<&[String]>,
+    anims: Option<Ue45Anims<'_>>,
     load_pkg: F,
 ) -> anyhow::Result<LoadedAsset>
 where
@@ -1414,10 +1437,7 @@ where
                 ue45_texture_label(&lp.package, exp),
             )?));
         }
-        if matches!(
-            obj.class.to_ascii_lowercase().as_str(),
-            "material" | "materialinstanceconstant"
-        ) {
+        if is_material_class(&obj.class) {
             return load_ue45_material_asset(lp, Some(&obj.name), source, load_pkg);
         }
         if obj.class.eq_ignore_ascii_case("SoundWave") {
@@ -1436,12 +1456,13 @@ where
                 || c.eq_ignore_ascii_case("StaticMesh")
         });
     if has_mesh_or_map {
-        return Ok(LoadedAsset::Mesh(load_ue45_loaded_with_actors(
+        return Ok(LoadedAsset::Mesh(load_ue45_inner(
             lp,
             object,
             source,
             external_actors,
             load_pkg,
+            anims,
         )?));
     }
     if let Some(exp) = find_by_class(&[
@@ -1490,7 +1511,10 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("content"))
         });
-        return load_ue45_asset_from_loaded(&lp, object, source, None, |rel| {
+        let mut anims = loose_ue45_anims(content_root, |root, skeleton| {
+            content_animations(&lp, object, root, skeleton)
+        });
+        return load_ue45_asset_from_loaded(&lp, object, source, None, Some(&mut anims), |rel| {
             unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
         });
     }
@@ -1536,12 +1560,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     format!("{source} › {}", obj.name),
                 )));
             }
-            c if unrealizer_core::assets::ue2::material::is_ue2_material_class(c)
-                || matches!(
-                    c,
-                    "material" | "materialinstance" | "materialinstanceconstant"
-                ) =>
-            {
+            c if is_material_class(c) => {
                 if generation == EngineGeneration::Ue1 && c == "scriptedtexture" {
                     use unrealizer_core::assets::common::{
                         export_reader, object_name, read_property_list_ue12, skip_state_frame,
@@ -1691,13 +1710,10 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
     }
 
     // Default double-click on a UE1–UE3 package: pick the richest viewer automatically.
-    let has_mesh_or_map = pkg.exports.iter().any(|e| {
-        let c = export_class_name(&pkg, e).to_ascii_lowercase();
-        matches!(
-            c.as_str(),
-            "level" | "skeletalmesh" | "staticmesh" | "lodmesh" | "mesh"
-        )
-    });
+    let has_mesh_or_map = pkg
+        .exports
+        .iter()
+        .any(|e| is_mesh_or_map_class(&export_class_name(&pkg, e)));
     if has_mesh_or_map {
         return Ok(LoadedAsset::Mesh(load_package(path, None)?));
     }
@@ -2171,6 +2187,7 @@ fn load_ue3_static(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
+    view.apply_slot_maps(&closure.materials, &closure.normal_textures, &[]);
     Ok(view)
 }
 
@@ -2222,6 +2239,19 @@ where
 /// Supplies a skeletal mesh's animations once its skeleton is read.
 pub type Ue45Anims<'a> =
     &'a mut dyn FnMut(&unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence>;
+
+fn ue45_character(
+    mesh: unrealizer_core::ir::IrSkeletalMesh,
+    anims: Option<Ue45Anims<'_>>,
+) -> IrCharacter {
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    if let Some(anims) = anims {
+        character.animations = anims(&character.skeleton);
+    }
+    character
+}
 
 fn load_ue45_inner<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
@@ -2281,12 +2311,7 @@ where
         ue45::material::resolve_mesh_materials_cached(lp, &mesh, &mut mat_cache, &mut load_pkg);
 
     let mut view = if is_skeletal {
-        let mut character = IrCharacter::new(mesh.name.clone());
-        character.skeleton = mesh.skeleton.clone();
-        character.mesh = mesh;
-        if let Some(anims) = anims {
-            character.animations = anims(&character.skeleton);
-        }
+        let character = ue45_character(mesh, anims);
         from_character(
             &character,
             AssetKind::Character,
@@ -2342,6 +2367,29 @@ fn apply_ue45_materials(
             }
         }
     }
+}
+
+/// The merged texture slot of a placed material. Short names repeat across
+/// packages, so the whole material and its image must match.
+fn map_slot(
+    dedup: &mut HashMap<String, Vec<usize>>,
+    materials: &mut Vec<unrealizer_core::ir::material::IrMaterial>,
+    textures: &mut Vec<Option<unrealizer_core::ir::IrTexture>>,
+    mat: unrealizer_core::ir::material::IrMaterial,
+    tex: Option<unrealizer_core::ir::IrTexture>,
+) -> usize {
+    fn image(t: &Option<unrealizer_core::ir::IrTexture>) -> Option<(u32, u32, &[u8])> {
+        let mip = t.as_ref()?.base()?;
+        Some((mip.width, mip.height, &mip.pixels))
+    }
+    let same = dedup.entry(format!("{mat:?}")).or_default();
+    if let Some(&i) = same.iter().find(|&&i| image(&textures[i]) == image(&tex)) {
+        return i;
+    }
+    same.push(textures.len());
+    materials.push(mat);
+    textures.push(tex);
+    textures.len() - 1
 }
 
 fn load_ue45_map<F>(
@@ -2427,14 +2475,7 @@ where
     }
 
     const MAX_VIEWER_MAP_VERTS: usize = 4_000_000;
-    #[derive(Hash, PartialEq, Eq)]
-    struct MapSlotKey {
-        name: String,
-        base_map: Option<String>,
-        tint: [u32; 4],
-        blend: u8,
-    }
-    let mut slot_dedup: HashMap<MapSlotKey, usize> = HashMap::new();
+    let mut slot_dedup = HashMap::new();
     let mut mesh_cache: HashMap<(String, String), Option<IrSkeletalMesh>> = HashMap::new();
     for p in &level.placements {
         if p.actor.hidden {
@@ -2509,19 +2550,13 @@ where
                 }
                 let mut slot_remap = Vec::with_capacity(res.materials.len());
                 for (mat, dtex) in res.materials.into_iter().zip(res.diffuse_textures) {
-                    let skey = MapSlotKey {
-                        name: mat.name.clone(),
-                        base_map: mat.base_color_map.clone(),
-                        tint: mat.base_color_tint.map(f32::to_bits),
-                        blend: mat.blend_mode as u8,
-                    };
-                    let global_idx = *slot_dedup.entry(skey).or_insert_with(|| {
-                        let idx = merged_textures.len();
-                        merged_materials.push(mat);
-                        merged_textures.push(dtex);
-                        idx
-                    });
-                    slot_remap.push(global_idx);
+                    slot_remap.push(map_slot(
+                        &mut slot_dedup,
+                        &mut merged_materials,
+                        &mut merged_textures,
+                        mat,
+                        dtex,
+                    ));
                 }
                 for s in &mut m.sections {
                     let local = usize::try_from(s.material_index).unwrap_or(0);
@@ -2569,6 +2604,25 @@ where
     Ok(view)
 }
 
+fn loose_ue45_anims<'a>(
+    root: Option<&'a Path>,
+    mut search: impl FnMut(&Path, &unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence>
+        + 'a,
+) -> impl FnMut(&unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence> + 'a {
+    move |skeleton| root.map_or_else(Vec::new, |dir| search(dir, skeleton))
+}
+
+fn content_animations(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    root: &Path,
+    skeleton: &unrealizer_core::ir::IrSkeleton,
+) -> Vec<unrealizer_core::ir::IrAnimSequence> {
+    use unrealizer_core::convert::character::{load_ue45_content_animations, UE45_AUTO_ANIMATIONS};
+    let name = object.map(|o| o.name.as_str());
+    load_ue45_content_animations(lp, name, root, skeleton, None, UE45_AUTO_ANIMATIONS).0
+}
+
 /// A cooked UE4/UE5 static or skeletal mesh (the named export, else the
 /// first mesh). Unversioned files need UNREALIZER_UE_VERSION (and
 /// UNREALIZER_USMAP for unversioned properties).
@@ -2584,18 +2638,10 @@ fn load_ue45(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("content"))
     });
-    use unrealizer_core::convert::character::{
-        load_ue45_content_animations, open_relative_content_package, UE45_AUTO_ANIMATIONS,
-    };
-    // A loose mesh brings the first animations its Content folder holds for
-    // its skeleton.
-    let mut anims = |skeleton: &unrealizer_core::ir::IrSkeleton| match content_root {
-        Some(root) => {
-            let name = object.map(|o| o.name.as_str());
-            load_ue45_content_animations(&lp, name, root, skeleton, None, UE45_AUTO_ANIMATIONS).0
-        }
-        None => Vec::new(),
-    };
+    use unrealizer_core::convert::character::open_relative_content_package;
+    let mut anims = loose_ue45_anims(content_root, |root, skeleton| {
+        content_animations(&lp, object, root, skeleton)
+    });
     load_ue45_loaded_animated(
         &lp,
         object,
@@ -2660,7 +2706,7 @@ pub(crate) fn missing_material_packages(
     let Ok((pkg, _)) = Package::open(path) else {
         return (None, Vec::new());
     };
-    let game = unrealizer_core::games::game_for_package_version(pkg.header.version);
+    let game = unrealizer_core::games::package_game(path);
     let found: Vec<String> = imported_texture_packages(path, &pkg)
         .iter()
         .filter_map(|p| p.file_stem())
@@ -2802,6 +2848,11 @@ fn append_mesh(
         dst.vertices.push(v);
     }
     dst.indices.extend(src.indices.iter().map(|i| i + base));
+    if xf.determinant() < 0.0 {
+        for tri in dst.indices[first as usize..].as_chunks_mut::<3>().0 {
+            tri.swap(1, 2);
+        }
+    }
     if src.sections.is_empty() {
         dst.sections.push(unrealizer_core::ir::IrMeshSection {
             material_index: 0,
@@ -2991,6 +3042,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 emissive_map: m
                     .emissive_texture()
                     .and_then(|t| image_of(t.texture().source().index())),
+                single_sided: !m.double_sided(),
                 ..Default::default()
             };
             ViewMaterial {
@@ -3032,7 +3084,9 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        world.insert(node.index(), m);
+        if world.insert(node.index(), m).is_some() {
+            bail!("glTF node hierarchy is cyclic or shared");
+        }
         for child in node.children() {
             parent_of.insert(child.index(), node.index());
             stack.push((child, m));
@@ -3067,52 +3121,133 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         morph_target_count: 0,
         skin: None,
     };
-    let primary_skin = doc.skins().next();
-    let primary_skin_idx = primary_skin.as_ref().map(|s| s.index());
-    let joint_slot: HashMap<usize, usize> = primary_skin
-        .as_ref()
-        .map(|s| {
-            s.joints()
-                .enumerate()
-                .map(|(i, j)| (j.index(), i))
-                .collect()
-        })
-        .unwrap_or_default();
-    let joint_count = joint_slot.len();
+    let nodes: Vec<_> = doc.nodes().collect();
+    // The skins drawn in this scene.
+    let mut skins: Vec<gltf::Skin> = Vec::new();
+    for node in &nodes {
+        if !world.contains_key(&node.index()) || node.mesh().is_none() {
+            continue;
+        }
+        if let Some(skin) = node.skin() {
+            if !skins.iter().any(|s| s.index() == skin.index()) {
+                skins.push(skin);
+            }
+        }
+    }
+    if skins.is_empty() {
+        skins.extend(doc.skins().next());
+    }
+    let all_joints: HashSet<usize> = skins
+        .iter()
+        .flat_map(|s| s.joints().map(|j| j.index()))
+        .collect();
+    let is_top = |mut i: usize| loop {
+        let Some(&p) = parent_of.get(&i) else {
+            break true;
+        };
+        if all_joints.contains(&p) {
+            break false;
+        }
+        i = p;
+    };
+    let above = |i: usize| {
+        parent_of
+            .get(&i)
+            .and_then(|p| world.get(p))
+            .copied()
+            .unwrap_or(Mat4::IDENTITY)
+    };
     // Joints inherit the transform of their non-joint ancestors (an armature
     // object's tilt, or Unrealizer's UE2 RotOrigin tilt on the mesh node);
     // glTF draws the skinned mesh with it, so the bind pose takes it too.
-    let skin_root = primary_skin
-        .as_ref()
-        .and_then(|s| {
-            s.joints().find(|j| {
-                !parent_of
-                    .get(&j.index())
-                    .is_some_and(|p| joint_slot.contains_key(p))
-            })
+    let roots: Vec<Mat4> = skins
+        .iter()
+        .map(|s| {
+            let top = s.joints().map(|j| j.index()).find(|&j| is_top(j));
+            top.map_or(Mat4::IDENTITY, above)
         })
-        .and_then(|j| parent_of.get(&j.index()))
-        .and_then(|p| world.get(p).copied())
-        .unwrap_or(Mat4::IDENTITY);
+        .collect();
+    let first_root = roots.first().copied().unwrap_or(Mat4::IDENTITY);
+    let shared_root = all_joints
+        .iter()
+        .all(|&j| !is_top(j) || above(j).abs_diff_eq(first_root, 1e-4));
+    // Rigs placed differently keep their armatures as bones instead.
+    let skin_root = if shared_root {
+        first_root
+    } else {
+        Mat4::IDENTITY
+    };
 
+    // Per skin: the bone of each of its joints, and its armature transform.
+    let mut skin_slots: HashMap<usize, (Vec<usize>, Mat4)> = HashMap::new();
+    let mut joints: Vec<gltf::Node> = Vec::new();
+    let mut inverse_bind: Vec<Mat4> = Vec::new();
+    let mut joint_slot: HashMap<usize, usize> = HashMap::new();
+    for (skin, &root) in skins.iter().zip(&roots) {
+        let reader = skin.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
+        let mut matrices: Vec<Mat4> = reader
+            .read_inverse_bind_matrices()
+            .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_default();
+        matrices.resize(skin.joints().count(), Mat4::IDENTITY);
+        let rebase = if shared_root {
+            Mat4::IDENTITY
+        } else {
+            root.inverse()
+        };
+        let start = joints.len();
+        let mut slots = Vec::new();
+        for (joint, matrix) in skin.joints().zip(matrices) {
+            let matrix = matrix * rebase;
+            // Skins of one armature (body, head) share its bones.
+            let shared = joint_slot
+                .get(&joint.index())
+                .copied()
+                .filter(|&s| s < start && inverse_bind[s].abs_diff_eq(matrix, 1e-5));
+            slots.push(shared.unwrap_or_else(|| {
+                joint_slot.insert(joint.index(), joints.len());
+                joints.push(joint);
+                inverse_bind.push(matrix);
+                joints.len() - 1
+            }));
+        }
+        skin_slots.insert(skin.index(), (slots, root));
+    }
+    // Keep helpers between joints in the animated hierarchy.
+    for slot in 0..joints.len() {
+        let mut helpers = Vec::new();
+        let mut ancestor = parent_of.get(&joints[slot].index());
+        while let Some(&idx) = ancestor {
+            if joint_slot.contains_key(&idx) {
+                break;
+            }
+            helpers.push(idx);
+            ancestor = parent_of.get(&idx);
+        }
+        if ancestor.is_none() && shared_root {
+            continue;
+        }
+        for idx in helpers {
+            joint_slot.insert(idx, joints.len());
+            joints.push(nodes[idx].clone());
+            inverse_bind.push(Mat4::IDENTITY);
+        }
+    }
+    let joint_count = joints.len();
     let mut needs_default_material = false;
-    let mut computed_normals = false;
-    let mut vertex_sets: HashMap<(usize, Option<usize>), (u32, u32)> = HashMap::new();
+    let mut generated_normals = Vec::new();
+    let mut vertex_sets = HashMap::new();
     let mut vertex_influences: Vec<Vec<(usize, f32)>> = Vec::new();
 
-    for node in doc.nodes() {
-        let Some(mesh) = node.mesh() else { continue };
-        // Skinned meshes are drawn in bind pose: the mesh's own space placed
-        // by the joints' non-joint ancestors; rigid meshes take the node
-        // transform.
-        let xf = if node
-            .skin()
-            .is_some_and(|s| Some(s.index()) == primary_skin_idx)
-        {
-            skin_root
-        } else {
-            world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY)
+    for node in &nodes {
+        let Some(&node_world) = world.get(&node.index()) else {
+            continue;
         };
+        let Some(mesh) = node.mesh() else { continue };
+        let skin = node.skin().and_then(|s| skin_slots.get(&s.index()));
+        // Skinned meshes are drawn in bind pose, placed by the armature;
+        // rigid meshes take the node transform.
+        let xf = skin.map_or(node_world, |&(_, root)| root);
         let nxf = xf.inverse().transpose();
         for prim in mesh.primitives() {
             if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -3121,9 +3256,22 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let reader = prim.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
             // Primitives often share one vertex set (the Unrealizer exporter
             // writes one per mesh); upload each set once per node.
+            use gltf::Semantic;
+            let uv_set = prim
+                .material()
+                .pbr_metallic_roughness()
+                .base_color_texture()
+                .map_or(0, |t| t.tex_coord());
+            let accessor = |semantic| prim.get(&semantic).map(|a| a.index());
+            let normal = accessor(Semantic::Normals);
             let key = (
                 node.index(),
-                prim.get(&gltf::Semantic::Positions).map(|a| a.index()),
+                accessor(Semantic::Positions),
+                normal,
+                uv_set,
+                accessor(Semantic::TexCoords(uv_set)),
+                accessor(Semantic::Joints(0)),
+                accessor(Semantic::Weights(0)),
             );
             let base = match vertex_sets.get(&key) {
                 Some(&(base, _)) => base,
@@ -3145,20 +3293,18 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                             [n.x, n.z, n.y]
                         })),
                         None => {
-                            computed_normals = true;
-                            out.normals
-                                .extend(std::iter::repeat_n([0.0, 0.0, 1.0], count));
+                            generated_normals.push(out.normals.len()..out.normals.len() + count);
+                            out.normals.extend(std::iter::repeat_n([0.0; 3], count));
                         }
                     }
-                    match reader.read_tex_coords(0) {
+                    if out.normals.len() != out.positions.len() {
+                        bail!("glTF normal count differs from position count");
+                    }
+                    match reader.read_tex_coords(uv_set) {
                         Some(uv) => out.uvs.extend(uv.into_f32()),
                         None => out.uvs.extend(std::iter::repeat_n([0.0, 0.0], count)),
                     }
-                    if node
-                        .skin()
-                        .is_some_and(|s| Some(s.index()) == primary_skin_idx)
-                        && joint_count > 0
-                    {
+                    if let Some((slots, _)) = skin {
                         let joints_it = reader.read_joints(0).map(|j| j.into_u16());
                         let weights_it = reader.read_weights(0).map(|w| w.into_f32());
                         if let (Some(ji), Some(wi)) = (joints_it, weights_it) {
@@ -3166,8 +3312,8 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                                 let pairs: Vec<(usize, f32)> = js
                                     .into_iter()
                                     .zip(ws)
-                                    .filter(|&(j, w)| w > 0.0 && (j as usize) < joint_count)
-                                    .map(|(j, w)| (j as usize, w))
+                                    .filter(|&(j, w)| w > 0.0 && (j as usize) < slots.len())
+                                    .map(|(j, w)| (slots[j as usize], w))
                                     .collect();
                                 vertex_influences.push(pairs);
                             }
@@ -3183,8 +3329,32 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let count = vertex_sets[&key].1;
             let first_index = out.indices.len() as u32;
             match reader.read_indices() {
-                Some(idx) => out.indices.extend(idx.into_u32().map(|i| i + base)),
+                Some(idx) => {
+                    for i in idx.into_u32() {
+                        if i >= count {
+                            bail!("glTF triangle index out of bounds");
+                        }
+                        out.indices.push(i + base);
+                    }
+                }
                 None => out.indices.extend((0..count).map(|i| i + base)),
+            }
+            // A mirrored node turns its triangles inside out.
+            if xf.determinant() < 0.0 {
+                for tri in out.indices[first_index as usize..].as_chunks_mut::<3>().0 {
+                    tri.swap(1, 2);
+                }
+            }
+            if normal.is_none() {
+                // Swapping Y and Z reversed the winding, hence c before b.
+                for tri in out.indices[first_index as usize..].as_chunks::<3>().0 {
+                    let [a, b, c] = tri.map(|i| Vec3::from(out.positions[i as usize]));
+                    let face = (c - a).cross(b - a);
+                    for &i in tri {
+                        let n = &mut out.normals[i as usize];
+                        *n = (Vec3::from(*n) + face).to_array();
+                    }
+                }
             }
             let material = prim.material().index().unwrap_or_else(|| {
                 needs_default_material = true;
@@ -3198,21 +3368,23 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         }
     }
     if needs_default_material {
-        out.materials
-            .push(ViewMaterial::untextured("Default", default_material));
+        let mut material = ViewMaterial::untextured("Default", default_material);
+        material.surface.single_sided = true;
+        out.materials.push(material);
     }
     if out.positions.is_empty() {
         bail!("glTF has no triangle meshes");
     }
-    if computed_normals {
-        out.normals.clear(); // force a rebuild for the whole mesh
-        out.repair_normals();
+    for range in generated_normals {
+        for n in &mut out.normals[range] {
+            *n = Vec3::from(*n).normalize_or(Vec3::Z).to_array();
+        }
     }
 
-    if let Some(skin) = primary_skin {
+    if joint_count > 0 {
         let mut parents = Vec::with_capacity(joint_count);
         let mut bind_local = Vec::with_capacity(joint_count);
-        for j in skin.joints() {
+        for j in &joints {
             let parent = parent_of
                 .get(&j.index())
                 .and_then(|p| joint_slot.get(p).copied());
@@ -3226,13 +3398,6 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let (t, r, s) = j.transform().decomposed();
             bind_local.push((Vec3::from(t), safe_quat(r), Vec3::from(s)));
         }
-        let sreader = skin.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
-        let mut inverse_bind: Vec<Mat4> = sreader
-            .read_inverse_bind_matrices()
-            .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
-            .unwrap_or_else(|| vec![Mat4::IDENTITY; joint_count]);
-        inverse_bind.resize(joint_count, Mat4::IDENTITY);
-
         let mut anims = Vec::new();
         for (ai, anim) in doc.animations().enumerate() {
             let name = anim
@@ -3262,16 +3427,10 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 let entry = tracks[bone].get_or_insert_with(Default::default);
                 match outputs {
                     gltf::animation::util::ReadOutputs::Rotations(r) => {
-                        let raw: Vec<[f32; 4]> = r.into_f32().collect();
-                        let mut rots: Vec<glam::Quat> = if is_cubic {
-                            raw.as_chunks::<3>()
-                                .0
-                                .iter()
-                                .map(|c| safe_quat(c[1]))
-                                .collect()
-                        } else {
-                            raw.into_iter().map(safe_quat).collect()
-                        };
+                        let mut rots: Vec<_> = gltf_keys(&mut times, r.into_f32(), is_cubic)
+                            .into_iter()
+                            .map(safe_quat)
+                            .collect();
                         let n = times.len().min(rots.len());
                         times.truncate(n);
                         rots.truncate(n);
@@ -3283,16 +3442,10 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                         }
                     }
                     gltf::animation::util::ReadOutputs::Translations(t) => {
-                        let raw: Vec<[f32; 3]> = t.collect();
-                        let mut trans: Vec<Vec3> = if is_cubic {
-                            raw.as_chunks::<3>()
-                                .0
-                                .iter()
-                                .map(|c| Vec3::from(c[1]))
-                                .collect()
-                        } else {
-                            raw.into_iter().map(Vec3::from).collect()
-                        };
+                        let mut trans: Vec<_> = gltf_keys(&mut times, t, is_cubic)
+                            .into_iter()
+                            .map(Vec3::from)
+                            .collect();
                         let n = times.len().min(trans.len());
                         times.truncate(n);
                         trans.truncate(n);
@@ -3304,10 +3457,8 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                         }
                     }
                     gltf::animation::util::ReadOutputs::Scales(values) => {
-                        // Cubic keys store an in-tangent, value and out-tangent.
-                        let scales: Vec<Vec3> = values
-                            .skip(usize::from(is_cubic))
-                            .step_by(if is_cubic { 3 } else { 1 })
+                        let scales: Vec<Vec3> = gltf_keys(&mut times, values, is_cubic)
+                            .into_iter()
                             .take(times.len())
                             .map(|[x, y, z]| Vec3::new(x, z, y))
                             .collect();
@@ -3323,6 +3474,12 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 }
             }
             if any {
+                for (slot, node) in joints.iter().enumerate() {
+                    let source = joint_slot[&node.index()];
+                    if slot != source {
+                        tracks[slot] = tracks[source].clone();
+                    }
+                }
                 anims.push(crate::anim::ViewAnimation::from_raw_tracks(name, tracks));
             }
         }
@@ -3341,6 +3498,41 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
     Ok(out)
 }
 
+// Viewer tracks interpolate linearly. Sample each cubic Hermite segment
+// before converting axes or normalizing quaternion values.
+fn gltf_keys<const N: usize>(
+    times: &mut Vec<f32>,
+    values: impl Iterator<Item = [f32; N]>,
+    cubic: bool,
+) -> Vec<[f32; N]> {
+    if !cubic {
+        return values.take(times.len()).collect();
+    }
+    let raw: Vec<_> = values.collect();
+    let keys = raw.as_chunks::<3>().0;
+    let mut out = Vec::new();
+    let input = std::mem::take(times);
+    for (i, (&time, key)) in input.iter().zip(keys).enumerate() {
+        times.push(time);
+        out.push(key[1]);
+        let (Some(next), Some(end)) = (keys.get(i + 1), input.get(i + 1)) else {
+            break;
+        };
+        let dt = end - time;
+        for step in 1..8 {
+            let u = step as f32 / 8.0;
+            let v = 1.0 - u;
+            times.push(time + u * dt);
+            out.push(std::array::from_fn(|c| {
+                v * v * (1.0 + 2.0 * u) * key[1][c]
+                    + u * u * (1.0 + 2.0 * v) * next[1][c]
+                    + dt * u * v * (v * key[2][c] - u * next[0][c])
+            }));
+        }
+    }
+    out
+}
+
 fn safe_quat(q: [f32; 4]) -> glam::Quat {
     if q.iter().all(|v| v.is_finite()) {
         let quat = glam::Quat::from_array(q);
@@ -3354,6 +3546,29 @@ fn safe_quat(q: [f32; 4]) -> glam::Quat {
 fn gltf_image_rgba(img: gltf::image::Data, name: String) -> Option<ViewImage> {
     use gltf::image::Format;
     let pixels = match img.format {
+        Format::R16 | Format::R16G16 | Format::R16G16B16 | Format::R16G16B16A16 => {
+            let format = match img.format {
+                Format::R16 => Format::R8,
+                Format::R16G16 => Format::R8G8,
+                Format::R16G16B16 => Format::R8G8B8,
+                _ => Format::R8G8B8A8,
+            };
+            let pixels = img
+                .pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| (u16::from_ne_bytes(p) >> 8) as u8)
+                .collect();
+            return gltf_image_rgba(
+                gltf::image::Data {
+                    format,
+                    pixels,
+                    ..img
+                },
+                name,
+            );
+        }
         Format::R8G8B8A8 => img.pixels,
         Format::R8G8B8 => img
             .pixels
@@ -3386,6 +3601,102 @@ mod tests {
 
     fn asset(rel: &str) -> Option<PathBuf> {
         unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
+    }
+
+    #[test]
+    fn a23_loose_ue45_resolves_clips_for_the_mesh_skeleton() {
+        use unrealizer_core::ir::{IrAnimSequence, IrBone, IrSkeletalMesh};
+        let mut mesh = IrSkeletalMesh::new("Hero");
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+        let mut resolve = loose_ue45_anims(Some(Path::new("Content")), |root, sk| {
+            assert_eq!(root, Path::new("Content"));
+            assert_eq!(sk.bones[0].name, "root");
+            vec![IrAnimSequence::new("Walk")]
+        });
+        let character = ue45_character(mesh, Some(&mut resolve));
+        let view = from_character(&character, AssetKind::Character, String::new(), &[]);
+        assert_eq!(view.animation_names, ["Walk"]);
+    }
+
+    #[test]
+    fn a23_ecamesh_takes_priority_over_media() {
+        assert_eq!(
+            ["Texture", "ecaMesh", "Texture"]
+                .into_iter()
+                .find(|c| is_mesh_or_map_class(c)),
+            Some("ecaMesh")
+        );
+    }
+
+    #[test]
+    fn a23_linear_maps_reach_the_ps2_decoder() {
+        let dir = std::env::temp_dir().join(format!("linear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("truncated.lin");
+        std::fs::write(&path, 0x1611_fce0u32.to_le_bytes()).unwrap();
+        let err = load_asset(&path, None).err().unwrap();
+        assert_eq!(err.to_string(), "failed to load PS2 linear-load map");
+        assert_eq!(err.to_string(), load(&path, None).unwrap_err().to_string());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a23_mirrored_placements_keep_winding() {
+        use unrealizer_core::ir::{IrSkeletalMesh, IrVertex};
+        let mut src = IrSkeletalMesh::new("tri");
+        src.vertices = [Vec3::ZERO, Vec3::X, Vec3::Y]
+            .map(|p| IrVertex::new(p.to_array(), [0.; 2]))
+            .into();
+        src.indices = vec![0, 1, 2];
+        let mut dst = IrSkeletalMesh::new("map");
+        append_mesh(&mut dst, &src, Mat4::IDENTITY);
+        append_mesh(&mut dst, &src, Mat4::from_scale(Vec3::new(-1., 1., 1.)));
+        assert_eq!(dst.indices, [0, 1, 2, 3, 5, 4]);
+    }
+
+    fn pixel(rgba: [u8; 4]) -> unrealizer_core::ir::IrTexture {
+        let mut tex = unrealizer_core::ir::IrTexture::new("T_Wall");
+        tex.push_mip(unrealizer_core::ir::IrTextureMip::new(1, 1, rgba.to_vec()).unwrap())
+            .unwrap();
+        tex
+    }
+
+    #[test]
+    fn a23_map_slots_distinguish_images_and_surface_settings() {
+        let mut mat = unrealizer_core::ir::material::IrMaterial::new("M_Wall");
+        let red = pixel([255, 0, 0, 255]);
+        let blue = pixel([0, 0, 255, 255]);
+        let (mut dedup, mut mats, mut texs) = Default::default();
+        let mut slot = |mat: &unrealizer_core::ir::material::IrMaterial, tex: &_| {
+            map_slot(
+                &mut dedup,
+                &mut mats,
+                &mut texs,
+                mat.clone(),
+                Some(Clone::clone(tex)),
+            )
+        };
+        assert_eq!(slot(&mat, &red), 0);
+        assert_eq!(slot(&mat, &red), 0);
+        assert_eq!(slot(&mat, &blue), 1);
+        mat.metallic = 0.42;
+        assert_eq!(slot(&mat, &red), 2);
+    }
+
+    #[test]
+    fn a23_ue3_slot_keeps_normal_and_glow() {
+        let res = unrealizer_core::convert::map::ResolvedUe3Material {
+            material: unrealizer_core::ir::material::IrMaterial::new("Wall"),
+            diffuse: Some(pixel([1, 2, 3, 255])),
+            normal: Some(pixel([128, 80, 250, 255])),
+            emissive: Some(pixel([30, 40, 50, 255])),
+            tex_label: None,
+            summary: String::new(),
+        };
+        let mat = ue3_slot_material("Wall", res).material;
+        assert_eq!(mat.texture.unwrap().pixels, [1, 2, 3, 255]);
+        assert_eq!(mat.normal_map.unwrap().pixels[1], 175);
+        assert_eq!(mat.surface.emissive_map.unwrap().pixels, [30, 40, 50, 255]);
     }
 
     #[test]
@@ -3455,6 +3766,280 @@ mod tests {
         let err = list_archive(&tmp).unwrap_err();
         let _ = std::fs::remove_file(&tmp);
         assert!(!err.to_string().is_empty());
+    }
+
+    use serde_json::{json, Value};
+
+    // One triangle, with optional attributes and animation keys.
+    fn triangle() -> Value {
+        json!({
+            "nodes": [{"mesh":0}], "scenes":[{"nodes":[0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+        })
+    }
+
+    fn import_fixture(mut doc: Value) -> anyhow::Result<ViewMesh> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gltf-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let mut bin = Vec::new();
+        let mut views = vec![];
+        let mut accessors = vec![];
+        let mut push = |kind: &str, count: usize, bytes: Vec<u8>, component: u32| {
+            accessors.push(json!({"bufferView":views.len(),"componentType":component,"type":kind,"count":count}));
+            views.push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":bytes.len()}));
+            bin.extend(bytes);
+        };
+        let floats = |data: &[f32]| data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        push(
+            "VEC3",
+            3,
+            floats(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]),
+            5126,
+        );
+        push("VEC3", 3, floats(&[1., 0., 0.].repeat(3)), 5126);
+        push("VEC2", 3, floats(&[0., 0., 1., 0., 0., 1.]), 5126);
+        push("VEC4", 3, vec![0; 12], 5121);
+        push("VEC4", 3, floats(&[1., 0., 0., 0.].repeat(3)), 5126);
+        push("SCALAR", 2, floats(&[0., 1.]), 5126);
+        push("VEC3", 2, floats(&[0., 0., 0., 2., 0., 0.]), 5126);
+        let mut cubic = [0.; 18];
+        cubic[6] = 4.;
+        push("VEC3", 6, floats(&cubic), 5126);
+        accessors[0]["min"] = json!([0, 0, 0]);
+        accessors[0]["max"] = json!([1, 1, 0]);
+        doc["asset"] = json!({"version":"2.0"});
+        doc["buffers"] = json!([{"uri":"mesh.bin","byteLength":bin.len()}]);
+        doc["bufferViews"] = views.into();
+        doc["accessors"] = accessors.into();
+        std::fs::write(dir.join("mesh.bin"), bin)?;
+        std::fs::write(dir.join("scene.gltf"), doc.to_string())?;
+        if doc.get("images").is_some() {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])).save(dir.join("base.png"))?;
+        }
+        let result = load_gltf(&dir.join("scene.gltf"));
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn a23_gltf_rejects_cycles() {
+        for nodes in [
+            json!([{"children":[0]}]),
+            json!([{"children":[1]},{"children":[0]}]),
+        ] {
+            let mut doc = triangle();
+            doc["nodes"] = nodes;
+            assert!(import_fixture(doc)
+                .unwrap_err()
+                .to_string()
+                .contains("cyclic"));
+        }
+    }
+
+    #[test]
+    fn a23_gltf_only_loads_the_selected_scene() {
+        let mut doc = triangle();
+        doc["nodes"] = json!([{"mesh":0},{"mesh":0,"translation":[2,0,0]}]);
+        doc["scenes"] = json!([{"nodes":[0]},{"nodes":[1]}]);
+        doc["scene"] = json!(1);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.positions[0], [200., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_keeps_distinct_vertex_attributes() {
+        let mut doc = triangle();
+        doc["meshes"][0]["primitives"] = json!([
+            {"attributes":{"POSITION":0}}, {"attributes":{"POSITION":0,"TEXCOORD_0":2}},
+            {"attributes":{"POSITION":0,"TEXCOORD_0":2}}
+        ]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2, 3, 4, 5, 3, 4, 5]);
+        assert_eq!(mesh.uvs[1], [0., 0.]);
+        assert_eq!(mesh.uvs[4], [1., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_uses_base_color_uv_set() {
+        let mut doc = triangle();
+        doc["images"] = json!([{"uri":"base.png"}]);
+        doc["textures"] = json!([{"source":0}]);
+        doc["materials"] =
+            json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}}]);
+        doc["meshes"][0]["primitives"] =
+            json!([{"attributes":{"POSITION":0,"TEXCOORD_1":2},"material":0}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+    }
+
+    #[test]
+    fn a23_gltf_generates_only_missing_normals() {
+        let mut doc = triangle();
+        doc["nodes"] = json!([{"mesh":0},{"mesh":0,"scale":[-1,1,1]}]);
+        doc["scenes"] = json!([{"nodes":[0,1]}]);
+        doc["meshes"][0]["primitives"] = json!([
+            {"attributes":{"POSITION":0,"NORMAL":1}}, {"attributes":{"POSITION":0}}
+        ]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.normals[0], Vec3::X.to_array());
+        assert_eq!(mesh.normals[3], Vec3::Y.to_array());
+        assert_eq!(mesh.normals[6], Vec3::NEG_X.to_array());
+        assert_eq!(mesh.normals[9], Vec3::Y.to_array());
+        // The mirrored node's triangles stay wound like the others.
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| Vec3::from(mesh.positions[i as usize]));
+            assert!((c - a).cross(b - a).y > 0.0);
+        }
+    }
+
+    #[test]
+    fn a23_gltf_preserves_material_sidedness() {
+        let mut doc = triangle();
+        doc["materials"] = json!([{"doubleSided":false},{"doubleSided":true}]);
+        doc["meshes"][0]["primitives"] = json!([
+            {"attributes":{"POSITION":0},"material":0},
+            {"attributes":{"POSITION":0},"material":1},
+            {"attributes":{"POSITION":0}}
+        ]);
+        let mut scene = crate::Scene::default();
+        scene.set_single(import_fixture(doc).unwrap());
+        let dir = std::env::temp_dir().join(format!("sided-{}", std::process::id()));
+        let saved = crate::export::export_scene_gltf(&scene, &dir, None).unwrap();
+        let result: Value =
+            serde_json::from_slice(&std::fs::read(saved.gltf_path).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let materials = &result["materials"];
+        assert_eq!(materials[0]["doubleSided"], false);
+        assert_eq!(materials[1]["doubleSided"], true);
+        assert_eq!(materials[2]["doubleSided"], false);
+    }
+
+    #[test]
+    fn a23_gltf_converts_16_bit_samples() {
+        use gltf::image::{Data, Format::*};
+        for (format, channels, expected) in [
+            (R16, 1, [255, 255, 255, 255]),
+            (R16G16, 2, [255, 255, 255, 128]),
+            (R16G16B16, 3, [255, 128, 0, 255]),
+            (R16G16B16A16, 4, [255, 128, 0, 64]),
+        ] {
+            let pixels = [65535u16, 32768, 0, 16384]
+                .into_iter()
+                .take(channels)
+                .flat_map(u16::to_ne_bytes)
+                .collect();
+            let data = Data {
+                pixels,
+                format,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                gltf_image_rgba(data, "image".into()).unwrap().pixels,
+                expected
+            );
+        }
+    }
+
+    fn rigged_triangle() -> Value {
+        let mut doc = triangle();
+        doc["meshes"][0]["primitives"][0]["attributes"] =
+            json!({"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4});
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{}]);
+        doc["scenes"] = json!([{"nodes":[0,1]}]);
+        doc["skins"] = json!([{"joints":[1]}]);
+        doc["animations"] = json!([{"samplers":[{"input":5,"output":6}],
+            "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]);
+        doc
+    }
+
+    fn posed(mesh: &ViewMesh, time: f32) -> crate::anim::Pose {
+        let skin = mesh.skin.as_ref().unwrap();
+        skin.pose(&skin.animations[0], time, &mesh.positions, &mesh.normals)
+    }
+
+    #[test]
+    fn a23_gltf_poses_each_skin_independently() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{},{"mesh":0,"skin":1},{}]);
+        doc["scenes"] = json!([{"nodes":[0,1,2,3]}]);
+        doc["skins"] = json!([{"joints":[1]},{"joints":[3]}]);
+        doc["animations"][0]["channels"][0]["target"]["node"] = json!(3);
+        let mesh = import_fixture(doc).unwrap();
+        let pose = posed(&mesh, 1.);
+        assert_eq!(pose.positions[0], [0.; 3]);
+        assert_eq!(pose.positions[3], [200., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_skins_of_one_armature_share_bones() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{},{"mesh":0,"skin":1}]);
+        doc["scenes"] = json!([{"nodes":[0,1,2]}]);
+        doc["skins"] = json!([{"joints":[1]},{"joints":[1]}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.bones.len(), 1);
+        let pose = posed(&mesh, 1.);
+        assert_eq!(pose.positions[0], [200., 0., 0.]);
+        assert_eq!(pose.positions[3], [200., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_places_rigs_under_their_own_armatures() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{},{"mesh":0,"skin":1},
+            {"translation":[0,0,3],"children":[4]},{}]);
+        doc["scenes"] = json!([{"nodes":[0,1,2,3]}]);
+        doc["skins"] = json!([{"joints":[1]},{"joints":[4]}]);
+        let mesh = import_fixture(doc).unwrap();
+        let pose = posed(&mesh, 0.);
+        assert_eq!(mesh.positions[3], [0., 300., 0.]);
+        assert_eq!(pose.positions[0], [0.; 3]);
+        assert_eq!(pose.positions[3], [0., 300., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_keeps_helpers_between_joints() {
+        let mut doc = rigged_triangle();
+        doc["nodes"] = json!([{"mesh":0,"skin":0},{"children":[2]},
+            {"translation":[1,0,0],"children":[3]},{}]);
+        doc["skins"] = json!([{"joints":[3,1]}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.bones[0].parent, Some(2));
+        assert_eq!(posed(&mesh, 1.).positions[0], [300., 0., 0.]);
+    }
+
+    #[test]
+    fn a23_gltf_default_pose_survives_reset() {
+        let mut doc = rigged_triangle();
+        doc["nodes"][1] = json!({"translation":[1,0,0]});
+        doc["animations"] = json!([]);
+        let mut scene = crate::Scene::default();
+        scene.set_single(import_fixture(doc).unwrap());
+        for _ in 0..2 {
+            let model = &scene.models()[0];
+            let pose = model.pose.as_ref().unwrap();
+            assert_eq!(model.mesh.positions[0], [0.; 3]);
+            assert_eq!(pose.positions[0], [100., 0., 0.]);
+            assert_eq!(pose.bones[0], Vec3::X * 100.);
+            scene.set_pose(0, None);
+        }
+    }
+
+    #[test]
+    fn a23_gltf_samples_cubic_tangents() {
+        let mut doc = rigged_triangle();
+        doc["animations"][0]["samplers"][0] =
+            json!({"input":5,"output":7,"interpolation":"CUBICSPLINE"});
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(posed(&mesh, 0.5).positions[0], [50., 0., 0.]);
     }
 
     #[test]

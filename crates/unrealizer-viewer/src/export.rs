@@ -88,7 +88,7 @@ fn view_material_to_ir(
         1.0,
     ];
     ir.emissive_map = emissive.as_ref().map(|t| t.name.clone());
-    ir.two_sided = !mat.one_sided;
+    ir.two_sided = !(mat.one_sided || mat.surface.single_sided);
     ir.alpha_cutoff = mat.alpha_cutoff;
     ir.unlit = mat.unlit;
     ir
@@ -297,13 +297,57 @@ pub fn export_scene_gltf(
     })
 }
 
-fn export_loaded_asset(loaded: LoadedAsset, exports_root: &Path) -> anyhow::Result<Saved> {
+pub(crate) fn reserve_export_folder(root: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let mut n = 0;
+    loop {
+        let path = root.join(if n == 0 {
+            stem.to_owned()
+        } else {
+            format!("{stem}_{n}")
+        });
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_media(
+    root: &Path,
+    used: &mut HashSet<String>,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    loop {
+        let path = root.join(unique_file_name(used, stem, ext));
+        match std::fs::File::create_new(&path) {
+            Ok(file) => drop(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+        }
+        if let Err(e) = unrealizer_core::files::write_atomic(&path, bytes) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e).with_context(|| format!("write {}", path.display()));
+        }
+        return Ok(path);
+    }
+}
+
+fn export_loaded_asset(
+    loaded: LoadedAsset,
+    exports_root: &Path,
+    used: &mut HashSet<String>,
+) -> anyhow::Result<Saved> {
     match loaded {
         LoadedAsset::Mesh(mesh) => {
             let stem = sanitize_file_stem(&mesh.name, "model");
             let mut scene = Scene::default();
             scene.set_single(mesh);
-            let dest_dir = exports_root.join(&stem);
+            let dest_dir = reserve_export_folder(exports_root, &stem)?;
             let summary = export_scene_gltf(&scene, &dest_dir, Some(&stem))?;
             Ok(Saved::new(
                 format!(
@@ -323,13 +367,11 @@ fn export_loaded_asset(loaded: LoadedAsset, exports_root: &Path) -> anyhow::Resu
                 .first()
                 .ok_or_else(|| anyhow!("texture {} has no decoded mips", tex.name))?;
             let stem = sanitize_file_stem(&tex.name, "texture");
-            std::fs::create_dir_all(exports_root)
-                .with_context(|| format!("create exports folder {}", exports_root.display()))?;
-            let dest = exports_root.join(format!("{stem}.png"));
             let buf = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
                 .ok_or_else(|| anyhow!("invalid RGBA buffer for {}", tex.name))?;
-            buf.save(&dest)
-                .with_context(|| format!("write {}", dest.display()))?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            buf.write_to(&mut png, image::ImageFormat::Png)?;
+            let dest = write_media(exports_root, used, &stem, "png", png.get_ref())?;
             Ok(
                 Saved::new(format!("Exported {} to {}", tex.name, dest.display()), dest)
                     .next(NEXT_TEXTURE),
@@ -342,11 +384,7 @@ fn export_loaded_asset(loaded: LoadedAsset, exports_root: &Path) -> anyhow::Resu
             } else {
                 audio.extension.as_str()
             };
-            std::fs::create_dir_all(exports_root)
-                .with_context(|| format!("create exports folder {}", exports_root.display()))?;
-            let dest = exports_root.join(format!("{stem}.{ext}"));
-            std::fs::write(&dest, &audio.bytes)
-                .with_context(|| format!("write {}", dest.display()))?;
+            let dest = write_media(exports_root, used, &stem, ext, &audio.bytes)?;
             Ok(Saved::new(
                 format!("Exported {} to {}", audio.name, dest.display()),
                 dest,
@@ -369,6 +407,48 @@ fn unique_file_name(used: &mut HashSet<String>, stem: &str, ext: &str) -> String
     candidate
 }
 
+fn export_batch(
+    root: &Path,
+    stem: &str,
+    assets: impl IntoIterator<Item = anyhow::Result<LoadedAsset>>,
+) -> anyhow::Result<Saved> {
+    let out_dir = reserve_export_folder(root, stem)?;
+    let mut used = HashSet::new();
+    let (mut textures, mut sounds, mut failed) = (0, 0, 0);
+    for result in assets {
+        let asset = match result {
+            Ok(a @ (LoadedAsset::Texture(_) | LoadedAsset::Audio(_))) => a,
+            Ok(_) => continue,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        let audio = matches!(asset, LoadedAsset::Audio(_));
+        if export_loaded_asset(asset, &out_dir, &mut used).is_err() {
+            failed += 1;
+        } else if audio {
+            sounds += 1;
+        } else {
+            textures += 1;
+        }
+    }
+    let ok = textures + sounds;
+    if ok == 0 {
+        let _ = std::fs::remove_dir(&out_dir); // only when empty
+        bail!("no textures or sounds in {stem} could be exported ({failed} failed)");
+    }
+    let mut text = format!("Exported {ok} asset(s) to {}", out_dir.display());
+    if failed > 0 {
+        text.push_str(&format!(" ({failed} failed)"));
+    }
+    Ok(Saved::new(text, out_dir).next(if sounds > textures {
+        NEXT_SOUND
+    } else {
+        NEXT_TEXTURE
+    }))
+}
+
 /// Quick-export a file, package, single package export, or archive entry into
 /// `exports_root` and return a [`Saved`] summary for the Output Log.
 pub fn quick_export_asset(
@@ -379,20 +459,18 @@ pub fn quick_export_asset(
 ) -> anyhow::Result<Saved> {
     if let Some(entry) = archive_entry {
         let loaded = loaders::load_asset_from_archive(path, entry)?;
-        return export_loaded_asset(loaded, exports_root);
+        return export_loaded_asset(loaded, exports_root, &mut HashSet::new());
     }
     if object.is_some() {
         let loaded = loaders::load_asset(path, object)?;
-        return export_loaded_asset(loaded, exports_root);
+        return export_loaded_asset(loaded, exports_root, &mut HashSet::new());
     }
     if loaders::is_expandable_package(path) {
         if let Ok(listing) = loaders::list_package(path) {
-            let has_mesh_or_map = listing.viewable.iter().any(|e| {
-                matches!(
-                    e.class.to_ascii_lowercase().as_str(),
-                    "skeletalmesh" | "staticmesh" | "lodmesh" | "mesh" | "level"
-                )
-            });
+            let has_mesh_or_map = listing
+                .viewable
+                .iter()
+                .any(|e| loaders::is_mesh_or_map_class(&e.class));
             let media_entries: Vec<&PackageEntry> = listing
                 .viewable
                 .iter()
@@ -410,71 +488,16 @@ pub fn quick_export_asset(
                     .and_then(|s| s.to_str())
                     .map(|s| sanitize_file_stem(s, "package"))
                     .unwrap_or_else(|| "package".to_string());
-                let out_dir = exports_root.join(&pkg_stem);
-                std::fs::create_dir_all(&out_dir)
-                    .with_context(|| format!("create export folder {}", out_dir.display()))?;
-                let mut used = HashSet::new();
-                let mut ok = 0usize;
-                let mut tex_count = 0usize;
-                let mut audio_count = 0usize;
-                for entry in media_entries {
-                    let Ok(loaded) = loaders::load_asset(path, Some(entry)) else {
-                        continue;
-                    };
-                    match loaded {
-                        LoadedAsset::Texture(tex) => {
-                            let Some(img) = tex.mips.first() else {
-                                continue;
-                            };
-                            let Some(buf) = image::RgbaImage::from_raw(
-                                img.width,
-                                img.height,
-                                img.pixels.clone(),
-                            ) else {
-                                continue;
-                            };
-                            let stem = sanitize_file_stem(&tex.name, "texture");
-                            let file = unique_file_name(&mut used, &stem, "png");
-                            if buf.save(out_dir.join(file)).is_ok() {
-                                ok += 1;
-                                tex_count += 1;
-                            }
-                        }
-                        LoadedAsset::Audio(audio) => {
-                            let stem = sanitize_file_stem(&audio.name, "sound");
-                            let ext = if audio.extension.is_empty() {
-                                "bin"
-                            } else {
-                                audio.extension.as_str()
-                            };
-                            let file = unique_file_name(&mut used, &stem, ext);
-                            if std::fs::write(out_dir.join(file), &audio.bytes).is_ok() {
-                                ok += 1;
-                                audio_count += 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if ok == 0 {
-                    bail!("no textures or sounds in {} could be exported", pkg_stem);
-                }
-                let next = if audio_count > tex_count {
-                    NEXT_SOUND
-                } else {
-                    NEXT_TEXTURE
-                };
-                return Ok(Saved::new(
-                    format!("Exported {ok} asset(s) to {}", out_dir.display()),
-                    out_dir,
-                )
-                .next(next));
+                let assets = media_entries
+                    .into_iter()
+                    .map(|entry| loaders::load_asset(path, Some(entry)));
+                return export_batch(exports_root, &pkg_stem, assets);
             }
         }
     }
 
     let loaded = loaders::load_asset(path, None)?;
-    export_loaded_asset(loaded, exports_root)
+    export_loaded_asset(loaded, exports_root, &mut HashSet::new())
 }
 
 #[cfg(test)]
@@ -504,6 +527,94 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn logo() -> LoadedAsset {
+        LoadedAsset::Texture(loaders::ViewTexture {
+            name: "Logo".into(),
+            width: 1,
+            height: 1,
+            source: String::new(),
+            format: "RGBA".into(),
+            mips: vec![ViewImage {
+                name: "Logo".into(),
+                width: 1,
+                height: 1,
+                pixels: vec![255; 4],
+            }],
+            shader_summary: None,
+        })
+    }
+
+    #[test]
+    fn a23_quick_media_preserves_existing_files() {
+        let dir = TempDir::new("media");
+        let bell = LoadedAsset::Audio(loaders::ViewAudio {
+            name: "Bell".into(),
+            source: String::new(),
+            format: "WAV".into(),
+            extension: "wav".into(),
+            bytes: vec![1, 2],
+            sample_rate: None,
+            channels: None,
+            duration_secs: None,
+            waveform: vec![],
+        });
+        for (asset, name, dest) in [
+            (logo(), "Logo.png", "Logo_1.png"),
+            (bell, "Bell.wav", "Bell_1.wav"),
+        ] {
+            let path = dir.0.join(name);
+            std::fs::write(&path, b"edited").unwrap();
+            let saved = export_loaded_asset(asset, &dir.0, &mut HashSet::new()).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"edited");
+            assert_eq!(saved.path, dir.0.join(dest));
+            assert!(saved.path.is_file());
+        }
+    }
+
+    #[test]
+    fn a23_quick_models_get_a_new_folder() {
+        let dir = TempDir::new("model");
+        let old = dir.0.join("TestHero/TestHero.bin");
+        std::fs::create_dir(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"edited").unwrap();
+        let saved = export_loaded_asset(
+            LoadedAsset::Mesh(test_mesh_with_overrides()),
+            &dir.0,
+            &mut HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"edited");
+        assert_eq!(saved.path, dir.0.join("TestHero_1/TestHero.gltf"));
+        assert!(saved.path.is_file());
+    }
+
+    #[test]
+    fn a23_batch_counts_failed_reads_and_writes() {
+        let dir = TempDir::new("batch");
+        std::fs::create_dir(dir.0.join("Media")).unwrap();
+        let LoadedAsset::Texture(mut bad) = logo() else {
+            unreachable!()
+        };
+        bad.mips.clear();
+        let saved = export_batch(
+            &dir.0,
+            "Media",
+            [
+                Ok(logo()),
+                Err(anyhow!("read")),
+                Ok(LoadedAsset::Texture(bad)),
+                Ok(LoadedAsset::Script {
+                    path: "note.uc".into(),
+                    class: None,
+                }),
+            ],
+        )
+        .unwrap();
+        assert!(saved.path.ends_with("Media_1"));
+        assert!(saved.text.contains("1 asset(s)"));
+        assert!(saved.text.ends_with("(2 failed)"));
     }
 
     fn test_mesh_with_overrides() -> ViewMesh {

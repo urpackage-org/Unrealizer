@@ -75,6 +75,9 @@ pub struct Surface {
     /// `reflection_mask` (R, mesh UVs).
     pub reflection: Option<Arc<ViewImage>>,
     pub reflection_mask: Option<Arc<ViewImage>>,
+    /// The imported glTF material was single-sided. Kept for export only:
+    /// hiding back faces on screen would blank maps seen from outside.
+    pub single_sided: bool,
 }
 
 impl Default for Surface {
@@ -87,6 +90,7 @@ impl Default for Surface {
             emissive_map: None,
             reflection: None,
             reflection_mask: None,
+            single_sided: false,
         }
     }
 }
@@ -436,6 +440,23 @@ impl ViewMesh {
         }
     }
 
+    // glTF joint defaults need not match the inverse bind matrices.
+    fn default_pose(&self) -> Option<Arc<Pose>> {
+        if self.kind != AssetKind::Gltf {
+            return None;
+        }
+        let (pose, _) = self
+            .skin
+            .as_ref()?
+            .pose_layers(&[], &self.positions, &self.normals);
+        // Loose enough to ignore the rounding of a rest pose that is the bind.
+        let changed =
+            |(a, b): (&[f32; 3], &[f32; 3])| !Vec3::from(*a).abs_diff_eq(Vec3::from(*b), 1e-2);
+        (pose.positions.iter().zip(&self.positions).any(changed)
+            || pose.normals.iter().zip(&self.normals).any(changed))
+        .then(|| Arc::new(pose))
+    }
+
     /// Replace missing or degenerate normals with smooth area-weighted ones.
     /// Several legacy readers leave the IR default `(0,0,1)` everywhere.
     pub fn repair_normals(&mut self) {
@@ -536,7 +557,7 @@ impl Scene {
     /// Show model `index` in an animated pose (or back in bind pose).
     pub fn set_pose(&mut self, index: usize, pose: Option<Pose>) {
         if let Some(m) = self.models.get_mut(index) {
-            m.pose = pose.map(Arc::new);
+            m.pose = pose.map(Arc::new).or_else(|| m.mesh.default_pose());
             self.pose_revision += 1;
         }
     }
@@ -570,24 +591,16 @@ impl Scene {
 
     /// Add a mesh and return its index.
     pub fn add(&mut self, mesh: ViewMesh, transform: Mat4) -> usize {
-        self.models.push(SceneModel {
-            mesh: Arc::new(mesh),
-            transform,
-            visible: true,
-            pose: None,
-            backdrop: false,
-        });
-        self.revision += 1;
-        self.models.len() - 1
+        self.add_shared(Arc::new(mesh), transform)
     }
 
     /// Add shared scenery that framing ignores (see [`SceneModel::backdrop`]).
     pub fn add_backdrop(&mut self, mesh: Arc<ViewMesh>, transform: Mat4) -> usize {
         self.models.push(SceneModel {
+            pose: mesh.default_pose(),
             mesh,
             transform,
             visible: true,
-            pose: None,
             backdrop: true,
         });
         self.revision += 1;
@@ -597,10 +610,10 @@ impl Scene {
     /// Add a mesh that other models (or the caller) also hold.
     pub fn add_shared(&mut self, mesh: Arc<ViewMesh>, transform: Mat4) -> usize {
         self.models.push(SceneModel {
+            pose: mesh.default_pose(),
             mesh,
             transform,
             visible: true,
-            pose: None,
             backdrop: false,
         });
         self.revision += 1;
@@ -690,7 +703,20 @@ impl Scene {
             .iter()
             .filter(|m| m.visible && !m.backdrop)
             .filter_map(|m| {
-                let (lo, hi) = mesh_bounds(&m.mesh)?;
+                let (lo, hi) = match (&m.pose, &m.mesh.skin) {
+                    // A glTF without clips stands in its rest pose, not its bind.
+                    (Some(pose), Some(skin))
+                        if m.mesh.kind == AssetKind::Gltf && skin.animations.is_empty() =>
+                    {
+                        pose.positions.iter().map(|p| Vec3::from(*p)).fold(
+                            None,
+                            |acc: Option<(Vec3, Vec3)>, p| {
+                                Some(acc.map_or((p, p), |(a, b)| (a.min(p), b.max(p))))
+                            },
+                        )?
+                    }
+                    _ => mesh_bounds(&m.mesh)?,
+                };
                 let corners = (0..8).map(|i| {
                     Vec3::new(
                         if i & 1 == 0 { lo.x } else { hi.x },

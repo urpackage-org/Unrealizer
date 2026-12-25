@@ -34,8 +34,10 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -64,22 +66,47 @@ def run(cmd: list[str], log_path: Path, env: dict | None = None, cwd: Path = ROO
     with open(log_path, "w", encoding="utf-8", errors="replace") as f:
         try:
             p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=full_env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                 start_new_session=bool(timeout) and not WINDOWS)
         except OSError as e:
             f.write(f"could not start: {e}\n")
             return 127
-        start = time.monotonic()
-        assert p.stdout
-        for line in p.stdout:
-            line = ANSI.sub("", line)  # CARGO_TERM_COLOR=always (CI) colours the output
-            f.write(line)
-            if VERBOSE:
-                sys.stdout.write(line)
-            if timeout and time.monotonic() - start > timeout:
-                p.kill()
-                f.write(f"\n[test-all] killed after {timeout}s\n")
-                return 124
-        return p.wait()
+        timed_out = False
+
+        def expire():
+            nonlocal timed_out
+            try:
+                if WINDOWS:
+                    p.kill()
+                else:
+                    os.killpg(p.pid, signal.SIGKILL)  # children may also hold stdout open
+                timed_out = True
+            except ProcessLookupError:
+                pass
+
+        timer = threading.Timer(timeout, expire) if timeout else None
+        if timer:
+            timer.start()
+        try:
+            assert p.stdout
+            with p.stdout:
+                for line in p.stdout:
+                    line = ANSI.sub("", line)  # CARGO_TERM_COLOR=always (CI) colours the output
+                    f.write(line)
+                    if VERBOSE:
+                        sys.stdout.write(line)
+            code = p.wait()
+        except BaseException:
+            expire()  # Ctrl-C does not reach a child in its own session
+            raise
+        finally:
+            if timer:
+                timer.cancel()
+                timer.join()
+        if timed_out:
+            f.write(f"\n[test-all] killed after {timeout}s\n")
+            return 124
+        return code
 
 
 def tail(path: Path, n: int = 30) -> str:
@@ -532,7 +559,7 @@ def cli_inputs(c: Ctx) -> list:
 
 def games_inputs(c: Ctx) -> list:
     return [cli_inputs(c), hash_sources(["scripts/sweep.py"]), c.args.sample, c.args.full_sweep,
-            {g: hash_tree_meta(p) for g, p in sorted(c.games().items())}]
+            {g: [str(p.resolve()), hash_tree_meta(p)] for g, p in sorted(c.games().items())}]
 
 
 def sample_packages(root: Path, per_ext: int) -> list[Path]:
@@ -564,10 +591,10 @@ def sweep_cmd(c: Ctx) -> list[str]:
     return [sys.executable, str(ROOT / "scripts" / "sweep.py")]
 
 
-def sweep_result(c: Ctx, name: str, out: Path, code: int) -> Result:
+def sweep_result(c: Ctx, name: str, out: Path, code: int, expected=()) -> Result:
     """Turn a sweep's report into failures, keeping the per-asset statuses for the diff."""
     lp = c.logf(f"{name}-report")
-    run(sweep_cmd(c) + ["report", str(out)], lp)
+    report_code = run(sweep_cmd(c) + ["report", str(out)], lp)
     summary_path = out / "summary.json"
     if not summary_path.exists():
         return Result("fail", "sweep wrote no summary", [f"{name}: no summary.json"], notes=[tail(c.logf(name))])
@@ -575,14 +602,18 @@ def sweep_result(c: Ctx, name: str, out: Path, code: int) -> Result:
     reasons: dict[str, str] = {}
     assets = out / "assets.jsonl"
     if assets.exists():
-        for line in assets.open(errors="replace"):
-            with_row = json.loads(line) if line.strip() else None
-            if not with_row:
-                continue
-            key = f"{with_row.get('game')}:{Path(str(with_row.get('package') or '')).name}:{with_row.get('object')}[{with_row.get('class')}]"
-            statuses[key] = with_row.get("status", "")
-            if with_row.get("status") in ("fail", "warn"):
-                reasons[key] = str(with_row.get("reason") or "")[:160]
+        with assets.open(errors="replace") as ledger:
+            for line in ledger:
+                row = json.loads(line) if line.strip() else None
+                if not row:
+                    continue
+                package = str(row.get("package") or "").replace("\\", "/")
+                key = f"{row.get('game')}:{row.get('source')}:{package}:{row.get('object')}[{row.get('class')}]"
+                if statuses.get(key) == "fail":
+                    continue
+                statuses[key] = row.get("status", "")
+                if row.get("status") in ("fail", "warn"):
+                    reasons[key] = str(row.get("reason") or "")[:160]
     counts: dict[str, int] = {}
     for s in statuses.values():
         counts[s] = counts.get(s, 0) + 1
@@ -590,6 +621,16 @@ def sweep_result(c: Ctx, name: str, out: Path, code: int) -> Result:
     for gltf in (out / "converted").rglob("*.gltf") if (out / "converted").exists() else []:
         c.artifacts.setdefault("gltf", []).append(gltf)
     failures = [f"{k}: {reasons.get(k, '')}" for k, s in statuses.items() if s == "fail"]
+    sources = json.loads(summary_path.read_text()).get("sources") or []
+    if not sources:
+        failures.append(f"{name}: no sources run")
+    for source in sources:
+        if source.get("verdict") in ("FAIL", "NOT FINISHED", "NOT RUN"):
+            failures.append(f"{name}: {source['id']}: {source['verdict']}")
+    for gid in set(expected) - {s["id"] for s in sources}:
+        failures.append(f"{name}: {gid}: NOT RUN")
+    if report_code:
+        failures.append(f"{name}: report exited {report_code}")
     summary = ", ".join(f"{counts.get(s, 0)} {s}" for s in ("pass", "warn", "fail", "skipped"))
     res = Result("fail" if failures or code else "pass", f"{len(statuses)} assets: {summary}", failures, counts,
                  notes=[f"report: {out / 'REPORT.md'}", f"matrix: {out / 'MATRIX.md'}"])
@@ -605,6 +646,10 @@ def step_sweep(c: Ctx) -> Result:
     games = c.games()
     if not games:
         return skip("no game installs found (Steam, `unrealizer games`, or UNREALIZER_GAMES=id=path)")
+    if c.args.full_sweep:
+        for gid in games:  # sweep all uses the forwarded id as a directory name
+            if not gid or gid == ".." or Path(gid).name != gid:
+                return Result("fail", "invalid game id", [f"UNREALIZER_GAMES: invalid id {gid!r}"])
     out = c.work / "sweep"
     if out.exists():
         shutil.rmtree(out)
@@ -612,7 +657,9 @@ def step_sweep(c: Ctx) -> Result:
     common = ["--out", str(out), "--cli", str(cli), "--jobs", str(c.jobs), "--timeout", "180"]
     code = 0
     if c.args.full_sweep:
-        code = run(base + ["all", *common], c.logf("sweep"))
+        sources = c.work / "sweep-sources.json"
+        sources.write_text(json.dumps({gid: str(root.resolve()) for gid, root in games.items()}))
+        code = run(base + ["all", "--sources", str(sources), *common], c.logf("sweep"))
     else:
         for gid, root in sorted(games.items()):
             pkgs = sample_packages(root, c.args.sample)
@@ -621,7 +668,7 @@ def step_sweep(c: Ctx) -> Result:
             log(f"sweep {gid}: {len(pkgs)} sample packages from {root}")
             code |= run(base + ["run", *map(str, pkgs), "--game-root", str(root), "--profile", gid,
                                 "--game", gid, *common, "--resume"], c.logf(f"sweep-{gid}"))
-    res = sweep_result(c, "sweep", out, code)
+    res = sweep_result(c, "sweep", out, code, games if c.args.full_sweep else ())
     res.notes.insert(0, ("full sweep" if c.args.full_sweep else f"sample sweep, {c.args.sample} per file type")
                      + f" of {', '.join(sorted(games))}")
     return res
@@ -698,14 +745,28 @@ def gltf_validator() -> list[str] | None:
     return None
 
 
+def unchecked_files(c: Ctx, step_name: str, why: str) -> Result:
+    """Keep known failures while the corresponding files are still on disk."""
+    previous = c.prev.get("steps", {}).get(step_name, {}).get("failures", [])
+    if previous and step_name == "blender":
+        # Blender failures are keyed by the recipe output folder's name.
+        folders = {p.parent.name for p in (c.work / "recipes").rglob("*") if p.suffix in (".gltf", ".glb")}
+        failures = [f for f in previous if failure_file(f) in folders]
+    else:
+        failures = [f for f in previous if (c.work / failure_file(f)).is_file()]
+    if failures:
+        return Result("fail", f"{len(failures)} previous failure(s) still unchecked: {why}", failures)
+    return skip(why)
+
+
 @step("gltf-validate", "local")
 def step_gltf(c: Ctx) -> Result:
     files = sorted(set(c.artifacts.get("gltf", [])))
     if not files:
-        return skip("no glTF written this run (sweep and recipes reused or skipped)")
+        return unchecked_files(c, "gltf-validate", "no glTF written this run (sweep and recipes reused or skipped)")
     validator = gltf_validator()
     if not validator:
-        return skip("no validator: `npm i gltf-validator` in the repo, or set GLTF_VALIDATOR")
+        return unchecked_files(c, "gltf-validate", "no validator: `npm i gltf-validator` in the repo, or set GLTF_VALIDATOR")
     if len(files) > c.args.max_validate:
         stride = len(files) / c.args.max_validate
         files = [files[int(i * stride)] for i in range(c.args.max_validate)]
@@ -741,10 +802,10 @@ def blender_bin() -> str | None:
 def step_blender(c: Ctx) -> Result:
     files = sorted(set(c.artifacts.get("recipe-gltf", [])))[:6]
     if not files:
-        return skip("no fresh recipe glTF this run")
+        return unchecked_files(c, "blender", "no fresh recipe glTF this run")
     blender = blender_bin()
     if not blender:
-        return skip("Blender not found (PATH or BLENDER)")
+        return unchecked_files(c, "blender", "Blender not found (PATH or BLENDER)")
     failures = []
     for f in files:
         name = f.parent.name
@@ -767,8 +828,12 @@ def ut2004_overlay(root: Path, dest: Path) -> None:
     shutil.rmtree(dest, ignore_errors=True)
     for dirpath, dirs, files in os.walk(root):
         rel = Path(dirpath).relative_to(root)
+        if not rel.parts:
+            dirs[:] = [d for d in dirs if d.lower() != "goldcorruptmerc"]
         (dest / rel).mkdir(parents=True, exist_ok=True)
         for name in files:
+            if rel.as_posix().lower() == "system" and name.lower().startswith("goldcorruptmerc."):
+                continue
             src, dst = Path(dirpath) / name, dest / rel / name
             small_text = rel.parts[:1] == ("System",) and not name.lower().endswith((".u", ".dll", ".exe", ".so"))
             if name.lower().endswith((".ini", ".log")) or (small_text and src.stat().st_size < 4 << 20):
@@ -813,10 +878,11 @@ def step_fuzz(c: Ctx) -> Result:
     corpus_root = c.work / "fuzz-corpus"
     assets = test_assets_root()
     failures = []
-    for target in ("package", "containers"):
+    targets = ("fuzz_package", "fuzz_ue45_mesh", "fuzz_texture", "fuzz_print")
+    for target in targets:
         corpus = corpus_root / target
         corpus.mkdir(parents=True, exist_ok=True)
-        seeds = [str(assets)] if assets and target == "package" else []
+        seeds = [str(assets)] if assets and target == "fuzz_package" else []
         art = c.work / "fuzz-artifacts" / target
         art.mkdir(parents=True, exist_ok=True)
         lp = c.logf(f"fuzz-{target}")
@@ -827,7 +893,7 @@ def step_fuzz(c: Ctx) -> Result:
             crash = sorted(art.glob("*"))
             failures.append(f"{target}: {crash[-1] if crash else 'exit ' + str(code)}: "
                             + (re.findall(r"(panicked at .+|ERROR: .+)", lp.read_text(errors='replace')) or [''])[0][:200])
-    return Result("fail" if failures else "pass", f"2 targets x {c.args.fuzz_deep_secs}s", failures)
+    return Result("fail" if failures else "pass", f"{len(targets)} targets x {c.args.fuzz_deep_secs}s", failures)
 
 
 # ---------------------------------------------------------------------------
@@ -1030,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def prune_runs(runs: Path, keep: int) -> None:
-    dirs = sorted(p for p in runs.iterdir() if p.is_dir())
+    dirs = sorted(p for p in runs.iterdir() if re.fullmatch(r"\d{8}-\d{6}", p.name) and p.is_dir())
     for d in dirs[:-keep]:
         shutil.rmtree(d, ignore_errors=True)
 

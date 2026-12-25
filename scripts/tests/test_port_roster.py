@@ -84,7 +84,7 @@ class MainStagingTests(unittest.TestCase):
 
     ENTRY = {"pack": "P", "source": "P.ka", "asset": None, "anims": None, "donor": None, "ragdoll": None}
 
-    def run_main(self, argv, install=None):
+    def run_main(self, argv, install=None, runner=None):
         calls = []
 
         def fake_run(cmd, **kw):
@@ -96,7 +96,7 @@ class MainStagingTests(unittest.TestCase):
 
         with patch.object(roster, "ROSTERS", {"t": {"PortA": dict(self.ENTRY)}}), \
                 patch.object(roster, "pack_records", return_value={}), \
-                patch.object(roster.subprocess, "run", side_effect=fake_run), \
+                patch.object(roster.subprocess, "run", side_effect=runner or fake_run), \
                 patch.object(sys, "argv", ["port_roster.py", "t", "--no-voice", *argv]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             code = roster.main()
@@ -133,6 +133,43 @@ class MainStagingTests(unittest.TestCase):
         self.run_main(["--out", str(self.out), "--ut2004", str(self.ref), "--golem-bake", "--compile"],
                       install=self.ref)
         self.assertFalse(rules.exists())
+
+    def test_failed_bake_restores_rules(self):
+        rules = self.ref / "U2AnimRuntime/Classes/U2AnimRules_PortAMesh.uc"
+        rules.parent.mkdir(parents=True)
+        rules.write_bytes(b"original\r\n")
+        args = ["--out", str(self.out), "--ut2004", str(self.ref), "--golem-bake", "--compile"]
+        for rc in (1, 0):  # A zero exit without the compiled package also fails.
+            code, _, _ = self.run_main(args, runner=lambda *a, **kw: subprocess.CompletedProcess([], rc, "{}", ""))
+            self.assertEqual(code, 1)
+            self.assertEqual(rules.read_bytes(), b"original\r\n")
+        with self.assertRaises(OSError):
+            self.run_main(args, runner=OSError("missing converter"))
+        self.assertEqual(rules.read_bytes(), b"original\r\n")
+
+        def replace(*args, **kwargs):
+            rules.write_text("new")
+            return subprocess.CompletedProcess([], 1, "{}", "")
+
+        self.run_main(args, runner=replace)
+        self.assertEqual(rules.read_text(), "new")
+        if sys.platform != "win32":
+            rules.rename(rules.with_name("previous.uc"))
+            rules.symlink_to("previous.uc")
+            with self.assertRaises(OSError):
+                self.run_main(args, runner=OSError("missing converter"))
+            self.assertEqual(rules.readlink(), Path("previous.uc"))
+
+    def test_skipped_port_does_not_count_previous_success(self):
+        self.out.mkdir()
+        history = self.out / "roster_report.json"
+        history.write_text('{"PortA":{"ok":true}}')
+        with patch.dict(self.ENTRY, xmp="test.ukx"):
+            _, calls, text = self.run_main(["--out", str(self.out), "--only", "PortA", "--golem-bake"])
+        self.assertEqual(calls, [])
+        self.assertIn("skip", text)
+        self.assertIn("DONE: 0 of 0", text)
+        self.assertTrue(json.loads(history.read_text())["PortA"]["ok"])
 
     def test_portcheck_config_skipped_without_compile(self):
         code, _, text = self.run_main(["--out", str(self.out), "--ut2004", str(self.ref)])

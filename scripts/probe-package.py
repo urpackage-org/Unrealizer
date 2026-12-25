@@ -106,12 +106,20 @@ def dump_ue4(c: Cursor, probe: int, names_n: int, exports_n: int) -> None:
     file_ue4 = c.i32()
     file_ue5 = c.i32() if legacy <= -8 else 0
     licensee = c.i32()
-    custom_count = c.i32()
-    print(f"generation: {'UE5' if legacy <= -8 and file_ue5 else 'UE4'}")
+    print(f"generation: {'UE5' if legacy <= -8 else 'UE4'}")
     print(f"legacy_file_version: {legacy}")
     print(f"file_version_ue4: {file_ue4}")
     print(f"file_version_ue5: {file_ue5}")
     print(f"licensee: {licensee}")
+    if not file_ue4 and not file_ue5:
+        # Use the latest layout for this legacy version. -8 predates SavedHash.
+        file_ue4 = 522
+        file_ue5 = 1018 if legacy <= -9 else 1015 if legacy == -8 else 0
+        print(f"unversioned: assuming ue4={file_ue4}, ue5={file_ue5}")
+    if file_ue5 >= 1016:
+        c.bytes(20)  # SavedHash
+        total_header_size = c.i32()
+    custom_count = c.i32() if legacy <= -2 else 0
     print(f"custom_versions: {custom_count}")
     for _ in range(max(0, min(custom_count, 4096))):
         if legacy == -2:
@@ -124,17 +132,26 @@ def dump_ue4(c: Cursor, probe: int, names_n: int, exports_n: int) -> None:
         else:
             c.bytes(16)
             c.i32()
-    print(f"total_header_size: {c.i32()}")
+    if file_ue5 < 1016:
+        total_header_size = c.i32()
+    print(f"total_header_size: {total_header_size}")
     print(f"folder: {c.fstring_i32()!r}")
-    print(f"package_flags: 0x{c.u32():08X}")
+    package_flags = c.u32()
+    print(f"package_flags: 0x{package_flags:08X}")
     name_count, name_offset = c.i32(), c.i32()
+    if file_ue5 >= 1008:
+        c.bytes(8)  # soft object paths
+    if file_ue4 >= 516 and not package_flags & 0x80000000:
+        c.fstring_i32()  # localization ID
+    if file_ue4 >= 459:
+        c.bytes(8)  # gatherable text
     export_count, export_offset = c.i32(), c.i32()
     import_count, import_offset = c.i32(), c.i32()
     print(f"names: {name_count} at {name_offset}")
     print(f"exports: {export_count} at {export_offset}")
     print(f"imports: {import_count} at {import_offset}")
     dump_ue4_names(c, name_offset, name_count, names_n)
-    dump_ue4_exports(c, export_offset, export_count, exports_n)
+    dump_ue4_exports(c, export_offset, export_count, exports_n, file_ue4, file_ue5, package_flags)
 
 
 def dump_ue4_names(c: Cursor, offset: int, count: int, limit: int) -> None:
@@ -149,20 +166,38 @@ def dump_ue4_names(c: Cursor, offset: int, count: int, limit: int) -> None:
         print(f"  [{i}] {name!r} hashes={h1:04x}/{h2:04x}")
 
 
-def dump_ue4_exports(c: Cursor, offset: int, count: int, limit: int) -> None:
+def dump_ue4_exports(c: Cursor, offset: int, count: int, limit: int,
+                     ue4: int, ue5: int, package_flags: int) -> None:
     if limit <= 0 or count <= 0:
         return
     c.at(offset)
-    print("export_table (44-byte prefix):")
+    print("export_table:")
     for i in range(min(count, limit)):
-        class_i, super_i, arch, outer = c.i32(), c.i32(), c.i32(), c.i32()
-        name_i, name_n = c.i32(), c.i32()
+        class_i = c.i32()
+        c.bytes(12 if ue4 >= 508 else 8)  # super, optional template, outer
+        name_i, _ = c.i32(), c.i32()
         flags = c.u32()
-        size, serial = c.i64(), c.i64()
+        read_serial = c.i64 if ue4 >= 511 else c.i32
+        size, serial = read_serial(), read_serial()
+        c.bytes(12)  # forced export, not for client/server
+        if ue5 < 1005:
+            c.bytes(16)  # package GUID
+        if ue5 >= 1006:
+            c.bytes(4)  # inherited instance
+        c.bytes(4)  # package flags
+        if ue4 >= 365:
+            c.bytes(4)  # editor game
+        if ue4 >= 485:
+            c.bytes(4)  # is asset
+        if ue5 >= 1003:
+            c.bytes(4)  # public hash
+        if ue4 >= 507:
+            c.bytes(20)  # preload dependencies
+        if ue5 >= 1010 and not package_flags & 0x2000:
+            c.bytes(16)  # script serialization offsets
         print(
             f"  [{i}] name_idx={name_i} class={class_i} size={size} serial={serial} flags=0x{flags:x}"
         )
-        _ = (super_i, arch, outer, name_n)
 
 
 def dump_ue3(c: Cursor, version: int, names_n: int, exports_n: int) -> None:

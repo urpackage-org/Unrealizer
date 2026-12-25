@@ -201,11 +201,13 @@ def main() -> int:
     specs.mkdir(parents=True, exist_ok=True)
     rpath = a.out / "roster_report.json"
     report: dict[str, dict] = json.loads(rpath.read_text()) if only and rpath.exists() else {}
+    ran = []
     for port, c in roster.items():
         if only and port not in only:
             continue
         if a.golem_bake and "xmp" in c:
-            continue  # UT2004-style meshes, no Golem agent
+            print(f"{port:22s} skip XMP mesh has no Golem agent")
+            continue
         if a.golem_bake and port in AGENTLESS:
             print(f"{port:22s} skip no Golem agent fits this body")
             continue
@@ -258,6 +260,7 @@ def main() -> int:
         stage = install or a.out / name
         if a.ut2004:
             cmd += ["--ut2004", str(a.ut2004)] + (["--compile"] if a.compile else [])
+        previous_rules = None
         if a.golem_bake:
             # The port refuses to replace a rules class from an earlier run.
             # It checks the folder it stages into: the install when
@@ -265,10 +268,23 @@ def main() -> int:
             rules = stage / f"U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc"
             # Never follow a linked folder out of the staging folder.
             if rules.parent.resolve().is_relative_to(stage.resolve()):
+                if rules.is_symlink():
+                    previous_rules = rules.readlink()
+                elif rules.is_file():
+                    previous_rules = rules.read_bytes()
                 rules.unlink(missing_ok=True)
         if not install or a.golem_bake:  # Bake reports always need a folder of their own.
             cmd += ["-o", str(a.out / name)]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        ok = False
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            ok = r.returncode == 0 and (not install or (install / "System" / f"{name}.u").exists())
+        finally:
+            if not ok and previous_rules is not None and not os.path.lexists(rules):
+                if isinstance(previous_rules, Path):
+                    rules.symlink_to(previous_rules)
+                else:
+                    rules.write_bytes(previous_rules)
         if os.environ.get("UNREALIZER_DEBUG_TURN"):
             sys.stderr.write(r.stderr)
         try:
@@ -279,9 +295,9 @@ def main() -> int:
             res = json.loads(saved.read_text()) if r.returncode == 0 and saved.is_file() else {}
             if res.get("package_name") != name:
                 res = {}
-        entry["ok"] = r.returncode == 0
-        if entry["ok"] and install and not (install / "System" / f"{name}.u").exists():
-            entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
+        entry["ok"] = ok
+        if r.returncode == 0 and not ok:
+            r = subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
         notes = res.get("notes", [])
         entry["stock_baseline"] = res.get("stock_baseline")
         if res:
@@ -296,6 +312,7 @@ def main() -> int:
         if not entry["ok"]:
             entry["error"] = (r.stderr or r.stdout).strip()[-400:]
         report[port] = entry
+        ran.append(entry)
         flag = "ok  " if entry["ok"] and not entry["warnings"] else ("WARN" if entry["ok"] else "FAIL")
         print(f"{port:22s} {flag} {entry.get('error', '; '.join(entry['warnings']))[:150]}")
     rpath.write_text(json.dumps(report, indent=1) + "\n")
@@ -311,7 +328,6 @@ def main() -> int:
         # folder it searches; a staged-only run has no .u, and a.ut2004 is
         # just the reference install.
         print("portcheck.toml not written: needs a compiled install (rerun with --compile)")
-    ran = [e for n, e in report.items() if not only or n in only]
     good = sum(e["ok"] for e in ran)
     print(f"DONE: {good} of {len(ran)} ported -> {install or a.out}")
     return 0 if good == len(ran) else 1

@@ -27,7 +27,7 @@ It needs Blender 4.2 or newer and the `unrealizer` command from an [Unrealizer i
    - **Mesh**: which character or weapon in the package, the package default, or **All meshes** (one collection each).
    - **Skin packages**: for UT2004 characters, the texture package with their skins, such as `<UT2004>/Textures/PlayerSkins.utx`. Without it the mesh comes in untextured.
    - **Search folders**: extra folders for packages a map uses.
-   - **Scale**: 1 keeps Unreal units; 0.02 is close to metres.
+   - **Scale**: the converted files are already in metres, so keep 1.
    - **Bone Dir**: how Blender points the bones (passed to the glTF importer).
    - **Pack Images**: store the textures inside the `.blend`, so it doesn't depend on the temporary files.
 3. Press **Import Unreal Package**.

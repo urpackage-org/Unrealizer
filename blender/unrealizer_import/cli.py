@@ -6,6 +6,7 @@ No `bpy` here, so this module runs (and is tested) with plain Python.
 """
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -14,7 +15,7 @@ import sys
 
 # Export classes the add-on can turn into a Blender object, by CLI route.
 MESH_CLASSES = {"skeletalmesh", "lodmesh", "mesh", "vertmesh"}  # convert --to gltf --asset
-STATIC_CLASSES = {"staticmesh"}  # export-mesh
+STATIC_CLASSES = {"staticmesh"}  # convert --to gltf
 MAP_CLASSES = {"level"}  # convert --to gltf (whole map)
 
 PACKAGE_EXTENSIONS = (
@@ -114,6 +115,8 @@ def importable_assets(exports):
 
 def output_dir_for(cache_root, package, asset=None):
     stem = os.path.splitext(os.path.basename(package))[0]
+    source = hashlib.sha256(os.fsencode(os.path.abspath(package))).hexdigest()[:12]
+    stem = f"{stem}-{source}"
     return os.path.join(cache_root, f"{stem}-{asset}" if asset else stem)
 
 
@@ -140,14 +143,11 @@ def convert(
     gargs = _global_args(package, game=game, ue_version=ue_version, usmap=usmap)
     key = aes_key if is_ue45 else ""
     if package.lower().endswith(".3d"):
-        if package.lower().endswith("_a.3d"):  # the CLI wants the data half; it finds _a.3d itself
-            package = package[: -len("_a.3d")] + "_d.3d"
-        out = os.path.join(out_dir, os.path.basename(package)[: -len(".3d")] + ".gltf")
+        stem = os.path.splitext(os.path.basename(package))[0]
+        if stem.lower().endswith("_a"):
+            stem = stem[:-2] + "_d"
+        out = os.path.join(out_dir, stem + ".gltf")
         _run(binary, [*gargs, "export-mesh3d", package, "-o", out], aes_key=key)
-        return out
-    if kind == "static" and not is_ue45:
-        out = os.path.join(out_dir, os.path.splitext(os.path.basename(package))[0] + ".gltf")
-        _run(binary, [*gargs, "export-mesh", package, "-o", out], aes_key=key)
         return out
 
     args = [*gargs, "--json", "convert", package, "--to", "gltf", "-o", out_dir]

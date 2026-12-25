@@ -16,8 +16,7 @@ default).
 | UT99 `_d.3d` + `_a.3d` | Same, from the raw mesh files. |
 | UT2004 `.usx` | Static mesh. |
 | UT99 `.unr`, UT2004 `.ut2` maps | Level geometry and placed meshes, textures found via the search folders. |
-
-UE4/UE5 packages are not importable yet (the CLI has no glTF path for them).
+| UE4/UE5 `.uasset`, `.umap` | Mesh, character with animations, or level. The preferences and the import panel take the game folder, `.usmap` and key. |
 
 ## Install
 
@@ -38,7 +37,7 @@ UE4/UE5 packages are not importable yet (the CLI has no glTF path for them).
 - **Skin packages**: `;`-separated texture packages holding a UT2004 character's
   skins (for example `Textures/PlayerSkins.utx`). Without them the mesh imports untextured.
 - **Search folders**: extra folders searched for packages a map imports.
-- **Scale**: 1 keeps Unreal units; 0.02 is close to meters.
+- **Scale**: the converted files are already in metres, so keep 1.
 - **Bone Dir** and **Pack Images**: passed to / applied after the glTF import.
 
 Selecting several files imports each into its own collection. Converted glTF

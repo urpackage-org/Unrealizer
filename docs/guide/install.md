@@ -38,7 +38,9 @@ Prefer no installer? Download `unrealizer-0.3.35-windows-x86_64.zip` instead, un
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-To install for every user: `PREFIX=/usr/local sudo -E ./install.sh`. To remove it: `./install.sh --uninstall`.
+To remove it: `./install.sh --uninstall`.
+
+To install for every user: `PREFIX=/usr/local sudo -E ./install.sh`. To remove that install: `PREFIX=/usr/local sudo -E ./install.sh --uninstall`.
 
 The Linux build runs on any distribution with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch, CachyOS and later).
 

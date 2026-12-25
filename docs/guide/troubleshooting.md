@@ -57,7 +57,7 @@ Add `--search <game folder>`. See [Missing packages](missing-packages.md). Fire,
 - **Mirrored or inside out**: please report it with the file and asset name. A negative scale on some map meshes is on purpose (mappers mirror meshes that way).
 - **Blender shows fewer vertices than Unrealizer's report**: Blender merges split vertices on import. Bones and animations are fine.
 - **Joints twisted on a mix whose base is a UE5 skeleton**: a known limit. Use a UT99/UT2004/UT3 character as the base.
-- **Too big or too small**: Unreal units are about 2 cm each in game scale. In the Blender add-on, set **Scale** to 0.02 for roughly metres.
+- **Too big or too small**: the converted files are already in metres. In the Blender add-on, keep **Scale** at 1.
 
 ## A recipe won't build
 

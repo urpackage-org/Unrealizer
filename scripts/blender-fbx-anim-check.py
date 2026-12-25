@@ -85,6 +85,7 @@ def play(path, wanted=None):
 
 
 fbx_rest, fbx_infl, _ = play(fbx_path, wanted=set())
+fbx_names = {short(act.name) for act in bpy.data.actions}
 _, _, gltf_anims = play(gltf_path)
 names = sorted(gltf_anims)
 if max_actions and len(names) > max_actions:
@@ -101,7 +102,8 @@ tree.balance()
 partners = [[j for _, j, _ in tree.find_range(co, 1e-5)] or [tree.find(co)[1]] for co in fbx_rest]
 
 worst = {}
-missing = [n for n in names if n not in fbx_anims]
+missing = sorted(gltf_anims.keys() - fbx_names)
+missing_gltf = sorted(fbx_names - gltf_anims.keys())
 for name in names:
     if name not in fbx_anims:
         continue
@@ -120,11 +122,12 @@ report = {
     "gltf_actions": len(gltf_anims),
     "checked": len(worst),
     "missing_in_fbx": missing,
+    "missing_in_gltf": missing_gltf,
     "max_vertex_error_m": round(max(worst.values(), default=0.0), 6),
     "worst_action": max(worst, key=worst.get) if worst else None,
     "over_tolerance": bad,
 }
-report["ok"] = not missing and not bad and len(worst) == len(names)
+report["ok"] = not missing and not missing_gltf and not bad and len(worst) == len(names)
 out_json.write_text(json.dumps(report, indent=2))
 print("ANIMCHECK", json.dumps(report))
 sys.exit(0 if report["ok"] else 1)

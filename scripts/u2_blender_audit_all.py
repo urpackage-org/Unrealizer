@@ -56,6 +56,7 @@ def main() -> int:
     slots = slots_json(a.out)
     only = {n for n in a.only.split(",") if n}
     rows = []
+    failed = False
     for port, c in pr.UNREAL2.items():
         if port in SKIP or (only and port not in only) or "source" not in c:
             continue
@@ -65,14 +66,18 @@ def main() -> int:
         pkg = a.ut2004 / "System" / f"{name}.u"
         built = gltf(a.bin, pkg, f"{name}Mesh", d / "port")
         if not (orig and built):
+            failed = True
             rows.append(f"| {name} | export failed | | | |")
             continue
+        aj = d / "audit.json"
+        aj.unlink(missing_ok=True)
+        (d / "audit.md").unlink(missing_ok=True)
         r = subprocess.run(["blender", "-b", "--factory-startup", "--python",
                             str(HERE / "blender_u2_port_audit.py"), "--", str(orig), str(built), str(d),
                             "--slots", str(slots), "--max-clips", a.max_clips],
                            capture_output=True, text=True, timeout=3600)
-        aj = d / "audit.json"
-        if not aj.exists():
+        if r.returncode or not aj.is_file():
+            failed = True
             rows.append(f"| {name} | blender failed: {r.stderr.strip()[-120:]} | | | |")
             continue
         j = json.loads(aj.read_text())
@@ -88,7 +93,7 @@ def main() -> int:
     (a.out / "SUMMARY.md").write_text(
         "| Character | Skin weights: mean diff | Own clips matching Unreal II (<2 deg) | Joint rotate test | Bones only in original/port |\n"
         "|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":

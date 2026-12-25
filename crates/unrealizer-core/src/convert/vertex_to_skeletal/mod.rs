@@ -1520,8 +1520,29 @@ mod tests {
             "expected pre-skinning delta to differ from post-skinning under 65-deg rotation, got {max_pre_vs_post}"
         );
 
-        // Verify glTF export produces both skeletal and morph weight animations cleanly.
+        // The correction must play in the same clip as the bone motion.
         let doc = crate::export::gltf::export_character(&baked, "test.bin").expect("gltf export");
-        assert_eq!(doc.stats.animation_count, 2);
+        assert_eq!(doc.stats.animation_count, 1);
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let clips = json["animations"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["name"], "SwingSquish");
+        let channels = clips[0]["channels"].as_array().unwrap();
+        for path in ["rotation", "translation", "weights"] {
+            assert!(channels.iter().any(|c| c["target"]["path"] == path));
+        }
+        let weights = channels
+            .iter()
+            .find(|c| c["target"]["path"] == "weights")
+            .unwrap();
+        let sampler = &clips[0]["samplers"][weights["sampler"].as_u64().unwrap() as usize];
+        let output = &json["accessors"][sampler["output"].as_u64().unwrap() as usize];
+        assert_eq!(
+            output["count"],
+            frames.len() * baked.mesh.morph_targets.len()
+        );
+        let view = &json["bufferViews"][output["bufferView"].as_u64().unwrap() as usize];
+        let at = view["byteOffset"].as_u64().unwrap() as usize + (2 * 3 + 1) * 4;
+        assert_eq!(&doc.bin[at..at + 4], &1.0f32.to_le_bytes());
     }
 }

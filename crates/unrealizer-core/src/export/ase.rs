@@ -61,14 +61,12 @@ pub fn export_ase(
 fn write_object(s: &mut String, mesh: &IrSkeletalMesh, slots: usize) {
     // Faces with their slot, section by section.
     let mut faces: Vec<([u32; 3], usize)> = Vec::new();
-    for section in &mesh.sections {
-        let start = section.first_index as usize;
-        let end = (start + section.index_count as usize).min(mesh.indices.len());
-        let slot = usize::try_from(section.material_index)
+    for (material_index, indices) in super::section_indices(mesh) {
+        let slot = usize::try_from(material_index)
             .ok()
             .filter(|&m| m < slots)
             .unwrap_or(0);
-        for tri in mesh.indices[start.min(end)..end].as_chunks::<3>().0 {
+        for tri in indices.as_chunks::<3>().0 {
             faces.push(([tri[0], tri[1], tri[2]], slot));
         }
     }

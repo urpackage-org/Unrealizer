@@ -13,7 +13,7 @@ use unrealizer_core::convert::map::{
     default_search_dirs, load_linear_map, load_map, PackageSearch,
 };
 use unrealizer_core::export::encode_texture_png;
-use unrealizer_core::export::gltf::export_level_with_lights;
+use unrealizer_core::export::gltf::{default_scale_mode, export_resolved_level_with_scale};
 use unrealizer_core::files::write_atomic;
 use unrealizer_core::games::catalog::{sniff_file, FileKind};
 use unrealizer_core::ir::IrLightKind;
@@ -106,7 +106,7 @@ pub(super) fn run_guarded(
         world_meshes.push(closure.world);
     }
     world_meshes.extend(closure.terrains);
-    let doc = export_level_with_lights(
+    let doc = export_resolved_level_with_scale(
         &map_name,
         &world_meshes,
         &closure.placed_meshes,
@@ -117,6 +117,8 @@ pub(super) fn run_guarded(
         &[],
         &bin_name,
         "textures",
+        closure.level.meters_per_uu,
+        default_scale_mode(),
     )
     .context("failed to build glTF document")?;
     // Animated textures: glTF has no flipbooks, so each animated slot's

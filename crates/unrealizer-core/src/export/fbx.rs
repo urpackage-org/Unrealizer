@@ -162,7 +162,7 @@ fn mesh_scale(mesh: &IrSkeletalMesh, mode: ExportScaleMode) -> f32 {
 
 fn mesh_document(mesh: &IrSkeletalMesh, scale_to_cm: f32) -> Result<Vec<Node>> {
     let skeleton = is_skinned(mesh, &mesh.skeleton).then_some(&mesh.skeleton);
-    build_document(Some(mesh), skeleton, None, &[], &[], scale_to_cm)
+    build_document(Some(mesh), skeleton, upright(mesh), &[], &[], scale_to_cm)
 }
 
 /// The frame rate a sequence's keys sit on: its own `rate` when every key
@@ -183,7 +183,8 @@ fn sample_rate(seq: &IrAnimSequence) -> f32 {
         })
     };
     let mut candidates = vec![seq.rate];
-    let mut others = vec![1.0 / min_step, 24.0, 25.0, 30.0, 50.0, 60.0, 120.0];
+    let mut others = vec![1.0 / min_step];
+    others.extend(TIME_MODES.map(|(rate, _)| rate));
     others.retain(|r| r.is_finite() && *r > 0.0);
     others.sort_by(f32::total_cmp);
     candidates.extend(others);
@@ -451,6 +452,7 @@ fn build_document(
     let time_mode = document_rate(animations);
     let globals = skeleton
         .map(|s| bind_globals(s, upright, scale_to_cm))
+        .transpose()?
         .unwrap_or_default();
     let clusters = match (skeleton, mesh) {
         (Some(s), Some(m)) => cluster_weights(m, s.bone_count()),
@@ -479,6 +481,8 @@ fn build_document(
     let mut property_links: Vec<(i64, i64, &'static str)> = Vec::new();
     let mut anim = AnimCounts::default();
 
+    let bone_names = skeleton.map(unique_bone_names).unwrap_or_default();
+
     let mut objects = Vec::new();
     let mut links: Vec<(i64, i64)> = Vec::new();
     if let Some(mesh) = mesh {
@@ -488,12 +492,11 @@ fn build_document(
     }
     if let Some(skeleton) = skeleton {
         for (i, bone) in skeleton.bones.iter().enumerate() {
-            let parent =
-                (bone.parent >= 0 && (bone.parent as usize) < i).then_some(bone.parent as usize);
+            let parent = usize::try_from(bone.parent).ok();
             // Decompose rotation before scale, including for zero or negative axes.
             let mut local = compose(
                 transform_position(&bone.bind_translation, scale_to_cm),
-                transform_rotation(bone.bind_rotation),
+                transform_rotation(super::bind_rotation(bone.bind_rotation)),
                 [1.0; 3],
             );
             if let (None, Some(u)) = (parent, upright) {
@@ -501,7 +504,7 @@ fn build_document(
             }
             objects.push(bone_model_node(
                 bone_models[i],
-                &bone.name,
+                &bone_names[i],
                 &local,
                 transform_scale(bone.bind_scale),
             ));
@@ -534,7 +537,7 @@ fn build_document(
             links.push((skin, geometry));
         }
         for (k, &b) in weighted.iter().enumerate() {
-            let name = fbx_name(&skeleton.bones[b].name, "Bone");
+            let name = &bone_names[b];
             let (indexes, weights) = &clusters[b];
             // `TransformLink` is the bone's global bind matrix. `Transform` is
             // the mesh's bind matrix in that bone's space (the file stores
@@ -545,7 +548,7 @@ fn build_document(
                     "Deformer",
                     vec![
                         Prop::I64(cluster_ids[k]),
-                        object_name(&name, "SubDeformer"),
+                        object_name(name, "SubDeformer"),
                         s("Cluster"),
                     ],
                 )
@@ -827,24 +830,23 @@ fn bind_globals(
     skeleton: &IrSkeleton,
     upright: Option<[f32; 16]>,
     scale_to_cm: f32,
-) -> Vec<[f32; 16]> {
+) -> Result<Vec<[f32; 16]>> {
     let mut global = vec![IDENTITY; skeleton.bone_count()];
-    for (i, bone) in skeleton.bones.iter().enumerate() {
+    for i in super::bind_order(skeleton)? {
+        let bone = &skeleton.bones[i];
         let local = compose(
             transform_position(&bone.bind_translation, scale_to_cm),
-            transform_rotation(bone.bind_rotation),
+            transform_rotation(super::bind_rotation(bone.bind_rotation)),
             transform_scale(bone.bind_scale),
         );
         let parent = if bone.parent < 0 {
             upright.unwrap_or(IDENTITY)
-        } else if (bone.parent as usize) < i {
-            global[bone.parent as usize]
         } else {
-            IDENTITY
+            global[bone.parent as usize]
         };
         global[i] = mat4_mul(parent, local);
     }
-    global
+    Ok(global)
 }
 
 /// Per bone: the vertices it moves and their weights. Duplicate influences on
@@ -1099,6 +1101,8 @@ fn model_node(
                 rotation.iter().map(|&x| Prop::F64(x)).collect(),
             ),
             p_f32x3("Lcl Scaling", scale),
+            // RSrs matches the parent-times-local bind transform.
+            p70("InheritType", "enum", "", "", vec![Prop::I32(1)]),
         ]),
         leaf("Shading", Prop::Bool(true)),
         leaf("Culling", s("CullingOff")),
@@ -1121,7 +1125,7 @@ fn mesh_model_node(id: i64, name: &str) -> Node {
 fn bone_model_node(id: i64, name: &str, local: &[f32; 16], scale: [f32; 3]) -> Node {
     model_node(
         id,
-        &fbx_name(name, "Bone"),
+        name,
         "LimbNode",
         [local[12], local[13], local[14]],
         matrix_to_euler_xyz_deg(local),
@@ -1478,7 +1482,7 @@ fn key_locals(
                 .rotations
                 .get(pick(track.rotations.len(), k))
                 .copied()
-                .unwrap_or(bone.bind_rotation);
+                .unwrap_or_else(|| super::bind_rotation(bone.bind_rotation));
             let local = compose(
                 transform_position(&t, scale_to_cm),
                 transform_rotation(q),
@@ -1494,6 +1498,37 @@ fn key_locals(
 
 fn apply(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|r| m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2])
+}
+
+/// FBX bone names, one per bone. Unreal refuses a file with two bones of one
+/// name (names ignore case), so later repeats get `_2`, `_3`, ... Every file
+/// of a character takes them from the same skeleton, so takes still match.
+fn unique_bone_names(skeleton: &IrSkeleton) -> Vec<String> {
+    let names: Vec<String> = skeleton
+        .bones
+        .iter()
+        .map(|b| fbx_name(&b.name, "Bone"))
+        .collect();
+    // A suffix must not take a name some other bone already has.
+    let mut taken: std::collections::HashSet<String> =
+        names.iter().map(|n| n.to_lowercase()).collect();
+    let mut seen = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(|name| {
+            if seen.insert(name.to_lowercase()) {
+                return name;
+            }
+            let mut n = 2;
+            loop {
+                let next = format!("{name}_{n}");
+                if taken.insert(next.to_lowercase()) {
+                    return next;
+                }
+                n += 1;
+            }
+        })
+        .collect()
 }
 
 /// Names go inside `"Class::<name>"`; FBX has no escape for `"`, and the
@@ -1620,6 +1655,78 @@ mod tests {
         let rest = &fbx[at..];
         let a = rest.find("\ta: ").unwrap() + 4; // array rows are tab-indented `a: `
         rest[a..].lines().next().unwrap()
+    }
+
+    #[test]
+    fn models_inherit_scale_in_parent_times_local_order() {
+        let mut mesh = skinned_mesh();
+        mesh.skeleton.bones[0].bind_scale = [2.0, 1.0, 1.0];
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        mesh.skeleton.bones[1].bind_rotation = [0.0, 0.0, h, h];
+        let mut tip = IrBone::new("tip", 1);
+        tip.bind_translation[0] = 10.0;
+        mesh.skeleton.add_bone(tip);
+        mesh.vertices[1].influences[0].bone = 2;
+        let fbx = export_mesh(&mesh).unwrap();
+        assert_eq!(
+            fbx.matches("\"InheritType\", \"enum\", \"\", \"\",1\n")
+                .count(),
+            4
+        );
+        let tip = fbx.split_once("\"SubDeformer::tip\"").unwrap().1;
+        let link: Vec<f32> = array_after(tip, "TransformLink")
+            .split(',')
+            .map(|x| x.parse().unwrap())
+            .collect();
+        assert!((link[12] - 20.0).abs() < 1e-5 && (link[14] - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn repeated_bone_names_are_made_unique_in_every_file() {
+        let mut character = animated_character();
+        let bones = character.skeleton.bone_count();
+        for name in ["root", "ROOT", "root_2"] {
+            character.skeleton.add_bone(IrBone::new(name, 0));
+            character.mesh.vertices[0].influences.push(IrInfluence {
+                bone: character.skeleton.bone_count() as u32 - 1,
+                weight: 0.1,
+            });
+        }
+        assert_eq!(bones, 2);
+        let names = ["root", "Bip01 L Thigh", "root_3", "ROOT_4", "root_2"];
+        assert_eq!(unique_bone_names(&character.skeleton), names);
+        let mesh = export_character(&character, &[], false, FbxFormat::Ascii).unwrap();
+        let take = export_animation(&character, &character.animations[0], FbxFormat::Ascii);
+        for (file, kinds) in [
+            (mesh, &["Model", "SubDeformer"][..]),
+            (take.unwrap(), &["Model"][..]),
+        ] {
+            let text = String::from_utf8(file).unwrap();
+            for name in &names[2..] {
+                for kind in kinds {
+                    assert!(
+                        text.contains(&format!("\"{kind}::{name}\"")),
+                        "{kind} {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_mesh_uses_character_upright_tilt() {
+        let mut character = animated_character();
+        character.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.0; 3],
+            rotation: [0, -16384, 16384],
+            scale: [1.0; 3],
+        });
+        for format in [FbxFormat::Ascii, FbxFormat::Binary] {
+            assert_eq!(
+                export_mesh_as(&character.mesh, format).unwrap(),
+                export_character(&character, &[], false, format).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -2078,7 +2185,7 @@ mod tests {
                 .collect::<String>()
         };
         assert_eq!(rotations(&scaled), rotations(&unscaled));
-        let global = bind_globals(&mesh.skeleton, None, 1.0)[1];
+        let global = bind_globals(&mesh.skeleton, None, 1.0).unwrap()[1];
         for (col, scale) in [1.0, 0.5, 2.0].into_iter().enumerate() {
             let length = global[col * 4..col * 4 + 3]
                 .iter()
@@ -2286,6 +2393,23 @@ mod tests {
         let mut still = take(1.875);
         still.tracks[0].times.truncate(1);
         assert_eq!(document_rate(&[take(15.0), still]), (30.0, 6));
+    }
+
+    #[test]
+    fn sparse_keys_keep_their_peak_at_48_fps() {
+        let character = animated_character();
+        let mut seq = IrAnimSequence::new("Peak");
+        let mut track = IrBoneTrack::new(0);
+        track.times = vec![0.0, 2.0 / 48.0, 5.0 / 48.0];
+        track.translations = vec![[0.0; 3], [10.0, 0.0, 0.0], [0.0; 3]];
+        seq.tracks.push(track);
+        assert_eq!(document_rate(std::slice::from_ref(&seq)), (48.0, 5));
+        let bytes = export_animation(&character, &seq, FbxFormat::Ascii).unwrap();
+        let fbx = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(
+            array_after(fbx, "KeyValueFloat").split(',').nth(2),
+            Some("10")
+        );
     }
 
     #[test]

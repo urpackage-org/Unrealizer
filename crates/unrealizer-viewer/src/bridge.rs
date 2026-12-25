@@ -863,11 +863,20 @@ pub fn resolve_package_entry(
                 parts.reverse();
                 parts.join(".")
             };
-            if let Some(found) = listing.viewable.iter().find(|e| {
-                matches_class(e)
-                    && e.export_index
-                        .is_some_and(|idx| qualified(idx).eq_ignore_ascii_case(needle))
-            }) {
+            let find_qualified = |want: &str| {
+                listing.viewable.iter().find(|e| {
+                    matches_class(e)
+                        && e.export_index
+                            .is_some_and(|idx| qualified(idx).eq_ignore_ascii_case(want))
+                })
+            };
+            let found = find_qualified(needle).or_else(|| {
+                let stem = path.file_stem().and_then(|s| s.to_str())?;
+                let (first, rest) = needle.split_once('.')?;
+                first.eq_ignore_ascii_case(stem).then_some(())?;
+                find_qualified(rest)
+            });
+            if let Some(found) = found {
                 return Ok(found.clone());
             }
         }
@@ -1131,7 +1140,35 @@ mod tests {
 
         let b = resolve_package_entry(&pkg_path, "GroupB.Dup", Some("StaticMesh"), false).unwrap();
         assert_eq!(b.export_index, Some(3));
+        let full =
+            resolve_package_entry(&pkg_path, "Dups.GroupB.Dup", Some("StaticMesh"), false).unwrap();
+        assert_eq!(full.export_index, Some(3));
+        let full_ci =
+            resolve_package_entry(&pkg_path, "dups.groupb.dup", Some("StaticMesh"), false).unwrap();
+        assert_eq!(full_ci.export_index, Some(3));
+        assert!(
+            resolve_package_entry(&pkg_path, "WrongGroup.Dup", Some("StaticMesh"), false).is_err()
+        );
         assert!(resolve_package_entry(&pkg_path, "GroupC.Dup", Some("StaticMesh"), false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+
+        let upak_dir = test_temp_dir("upak-prefix");
+        let upak_path = upak_dir.join("UPak.u");
+        let upak_bytes = unrealizer_core::package::fixtures::minimal_compact_package(
+            68,
+            false,
+            "StaticMesh",
+            "PyramidMesh",
+        );
+        std::fs::write(&upak_path, upak_bytes).unwrap();
+        let pyramid =
+            resolve_package_entry(&upak_path, "UPak.PyramidMesh", Some("StaticMesh"), false)
+                .unwrap();
+        assert_eq!(pyramid.name, "PyramidMesh");
+        assert!(
+            resolve_package_entry(&upak_path, "Other.PyramidMesh", Some("StaticMesh"), false)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&upak_dir);
     }
 }

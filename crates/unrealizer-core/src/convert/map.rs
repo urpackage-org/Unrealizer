@@ -3787,6 +3787,15 @@ mod tests {
             data[at..at + 4].copy_from_slice(&s.to_le_bytes());
         }
         let ch = ue1::read_character(&pkg, &data).unwrap();
+        assert_eq!(
+            ch.mesh.legacy_placement,
+            Some(crate::ir::mesh::LegacyMeshPlacement {
+                origin: [0., 0., 10.],
+                rotation: [0, -16384, 0],
+                scale: [1., 1., 1.],
+            })
+        );
+        assert_eq!(ch.mesh.vertices[1].position, [12., 0., 10.]);
         let port = crate::ut2004_port::normalize_to_pawn_space(&ch);
         let actor = static_actor(&pkg, &data);
         // Scale +X before yaw -90 maps the left hand to Y=-12.
@@ -3794,13 +3803,31 @@ mod tests {
             assert!((mesh.vertices[1].position[1] + 12.).abs() < 1e-4);
             assert!((mesh.vertices[0].position[0] - 8.).abs() < 1e-4);
         }
+        let doc_uniform = crate::export::gltf::export_character(&uniform, "body.bin").unwrap();
+        let json_uniform: serde_json::Value = serde_json::from_str(&doc_uniform.json).unwrap();
+        let pos_u = json_uniform["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+            .as_u64()
+            .unwrap() as usize;
+        // Uniform keeps yaw and origin unbaked: +X stays on glTF X, +Y (mirrored from -8) stays on glTF Z.
+        assert!(
+            (json_uniform["accessors"][pos_u]["max"][0].as_f64().unwrap() - 6. * 0.5 * 0.01905)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (json_uniform["accessors"][pos_u]["max"][2].as_f64().unwrap() - 8. * 0.5 * 0.01905)
+                .abs()
+                < 1e-5
+        );
         let doc = crate::export::gltf::export_character(&ch, "body.bin").unwrap();
         let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
         let pos = json["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
             .as_u64()
             .unwrap() as usize;
-        let min = json["accessors"][pos]["min"][2].as_f64().unwrap();
-        assert!((min + 12. * 0.01905).abs() < 1e-5);
+        let max_x = json["accessors"][pos]["max"][0].as_f64().unwrap();
+        let max_z = json["accessors"][pos]["max"][2].as_f64().unwrap();
+        assert!((max_x - 12. * 0.01905).abs() < 1e-5);
+        assert!((max_z - 8. * 0.01905).abs() < 1e-5);
         let mesh = ue1::read_skeletal_mesh(&pkg, &data).unwrap();
         let fbx = crate::export::fbx::export_mesh(&mesh).unwrap();
         let vertices = fbx
@@ -3810,8 +3837,11 @@ mod tests {
             .split_once("\ta: ")
             .unwrap()
             .1;
-        let y = vertices.split(',').nth(5).unwrap().parse::<f32>().unwrap();
-        assert!((y + 12. * 1.905).abs() < 1e-4);
+        let mut coords = vertices.split(',');
+        let v1_x = coords.nth(3).unwrap().parse::<f32>().unwrap();
+        let v1_z = coords.nth(1).unwrap().parse::<f32>().unwrap();
+        assert!((v1_x - 12. * 1.905).abs() < 1e-4);
+        assert!(v1_z.abs() < 1e-4);
     }
 
     #[test]

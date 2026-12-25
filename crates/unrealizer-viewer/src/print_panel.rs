@@ -152,6 +152,8 @@ impl Drop for PrintPanel {
     }
 }
 
+const SAVE_AS_SLOT: u64 = 1;
+
 impl PrintPanel {
     fn invalidate_request(&mut self) {
         self.request = self.request.wrapping_add(1);
@@ -161,6 +163,7 @@ impl PrintPanel {
     /// Drop any active or pending preview when a different model or mix takes over.
     pub fn invalidate_preview(&mut self) {
         self.invalidate_request();
+        self.picker.cancel(SAVE_AS_SLOT);
         self.previewing = false;
         self.source = None;
         self.mix = None;
@@ -292,6 +295,7 @@ impl PrintPanel {
                 .join(format!("{stem}-print.{}", self.format.extension()));
             self.output = suggested.display().to_string();
             self.suggested = Some(suggested);
+            self.picker.cancel(SAVE_AS_SLOT);
         }
         self.invalidate_request();
         self.modified = modified;
@@ -771,7 +775,7 @@ impl PrintPanel {
         ui.horizontal(|ui| {
             let picked = self.picker.save_file_button(
                 ui,
-                1,
+                SAVE_AS_SLOT,
                 &mut self.output,
                 "Save 3D Print Model",
                 crate::file_dialog::PRINT_FILTERS,
@@ -1337,5 +1341,24 @@ mod tests {
             .unwrap();
         assert!(panel.ui(&egui::Context::default()).is_empty());
         assert!(!panel.previewing);
+    }
+
+    #[test]
+    fn switching_source_or_invalidating_preview_cancels_save_as_picker() {
+        let mut panel = PrintPanel::default();
+        let ctx = egui::Context::default();
+        assert!(panel.begin_stage(&source("A.ukx")));
+        panel.output = "B-print.3mf".into();
+        panel
+            .picker
+            .queue_test_result(SAVE_AS_SLOT, PathBuf::from("stale-A.3mf"));
+        panel.invalidate_preview();
+        assert_eq!(panel.picker.poll_slot(&ctx, SAVE_AS_SLOT), None);
+
+        panel
+            .picker
+            .queue_test_result(SAVE_AS_SLOT, PathBuf::from("stale-A2.3mf"));
+        assert!(panel.begin_stage(&source("B.ukx")));
+        assert_eq!(panel.picker.poll_slot(&ctx, SAVE_AS_SLOT), None);
     }
 }

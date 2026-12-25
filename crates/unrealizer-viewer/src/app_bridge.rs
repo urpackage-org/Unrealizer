@@ -186,7 +186,7 @@ impl ViewerApp {
         }
     }
 
-    fn install_bridge_loaded_asset(
+    pub(super) fn install_bridge_loaded_asset(
         &mut self,
         ctx: &egui::Context,
         request: LoadRequest,
@@ -219,8 +219,7 @@ impl ViewerApp {
             }
             LoadedAsset::Texture(tex) => {
                 self.active_view.stop_audio();
-                self.print.invalidate_preview();
-                self.stashed_scene = None;
+                self.exit_print_preview_for_non_mesh();
                 self.workspace = Workspace::Viewer;
                 self.log(
                     LogLevel::Ok,
@@ -236,8 +235,7 @@ impl ViewerApp {
             }
             LoadedAsset::Audio(audio) => {
                 self.active_view.stop_audio();
-                self.print.invalidate_preview();
-                self.stashed_scene = None;
+                self.exit_print_preview_for_non_mesh();
                 self.workspace = Workspace::Viewer;
                 self.log(
                     LogLevel::Ok,
@@ -252,8 +250,7 @@ impl ViewerApp {
             }
             LoadedAsset::Text(text) => {
                 self.active_view.stop_audio();
-                self.print.invalidate_preview();
-                self.stashed_scene = None;
+                self.exit_print_preview_for_non_mesh();
                 self.workspace = Workspace::Viewer;
                 self.log(
                     LogLevel::Ok,
@@ -268,8 +265,7 @@ impl ViewerApp {
             }
             LoadedAsset::Script { path, class } => {
                 self.active_view.stop_audio();
-                self.print.invalidate_preview();
-                self.stashed_scene = None;
+                self.exit_print_preview_for_non_mesh();
                 self.workspace = Workspace::Script;
                 self.script.open_package_class(ctx, &path, class);
                 self.log(

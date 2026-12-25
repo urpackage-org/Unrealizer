@@ -274,7 +274,8 @@ fn added_options(existing: &[Value]) -> Vec<Value> {
                     kept.push(Value::from(value));
                 }
             }
-            _ => return Vec::new(),
+            Some(_) => {}
+            None => return Vec::new(),
         }
     }
     while let Some(&word) = words.next() {
@@ -628,5 +629,21 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&jan).unwrap()).unwrap();
         assert_eq!(v["mcpSettings"]["toolCallTimeoutSeconds"], 30);
         assert_eq!(v["mcpServers"]["unrealizer"]["active"], true);
+    }
+
+    #[test]
+    fn added_options_skips_launcher_command_before_mcp() {
+        let existing = vec![
+            Value::from("/usr/bin/unrealizer"),
+            Value::from("mcp"),
+            Value::from("--timeout"),
+            Value::from("600"),
+        ];
+        assert_eq!(
+            added_options(&existing),
+            vec![Value::from("--timeout"), Value::from("600")]
+        );
+        let missing = vec![Value::from("/usr/bin/unrealizer"), Value::from("serve")];
+        assert!(added_options(&missing).is_empty());
     }
 }

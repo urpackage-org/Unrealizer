@@ -370,16 +370,7 @@ impl AudioViewState {
         };
         let path = write_temp_audio(bytes, ext)?;
 
-        let mut candidates: Vec<(&str, Vec<&str>)> = vec![
-            ("pw-play", vec![]),
-            ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
-            ("paplay", vec![]),
-        ];
-        if ext.eq_ignore_ascii_case("wav") {
-            candidates.push(("aplay", vec![]));
-        } else {
-            candidates.push(("mpv", vec!["--no-video", "--really-quiet"]));
-        }
+        let candidates = audio_player_candidates(ext);
 
         for (bin, args) in candidates {
             let mut cmd = std::process::Command::new(bin);
@@ -453,6 +444,19 @@ fn write_temp_audio(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
 }
 
 /// What to say when nothing on this system can play the sound.
+fn audio_player_candidates(ext: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut candidates = vec![
+        ("pw-play", vec![]),
+        ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+        ("paplay", vec![]),
+    ];
+    if ext.eq_ignore_ascii_case("wav") {
+        candidates.push(("aplay", vec![]));
+    }
+    candidates.push(("mpv", vec!["--no-video", "--really-quiet"]));
+    candidates
+}
+
 fn no_player_message(format: &str) -> String {
     if cfg!(windows) {
         format!(
@@ -1288,8 +1292,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Texture(tex)) => {
                     self.active_view.stop_audio();
-                    self.print.invalidate_preview();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
                     self.log(
@@ -1307,8 +1310,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Audio(audio)) => {
                     self.active_view.stop_audio();
-                    self.print.invalidate_preview();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
                     self.log(
@@ -1330,8 +1332,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Text(text)) => {
                     self.active_view.stop_audio();
-                    self.print.invalidate_preview();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
                     self.log(
@@ -1347,8 +1348,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Script { path, class }) => {
                     self.active_view.stop_audio();
-                    self.print.invalidate_preview();
-                    self.stashed_scene = None;
+                    self.exit_print_preview_for_non_mesh();
                     self.workspace = Workspace::Script;
                     self.script.open_package_class(ctx, &path, class);
                     self.log(
@@ -2436,22 +2436,7 @@ impl ViewerApp {
                     self.scene.set_single(*mesh);
                     self.reset_material_state_from_scene();
                 }
-                PrintAction::RestoreAsset => {
-                    if let Some((s, (originals, summaries))) = self.stashed_scene.take() {
-                        // Its older revision differs from the preview's, so
-                        // the viewport re-uploads it.
-                        self.scene = s;
-                        self.model_gen = self.model_gen.wrapping_add(1);
-                        self.original_materials = originals;
-                        self.material_summaries = summaries;
-                        self.editing_material_slot = None;
-                        self.material_picker.invalidate_pending();
-                        // The animation bar reset to the bind pose when the
-                        // preview replaced the asset; match it, or the asset
-                        // comes back frozen mid-animation.
-                        self.scene.set_pose(0, None);
-                    }
-                }
+                PrintAction::RestoreAsset => self.restore_stashed_scene(),
                 PrintAction::Log(ok, text) => {
                     self.log(if ok { LogLevel::Ok } else { LogLevel::Error }, text)
                 }
@@ -3023,6 +3008,29 @@ impl ViewerApp {
         }
     }
 
+    fn restore_stashed_scene(&mut self) {
+        if let Some((s, (originals, summaries))) = self.stashed_scene.take() {
+            // Its older revision differs from the preview's, so
+            // the viewport re-uploads it.
+            self.scene = s;
+            self.model_gen = self.model_gen.wrapping_add(1);
+            self.original_materials = originals;
+            self.material_summaries = summaries;
+            self.editing_material_slot = None;
+            self.material_picker.invalidate_pending();
+            // The animation bar reset to the bind pose when the
+            // preview replaced the asset; match it, or the asset
+            // comes back frozen mid-animation.
+            self.scene.set_pose(0, None);
+        }
+    }
+
+    pub(super) fn exit_print_preview_for_non_mesh(&mut self) {
+        self.restore_stashed_scene();
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
+    }
+
     fn show_builder_viewport(&mut self, mix: Option<ShownMix>) {
         self.invalidate_loads();
         self.pending_load = None;
@@ -3036,7 +3044,6 @@ impl ViewerApp {
             .as_ref()
             .filter(|s| loaders::is_recipe_file(&s.path))
             .cloned();
-        self.selected = recipe.clone();
         self.model_source = recipe;
         self.show_viewport();
     }
@@ -5697,7 +5704,7 @@ mod tests {
         assert!(app.loading.is_none());
         assert!(app.open_with.is_none());
         assert!(app.autoplay.is_none());
-        assert!(app.selected.is_none());
+        assert!(app.selected.as_ref() == Some(&req));
         assert_eq!(app.shown_mix, mix);
 
         app.handle_print_actions(vec![PrintAction::RestoreAsset]);
@@ -6001,5 +6008,87 @@ mod tests {
             "class Hero extends Bot;\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_mesh_loads_restore_stashed_print_preview_scene() {
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-preview-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let uc = dir.join("Hero.uc");
+        std::fs::write(&uc, "class Hero extends Actor;\n").unwrap();
+
+        let make_non_mesh = || {
+            vec![
+                LoadedAsset::Texture(texture()),
+                LoadedAsset::Audio(ViewAudio {
+                    name: "blip".into(),
+                    source: "blip.wav".into(),
+                    format: "PCM".into(),
+                    extension: "wav".into(),
+                    bytes: vec![0; 4],
+                    sample_rate: Some(8000),
+                    channels: Some(1),
+                    duration_secs: Some(0.01),
+                    playback_wav: None,
+                    waveform: Vec::new(),
+                }),
+                LoadedAsset::Text(ViewText {
+                    name: "notes.txt".into(),
+                    source: "notes.txt".into(),
+                    path: Some(dir.join("notes.txt")),
+                    text: "hello".into(),
+                    saved: "hello".into(),
+                    language: "TXT".into(),
+                }),
+                LoadedAsset::Script {
+                    path: uc.clone(),
+                    class: None,
+                },
+            ]
+        };
+
+        for asset in make_non_mesh() {
+            let mut app = app();
+            app.scene.set_single(mesh("original"));
+            app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+            assert_eq!(app.scene.models()[0].mesh.name, "preview");
+            assert!(app.stashed_scene.is_some());
+            let req = request("asset");
+            app.selected = Some(req.clone());
+            app.tx.send((app.load_gen, req, Ok(asset), 0.0)).unwrap();
+            app.poll_loads(&ctx);
+            assert!(app.stashed_scene.is_none());
+            assert_eq!(app.scene.models()[0].mesh.name, "original");
+        }
+
+        for asset in make_non_mesh() {
+            let mut app = app();
+            app.scene.set_single(mesh("original"));
+            app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+            assert!(app.stashed_scene.is_some());
+            app.install_bridge_loaded_asset(&ctx, request("asset"), "asset", asset, 0.0);
+            assert!(app.stashed_scene.is_none());
+            assert_eq!(app.scene.models()[0].mesh.name, "original");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_player_candidates_keep_mpv_fallback() {
+        let wav: Vec<&str> = audio_player_candidates("wav")
+            .into_iter()
+            .map(|(bin, _)| bin)
+            .collect();
+        let ogg: Vec<&str> = audio_player_candidates("ogg")
+            .into_iter()
+            .map(|(bin, _)| bin)
+            .collect();
+        assert!(wav.contains(&"aplay"), "{wav:?}");
+        assert!(wav.contains(&"mpv"), "{wav:?}");
+        assert!(!ogg.contains(&"aplay"), "{ogg:?}");
+        assert!(ogg.contains(&"mpv"), "{ogg:?}");
     }
 }

@@ -246,11 +246,44 @@ impl TextEncoding {
         })
     }
 
-    /// Whether at least half of `bytes`, read this way, are characters below
-    /// U+0100. One-byte text without NULs never is.
+    /// Whether `bytes`, read this way, look like BOM-less UTF-16: either at
+    /// least half are characters below U+0100, or there is a consistent run of
+    /// ASCII text characters padded with NULs in this endianness only.
     fn mostly_narrow(self, bytes: &[u8]) -> bool {
-        let narrow = self.units(bytes).filter(|u| (1..0x100).contains(u)).count();
-        narrow > 0 && narrow * 2 >= bytes.len() / 2
+        let mut narrow = 0usize;
+        let mut ascii_text = 0usize;
+        let mut null_units = 0usize;
+        let mut other_nuls = 0usize;
+        let mut other_ascii_nuls = 0usize;
+        for &chunk in bytes.as_chunks::<2>().0 {
+            let (lo, hi) = match self {
+                TextEncoding::Utf16Be | TextEncoding::Utf16BeNoBom => (chunk[1], chunk[0]),
+                _ => (chunk[0], chunk[1]),
+            };
+            let u = u16::from_le_bytes([lo, hi]);
+            if (1..0x100).contains(&u) {
+                narrow += 1;
+            }
+            if matches!(u, 0x09 | 0x0A | 0x0D | 0x20..=0x7E) {
+                ascii_text += 1;
+            }
+            if u == 0 {
+                null_units += 1;
+            } else if lo == 0 {
+                other_nuls += 1;
+                if matches!(hi, 0x09 | 0x0A | 0x0D | 0x20..=0x7E) {
+                    other_ascii_nuls += 1;
+                }
+            }
+        }
+        if narrow > 0 && narrow * 2 >= bytes.len() / 2 {
+            return true;
+        }
+        bytes.len().is_multiple_of(2)
+            && null_units == 0
+            && ascii_text >= 4
+            && other_ascii_nuls == 0
+            && narrow > other_nuls * 4
     }
 
     /// The text of a file, without its byte order mark.
@@ -429,5 +462,31 @@ mod tests {
             "重".as_bytes(),
             "a character Latin-1 has no byte for"
         );
+    }
+
+    #[test]
+    fn non_ascii_bomless_utf16le_ini_keeps_encoding() {
+        let text = format!(
+            ";{}\r\n[Editor.EditorEngine]\r\nEditPackages=Hero\r\n",
+            "\u{65e5}".repeat(80)
+        );
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoding = TextEncoding::of(&le);
+        assert_eq!(encoding, TextEncoding::Utf16LeNoBom);
+        assert_eq!(encoding.decode(&le), text);
+        assert_eq!(encoding.encode(&text), le);
+
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(TextEncoding::of(&be), TextEncoding::Utf16BeNoBom);
+
+        // Plain UTF-8 CJK, Latin-1, and NUL-delimited ASCII must not look like UTF-16.
+        assert_eq!(TextEncoding::of(text.as_bytes()), TextEncoding::Utf8);
+        let latin1 = format!(";{}\r\n[Sec]\r\nK=caf\u{e9}\r\n", "a".repeat(20))
+            .chars()
+            .map(|c| c as u8)
+            .collect::<Vec<_>>();
+        assert_eq!(TextEncoding::of(&latin1), TextEncoding::Latin1);
+        assert_eq!(TextEncoding::of(b"abcd\0efgh\0"), TextEncoding::Utf8);
+        assert_eq!(TextEncoding::of(b"abc\0defg\0hi\0"), TextEncoding::Utf8);
     }
 }

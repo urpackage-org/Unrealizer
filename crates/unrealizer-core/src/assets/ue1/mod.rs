@@ -172,15 +172,38 @@ pub fn read_character_named(
     }
 
     // Physical glTF and FBX exports take a scalar unit conversion. Bake unequal
-    // axes once, after loading any animation keys, and keep uniform imports intact.
+    // axes once, after loading any animation keys, while leaving origin and
+    // rotation unbaked to match uniform UE1 imports.
     if character
         .mesh
         .legacy_placement
         .is_some_and(|p| p.nonuniform())
     {
-        crate::ut2004_port::precision::bake_pawn_placement(&mut character);
+        bake_nonuniform_scale(&mut character);
     }
     Ok(character)
+}
+
+fn bake_nonuniform_scale(out: &mut IrCharacter) {
+    let Some(p) = out.mesh.legacy_placement.filter(|p| p.nonuniform()) else {
+        return;
+    };
+    let scale = p.scale_axes();
+    out.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+        origin: [0.0; 3],
+        rotation: [0; 3],
+        scale,
+    });
+    crate::ut2004_port::precision::bake_pawn_placement(out);
+    out.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+        origin: [
+            p.origin[0] * scale[0],
+            p.origin[1] * scale[1],
+            p.origin[2] * scale[2],
+        ],
+        rotation: p.rotation,
+        scale: [1.0, 1.0, 1.0],
+    });
 }
 
 fn character_from_mesh(mesh: IrSkeletalMesh) -> IrCharacter {
@@ -236,7 +259,7 @@ fn read_mesh_export(
     let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data, skinned)?;
     if mesh.legacy_placement.is_some_and(|p| p.nonuniform()) {
         let mut character = character_from_mesh(mesh);
-        crate::ut2004_port::precision::bake_pawn_placement(&mut character);
+        bake_nonuniform_scale(&mut character);
         Ok(character.mesh)
     } else {
         Ok(mesh)

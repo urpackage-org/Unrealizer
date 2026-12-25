@@ -222,6 +222,18 @@ impl Default for ScriptEditor {
     }
 }
 
+fn has_uc_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("uc"))
+        })
+    })
+}
+
 impl ScriptEditor {
     /// True when any open script buffer has unsaved edits.
     pub fn has_dirty_buffers(&self) -> bool {
@@ -857,7 +869,7 @@ impl ScriptEditor {
             .current_install()
             .and_then(|i| compile::plan(i, &m.package).ok())
             .map_or_else(|| system.join(format!("{}.u", m.package)), |p| p.output);
-        if built.is_file() && !classes.is_dir() {
+        if built.is_file() && !has_uc_files(&classes) {
             self.note(
                 theme::error(),
                 format!(
@@ -2703,6 +2715,11 @@ mod tests {
 
             // With its sources it is the user's own mod.
             std::fs::create_dir_all(root.join("Alpha/Classes")).unwrap();
+            std::fs::write(
+                root.join("Alpha/Classes/Existing.uc"),
+                "class Existing extends Actor;\r\n",
+            )
+            .unwrap();
             ed.create_mod(&test_mod());
             assert!(!ed.buffers.is_empty());
         });
@@ -2927,6 +2944,63 @@ mod tests {
         ed.discard_buffer(i);
         assert!(ed.buffers.is_empty());
         assert!(ed.index.find("MyMutator").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ut3_create_mod_refuses_existing_package_with_empty_classes_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-ut3-empty-classes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let steamapps = dir.join("steamapps");
+        let root = steamapps.join("common/Unreal Tournament 3");
+        let user = steamapps.join(
+            "compatdata/13210/pfx/drive_c/users/steamuser/Documents/My Games/Unreal Tournament 3/UTGame",
+        );
+        let wine = steamapps.join("common/Proton/files/bin/wine");
+        let classes = user.join("Src/Alpha/Classes");
+        let script_dir = user.join("Unpublished/CookedPC/Script");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&classes).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(wine.parent().unwrap()).unwrap();
+        std::fs::write(&wine, "").unwrap();
+        let built = script_dir.join("Alpha.u");
+        std::fs::write(&built, b"existing").unwrap();
+
+        let mut ed = ScriptEditor {
+            installs: vec![GameInstall {
+                game: Game::Ut3,
+                root,
+            }],
+            install: Some(0),
+            ..Default::default()
+        };
+        ed.create_mod(&NewMod {
+            kind: templates::TemplateKind::Mutator,
+            dialect: Dialect::Ue3,
+            package: "Alpha".into(),
+            name: "AlphaActor".into(),
+        });
+        assert!(!classes.join("AlphaActor.uc").exists());
+        assert_eq!(std::fs::read(&built).unwrap(), b"existing");
+        assert!(ed
+            .messages
+            .iter()
+            .any(|(_, msg)| msg.contains("already exists. Pick another package name.")));
+
+        // Once the folder actually contains a .uc source file, it is treated as owned.
+        std::fs::write(classes.join("Owned.uc"), "class Owned extends Actor;\r\n").unwrap();
+        ed.create_mod(&NewMod {
+            kind: templates::TemplateKind::Mutator,
+            dialect: Dialect::Ue3,
+            package: "Alpha".into(),
+            name: "AlphaActor".into(),
+        });
+        assert!(classes.join("AlphaActor.uc").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

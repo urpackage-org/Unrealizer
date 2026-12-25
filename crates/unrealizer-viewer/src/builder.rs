@@ -902,7 +902,10 @@ impl CharacterBuilder {
             .result
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("build first"))?;
-        let name = sanitize_name(&self.name);
+        let name = unrealizer_core::export::gltf::sanitize_file_stem(
+            &sanitize_name(&self.name),
+            "character",
+        );
         let bin = format!("{name}.bin");
         let doc = export_closure(mixed, &bin, "textures")?;
         let mut out = HashMap::new();
@@ -1666,9 +1669,14 @@ mod tests {
         let path = dir.join("locked.recipe.json");
         std::fs::write(&path, b"keep-me").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
-        let res = KnownFile::default().check(&path, b"overwrite");
+        let res = KnownFile::default().check(&path, b"keep-me");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(res.is_err(), "unreadable existing file must not pass check");
+        let err = res.expect_err("unreadable existing file must not pass check");
+        assert!(
+            !err.to_string().contains("already holds something else"),
+            "expected read error, got overwrite prompt: {err}"
+        );
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep-me");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1708,6 +1716,53 @@ mod tests {
         assert_eq!(second, dir.join("Hero_1"));
         assert_eq!(std::fs::read(first.join("Hero.gltf")).unwrap(), b"edited");
         assert!(second.join("Hero.gltf").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_windows_character_names_sanitize_payload_files_and_bin_uri() {
+        use unrealizer_core::ir::{closure::CharacterSource, IrCharacter, IrMeshSection, IrVertex};
+        let dir = std::env::temp_dir().join(format!("char-reserved-{}", getrandom::u64().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for raw in ["CON", "NUL"] {
+            let mut ch = IrCharacter::new(raw);
+            ch.mesh.vertices = vec![
+                IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ];
+            ch.mesh.indices = vec![0, 1, 2];
+            ch.mesh.sections.push(IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 3,
+            });
+            let mut b = CharacterBuilder {
+                name: raw.into(),
+                export_dir: dir.display().to_string(),
+                result: Some(CharacterClosure::new(
+                    CharacterSource::ActorXPsk {
+                        path: "x.psk".into(),
+                    },
+                    ch,
+                )),
+                ..Default::default()
+            };
+            let out = b.export().unwrap();
+            let safe = format!("_{raw}");
+            assert_eq!(
+                out.file_name().and_then(|s| s.to_str()),
+                Some(safe.as_str())
+            );
+            let gltf_path = out.join(format!("{safe}.gltf"));
+            assert!(gltf_path.is_file());
+            assert!(out.join(format!("{safe}.bin")).is_file());
+            assert!(!out.join(format!("{raw}.gltf")).exists());
+            assert!(!out.join(format!("{raw}.bin")).exists());
+            let gltf_json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&gltf_path).unwrap()).unwrap();
+            assert_eq!(gltf_json["buffers"][0]["uri"], format!("{safe}.bin"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

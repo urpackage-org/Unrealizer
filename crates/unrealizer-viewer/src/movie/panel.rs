@@ -1255,9 +1255,7 @@ mod tests {
             .picker
             .poll_slot(&egui::Context::default(), SAVE_AS_SLOT);
         assert!(polled.is_none());
-        if let Some(late) = polled {
-            panel.finish_save_as(late, &mut events);
-        }
+        panel.finish_save_as(path.clone(), &mut events);
         assert!(!path.exists() && panel.file.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

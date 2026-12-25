@@ -1507,7 +1507,10 @@ pub fn weapon_payloads(
         }
         Ok(gltf.to_string_lossy().replace('\\', "/"))
     };
-    let name = crate::games::sanitize_name(&weapon.name);
+    let name = crate::export::gltf::sanitize_file_stem(
+        &crate::games::sanitize_name(&weapon.name),
+        "weapon",
+    );
     let mesh = closure_files(Path::new(""), &name, &weapon.closure)?;
 
     let mut used: Vec<&String> = weapon
@@ -1524,7 +1527,8 @@ pub fn weapon_payloads(
             continue;
         };
         let Some(c) = &p.mesh else { continue };
-        let stem = crate::games::sanitize_name(id);
+        let stem =
+            crate::export::gltf::sanitize_file_stem(&crate::games::sanitize_name(id), "projectile");
         let mut dir = stem.clone();
         let mut suffix = 1;
         while !directories.insert(dir.to_ascii_lowercase()) {
@@ -1532,7 +1536,11 @@ pub fn weapon_payloads(
             suffix += 1;
         }
         let prefix = Path::new("projectiles").join(dir);
-        let file = closure_files(&prefix, &crate::games::sanitize_name(&c.character.name), c)?;
+        let proj_name = crate::export::gltf::sanitize_file_stem(
+            &crate::games::sanitize_name(&c.character.name),
+            "projectile",
+        );
+        let file = closure_files(&prefix, &proj_name, c)?;
         projectile_files.insert(id.clone(), file);
     }
 

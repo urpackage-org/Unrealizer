@@ -821,7 +821,13 @@ impl WeaponBuilder {
             .ok_or_else(|| anyhow::anyhow!("build first"))?;
         let (_, projectiles) = self.loaded();
         let mut files = weapon_payloads(&recipe, weapon, &projectiles)?;
-        let sidecar = PathBuf::from(format!("{}.recipe.json", sanitize_name(&weapon.name)));
+        let sidecar = PathBuf::from(format!(
+            "{}.recipe.json",
+            unrealizer_core::export::gltf::sanitize_file_stem(
+                &sanitize_name(&weapon.name),
+                "weapon",
+            )
+        ));
         let (_, bytes) = files
             .iter_mut()
             .find(|(path, _)| *path == sidecar)
@@ -1948,5 +1954,84 @@ mod tests {
         );
         assert!(!dir.join("ForeignWeapon/Classes/ForeignWeapon.uc").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_windows_weapon_names_sanitize_payload_files_sidecar_and_bin_uri() {
+        use unrealizer_core::ir::{
+            closure::{CharacterClosure, CharacterSource},
+            IrCharacter, IrMeshSection, IrVertex,
+        };
+        use unrealizer_core::mixer::weapon::MixedWeapon;
+
+        for raw in ["CON", "NUL"] {
+            let mut ch = IrCharacter::new(raw);
+            ch.mesh.vertices = vec![
+                IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ];
+            ch.mesh.indices = vec![0, 1, 2];
+            ch.mesh.sections.push(IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 3,
+            });
+            let closure = CharacterClosure::new(
+                CharacterSource::ActorXPsk {
+                    path: "x.psk".into(),
+                },
+                ch,
+            );
+            let loaded = LoadedWeapon {
+                id: raw.into(),
+                closure: closure.clone(),
+                class_info: None,
+            };
+            let reference = WeaponSourceRef {
+                package: PathBuf::from("x.ukx"),
+                asset: Some(raw.into()),
+                ..Default::default()
+            };
+            let analysis = analyze(&loaded.closure, &reference);
+            let mut b = WeaponBuilder {
+                name: raw.into(),
+                sources: vec![Arc::new(Source {
+                    id: raw.into(),
+                    label: raw.into(),
+                    reference,
+                    weapon: loaded,
+                    analysis,
+                })],
+                base: 0,
+                result: Some(MixedWeapon {
+                    name: raw.into(),
+                    closure,
+                    parts: BTreeMap::new(),
+                    sockets: Vec::new(),
+                    fire_modes: Vec::new(),
+                }),
+                ..Default::default()
+            };
+            let files = b.payloads().unwrap();
+            let safe = format!("_{raw}");
+            let names: Vec<String> = files
+                .iter()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .collect();
+            assert!(names.contains(&format!("{safe}.gltf")), "{names:?}");
+            assert!(names.contains(&format!("{safe}.bin")), "{names:?}");
+            assert!(names.contains(&format!("{safe}.recipe.json")), "{names:?}");
+            assert!(!names.contains(&format!("{raw}.gltf")), "{names:?}");
+            assert!(!names.contains(&format!("{raw}.bin")), "{names:?}");
+            assert!(!names.contains(&format!("{raw}.recipe.json")), "{names:?}");
+            let gltf_bytes = &files
+                .iter()
+                .find(|(p, _)| p.as_path() == Path::new(&format!("{safe}.gltf")))
+                .unwrap()
+                .1;
+            let gltf_json: serde_json::Value = serde_json::from_slice(gltf_bytes).unwrap();
+            assert_eq!(gltf_json["buffers"][0]["uri"], format!("{safe}.bin"));
+        }
     }
 }

@@ -246,27 +246,36 @@ fn ir_quat(q: [f32; 4]) -> Quat {
     Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GltfMorphTarget {
+    pub node_index: usize,
+    pub mesh_index: usize,
+    pub prim_index: usize,
+}
+
 /// The exporter writes one mesh with shared targets and a run of consecutive frames.
 pub(crate) fn load_gltf_morphs(
     out: &mut crate::scene::ViewMesh,
     doc: &gltf::Document,
     buffers: &[gltf::buffer::Data],
+    target: GltfMorphTarget,
+    skeletal_anim_indices: &[usize],
 ) -> Option<()> {
     use gltf::animation::{util::ReadOutputs, Interpolation};
     let skin = std::sync::Arc::get_mut(out.skin.as_mut()?)?;
-    let node = doc.nodes().find(|n| {
-        n.mesh().is_some_and(|m| {
-            m.primitives().next().is_some_and(|p| {
-                p.morph_targets().count() > 0
-                    && p.get(&gltf::Semantic::Positions)
-                        .is_some_and(|a| a.count() == out.positions.len())
-            })
-        })
-    })?;
-    let prim = node.mesh()?.primitives().next()?;
+    let node = doc.nodes().find(|n| n.index() == target.node_index)?;
+    let mesh = node.mesh().filter(|m| m.index() == target.mesh_index)?;
+    let prim = mesh.primitives().find(|p| p.index() == target.prim_index)?;
+    if prim.morph_targets().count() == 0
+        || !prim
+            .get(&gltf::Semantic::Positions)
+            .is_some_and(|a| a.count() == out.positions.len())
+    {
+        return None;
+    }
     let count = prim.morph_targets().count();
     let buffer = |b: gltf::Buffer| buffers.get(b.index()).map(|d| d.0.as_slice());
-    let read_run = |anim: gltf::Animation| {
+    let read_run = |(ai, anim): (usize, gltf::Animation)| {
         let mut weights_ch = anim.channels().filter(|ch| {
             ch.target().node().index() == node.index()
                 && ch.target().property() == gltf::animation::Property::MorphTargetWeights
@@ -301,19 +310,25 @@ pub(crate) fn load_gltf_morphs(
         {
             return None;
         }
-        Some(ViewAnimation {
-            name: anim.name()?.to_owned(),
-            duration: num_frames as f32 / rate,
-            frame_count: num_frames.try_into().ok()?,
-            tracks: vec![],
-            morph: Some(MorphRun {
-                start_frame,
-                num_frames,
-                rate,
-            }),
-        })
+        Some((
+            ai,
+            ViewAnimation {
+                name: anim
+                    .name()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Anim {ai}")),
+                duration: num_frames as f32 / rate,
+                frame_count: num_frames.try_into().ok()?,
+                tracks: vec![],
+                morph: Some(MorphRun {
+                    start_frame,
+                    num_frames,
+                    rate,
+                }),
+            },
+        ))
     };
-    let mut runs = doc.animations().filter_map(read_run).peekable();
+    let mut runs = doc.animations().enumerate().filter_map(read_run).peekable();
     runs.peek()?;
     let to_unreal = |p| {
         let v = skin.base.transform_vector3(Vec3::from(p));
@@ -334,19 +349,19 @@ pub(crate) fn load_gltf_morphs(
         flipped: true,
     });
     out.morph_target_count = count;
-    for run in runs {
-        if let Some(existing) = skin
-            .animations
-            .iter_mut()
-            .find(|a| a.name == run.name && a.morph.is_none())
-        {
-            existing.morph = run.morph;
-            existing.duration = existing.duration.max(run.duration);
-            existing.frame_count = existing.frame_count.max(run.frame_count);
-        } else {
-            out.animation_names.push(run.name.clone());
-            skin.animations.push(run);
+    for (ai, run) in runs {
+        if let Some(pos) = skeletal_anim_indices.iter().position(|&idx| idx == ai) {
+            if let Some(existing) = skin.animations.get_mut(pos) {
+                if existing.morph.is_none() {
+                    existing.morph = run.morph;
+                    existing.duration = existing.duration.max(run.duration);
+                    existing.frame_count = existing.frame_count.max(run.frame_count);
+                    continue;
+                }
+            }
         }
+        out.animation_names.push(run.name.clone());
+        skin.animations.push(run);
     }
     Some(())
 }
@@ -1359,11 +1374,145 @@ mod tests {
             vec![],
         )
         .map(std::sync::Arc::new);
-        load_gltf_morphs(&mut view, &doc, &buffers).unwrap();
+        load_gltf_morphs(
+            &mut view,
+            &doc,
+            &buffers,
+            GltfMorphTarget {
+                node_index: 0,
+                mesh_index: 0,
+                prim_index: 0,
+            },
+            &[],
+        )
+        .unwrap();
         assert_eq!(view.animation_names, ["Jump"]);
         let skin = view.skin.unwrap();
         let half = skin.pose(&skin.animations[0], 0.05, &view.positions, &view.normals);
         assert!((half.positions[0][2] - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn load_gltf_morphs_merges_by_animation_index_not_name_and_labels_unnamed() {
+        use unrealizer_core::ir::{
+            ExportScaleMode, IrCharacter, IrMeshSection, IrMorphSequence, IrMorphTarget,
+        };
+        let mut ch = IrCharacter::new("test");
+        ch.mesh.vertices = vec![rig().0.vertices[0].clone()];
+        ch.mesh.indices = vec![0, 0, 0];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let mut up = IrMorphTarget::new("up");
+        up.position_deltas = vec![[0.0, 0.0, 4.0]];
+        ch.mesh.morph_targets.push(up);
+        ch.mesh.morph_sequences.push(IrMorphSequence {
+            name: "Jump".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 10.0,
+        });
+        let glb = unrealizer_core::export::gltf::export_character_glb_with_scale(
+            &ch,
+            ExportScaleMode::RawUu,
+        )
+        .unwrap();
+        // Rebuild GLB with an extra animation entry sharing the same name "Jump"
+        // (and an unnamed morph-only clip) while keeping the binary buffer intact.
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let mut json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let bin_start = 20 + json_len + 8;
+        let bin = &glb[bin_start..];
+        let base_anim = json["animations"][0].clone();
+        let mut unnamed = base_anim.clone();
+        unnamed.as_object_mut().unwrap().remove("name");
+        json["animations"] = serde_json::Value::Array(vec![
+            serde_json::json!({"name": "Jump", "channels": [], "samplers": []}),
+            base_anim,
+            unnamed,
+        ]);
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut rebuilt = Vec::with_capacity(total);
+        rebuilt.extend_from_slice(b"glTF");
+        rebuilt.extend_from_slice(&2u32.to_le_bytes());
+        rebuilt.extend_from_slice(&(total as u32).to_le_bytes());
+        rebuilt.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(b"JSON");
+        rebuilt.extend_from_slice(&json_bytes);
+        rebuilt.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(b"BIN\0");
+        rebuilt.extend_from_slice(bin);
+
+        let (doc, buffers, _) = gltf::import_slice(&rebuilt).unwrap();
+        let make_view = |skel_name: &str| {
+            let mut view = crate::scene::ViewMesh::from_ir(
+                &rig().0,
+                crate::scene::AssetKind::Character,
+                "test",
+                &[],
+            );
+            view.animation_names = vec![skel_name.into()];
+            view.skin = Skin::from_gltf(
+                vec![None],
+                vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)],
+                vec![Mat4::IDENTITY],
+                vec![vec![(0, 1.0)]],
+                vec![ViewAnimation {
+                    name: skel_name.into(),
+                    duration: 1.0,
+                    frame_count: 2,
+                    tracks: vec![],
+                    morph: None,
+                }],
+            )
+            .map(std::sync::Arc::new);
+            view
+        };
+
+        // Skeletal clip came from glTF animation index 0; morph clips are at 1 ("Jump") and 2 (unnamed).
+        let mut distinct = make_view("Jump");
+        load_gltf_morphs(
+            &mut distinct,
+            &doc,
+            &buffers,
+            GltfMorphTarget {
+                node_index: 0,
+                mesh_index: 0,
+                prim_index: 0,
+            },
+            &[0],
+        )
+        .unwrap();
+        assert_eq!(distinct.animation_names, ["Jump", "Jump", "Anim 2"]);
+        let skin = distinct.skin.unwrap();
+        assert!(skin.animations[0].morph.is_none());
+        assert!(skin.animations[1].morph.is_some());
+        assert!(skin.animations[2].morph.is_some());
+
+        // When the skeletal clip shares glTF animation index 1 with the morph clip, they merge.
+        let mut merged = make_view("Jump");
+        load_gltf_morphs(
+            &mut merged,
+            &doc,
+            &buffers,
+            GltfMorphTarget {
+                node_index: 0,
+                mesh_index: 0,
+                prim_index: 0,
+            },
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(merged.animation_names, ["Jump", "Anim 2"]);
+        let skin = merged.skin.unwrap();
+        assert!(skin.animations[0].morph.is_some());
+        assert!(skin.animations[1].morph.is_some());
     }
 
     #[test]

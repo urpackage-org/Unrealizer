@@ -3252,6 +3252,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
     let mut generated_normals = Vec::new();
     let mut vertex_sets = HashMap::new();
     let mut vertex_influences: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut imported_morphs: Vec<(crate::anim::GltfMorphTarget, usize, usize)> = Vec::new();
 
     for node in &nodes {
         let Some(&node_world) = world.get(&node.index()) else {
@@ -3341,6 +3342,17 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 }
             };
             let count = vertex_sets[&key].1;
+            if prim.morph_targets().count() > 0 {
+                imported_morphs.push((
+                    crate::anim::GltfMorphTarget {
+                        node_index: node.index(),
+                        mesh_index: mesh.index(),
+                        prim_index: prim.index(),
+                    },
+                    base as usize,
+                    count as usize,
+                ));
+            }
             let first_index = out.indices.len() as u32;
             match reader.read_indices() {
                 Some(idx) => {
@@ -3395,6 +3407,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         }
     }
 
+    let mut anim_indices = Vec::new();
     if joint_count > 0 {
         let mut parents = Vec::with_capacity(joint_count);
         let mut bind_local = Vec::with_capacity(joint_count);
@@ -3494,6 +3507,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                         tracks[slot] = tracks[source].clone();
                     }
                 }
+                anim_indices.push(ai);
                 anims.push(crate::anim::ViewAnimation::from_raw_tracks(name, tracks));
             }
         }
@@ -3509,25 +3523,25 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             out.animation_names = sk.animations.iter().map(|a| a.name.clone()).collect();
         }
     }
+    let morph_target = imported_morphs
+        .into_iter()
+        .find(|&(_, base, count)| base == 0 && count == out.positions.len())
+        .map(|(target, _, _)| target);
     if out.skin.is_none() && doc.animations().next().is_some() {
-        let morph_base = nodes.iter().find_map(|n| {
-            let prim = n.mesh()?.primitives().next()?;
-            let ok = prim.morph_targets().count() > 0
-                && prim
-                    .get(&gltf::Semantic::Positions)
-                    .is_some_and(|a| a.count() == out.positions.len());
-            ok.then(|| world.get(&n.index()).copied().unwrap_or(Mat4::IDENTITY))
-        });
-        if let Some(base) = morph_base {
+        if let Some(target) = morph_target {
+            let base = world
+                .get(&target.node_index)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
             let prev_names = std::mem::take(&mut out.animation_names);
             out.skin = Some(Arc::new(crate::anim::Skin::for_gltf_morph(base)));
-            if crate::anim::load_gltf_morphs(&mut out, &doc, &buffers).is_none() {
+            if crate::anim::load_gltf_morphs(&mut out, &doc, &buffers, target, &[]).is_none() {
                 out.skin = None;
                 out.animation_names = prev_names;
             }
         }
-    } else {
-        crate::anim::load_gltf_morphs(&mut out, &doc, &buffers);
+    } else if let Some(target) = morph_target {
+        crate::anim::load_gltf_morphs(&mut out, &doc, &buffers, target, &anim_indices);
     }
     Ok(out)
 }
@@ -4687,5 +4701,87 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(!err1.contains("negative serial offset"), "err1: {err1}");
+    }
+
+    #[test]
+    fn load_gltf_ignores_morph_mesh_outside_default_scene() {
+        use unrealizer_core::ir::{
+            ExportScaleMode, IrCharacter, IrMeshSection, IrMorphSequence, IrMorphTarget, IrVertex,
+        };
+        let mut ch = IrCharacter::new("morph");
+        ch.mesh.vertices = vec![
+            IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+            IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let mut up = IrMorphTarget::new("up");
+        up.position_deltas = vec![[0.0, 0.0, 4.0]; 3];
+        ch.mesh.morph_targets.push(up);
+        ch.mesh.morph_sequences.push(IrMorphSequence {
+            name: "Blink".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 10.0,
+        });
+        let glb = unrealizer_core::export::gltf::export_character_glb_with_scale(
+            &ch,
+            ExportScaleMode::RawUu,
+        )
+        .unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let mut json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let bin = &glb[20 + json_len + 8..];
+
+        // Node 0 stays outside the default scene with morph targets; node 1 is the
+        // visible non-morph mesh with the exact same vertex count.
+        let mut plain_prim = json["meshes"][0]["primitives"][0].clone();
+        plain_prim.as_object_mut().unwrap().remove("targets");
+        json["meshes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "Visible",
+                "primitives": [plain_prim]
+            }));
+        json["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "Visible",
+                "mesh": 1
+            }));
+        json["scenes"][0]["nodes"] = serde_json::json!([1]);
+
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut rebuilt = Vec::with_capacity(total);
+        rebuilt.extend_from_slice(b"glTF");
+        rebuilt.extend_from_slice(&2u32.to_le_bytes());
+        rebuilt.extend_from_slice(&(total as u32).to_le_bytes());
+        rebuilt.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(b"JSON");
+        rebuilt.extend_from_slice(&json_bytes);
+        rebuilt.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(b"BIN\0");
+        rebuilt.extend_from_slice(bin);
+
+        let dir = std::env::temp_dir().join(format!("gltf-morph-scene-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.glb");
+        std::fs::write(&path, rebuilt).unwrap();
+        let mesh = load_gltf(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mesh.morph_target_count, 0);
+        assert!(mesh.skin.is_none());
     }
 }

@@ -89,9 +89,79 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
     let mut skin_refs: Vec<(&Package, &[u8])> = vec![(&pkg, data.as_slice())];
     skin_refs.extend(skins.iter().map(|(p, d)| (p, d.as_slice())));
 
+    let selected_class = source
+        .export_index
+        .and_then(|i| pkg.exports.get(i))
+        .map(|e| unrealizer_core::assets::common::export_class_name(&pkg, e));
+    let selected_is_static = selected_class
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("StaticMesh"));
+    let selected_is_skeletal = selected_class
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("SkeletalMesh"));
+    let load_ue23_static = |idx: usize| -> anyhow::Result<PathBuf> {
+        let sm = &pkg.exports[idx];
+        let mut search = PackageSearch::new(package_search_dirs(path));
+        let load = if pkg.header.generation == EngineGeneration::Ue2 {
+            load_static_mesh_at
+        } else {
+            load_ue3_static_mesh_at
+        };
+        let c = load(&pkg, &data, idx, &mut search)
+            .with_context(|| format!("failed to load StaticMesh {}", sm.object_name))?;
+        write_static_mesh(&c.mesh, &c.materials, &c.textures, asset, work_dir)
+    };
+    let load_ue45_static = |idx: usize,
+                            fallback_err: Option<unrealizer_core::ParseError>|
+     -> anyhow::Result<PathBuf> {
+        let lp = match unrealizer_core::archive::LoadedPackage::open(path) {
+            Ok(lp) => lp,
+            Err(e) => {
+                return Err(fallback_err
+                    .map(|char_err| no_mesh(char_err, path))
+                    .unwrap_or_else(|| e.into()))
+            }
+        };
+        let export = &lp.package.exports[idx];
+        let mesh =
+            ue45::static_mesh::read_static_mesh(&lp.package, export, &lp.data, lp.bulk.as_deref())
+                .map_err(|e| match fallback_err {
+                    Some(char_err) => anyhow::anyhow!(
+                        "no printable skeletal or static mesh in {}: {char_err}; {e}",
+                        path.display()
+                    ),
+                    None => {
+                        anyhow::anyhow!("failed to load StaticMesh {}: {e}", export.object_name)
+                    }
+                })?;
+        let absolute = std::path::absolute(path)?;
+        let root = absolute.ancestors().find(|a| {
+            a.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Content"))
+        });
+        let slots = ue45::material::resolve_mesh_materials(&lp, &mesh, &mut |name| {
+            unrealizer_core::convert::character::open_relative_content_package(root, name)
+        });
+        let materials: Vec<_> = slots.materials.into_iter().map(Some).collect();
+        write_static_mesh(&mesh, &materials, &slots.diffuse_textures, asset, work_dir)
+    };
+    if selected_is_static {
+        if let Some(idx) = source.export_index {
+            match pkg.header.generation {
+                EngineGeneration::Ue2 | EngineGeneration::Ue3 => return load_ue23_static(idx),
+                EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+                    return load_ue45_static(idx, None)
+                }
+                EngineGeneration::Ue1 => {}
+            }
+        }
+    }
+
     let closure = match pkg.header.generation {
         EngineGeneration::Ue1 => {
-            let load = if ue1::has_skeletal_mesh(&pkg, asset) {
+            let load = if selected_is_skeletal
+                || (source.export_index.is_none() && ue1::has_skeletal_mesh(&pkg, asset))
+            {
                 load_ue1_skeletal_closure
             } else {
                 load_ue1_vertex_closure
@@ -149,60 +219,28 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
             write_closure(&c, asset.unwrap_or(&c.character.name).to_string(), work_dir)
         }
         Err(char_err)
-            if matches!(
-                pkg.header.generation,
-                EngineGeneration::Ue2 | EngineGeneration::Ue3
-            ) =>
+            if !selected_is_skeletal
+                && matches!(
+                    pkg.header.generation,
+                    EngineGeneration::Ue2 | EngineGeneration::Ue3
+                ) =>
         {
             let Some(idx) = find_static_mesh_index(&pkg, asset, source.export_index) else {
                 return Err(no_mesh(char_err, path));
             };
-            let sm = &pkg.exports[idx];
-            let mut search = PackageSearch::new(package_search_dirs(path));
-            let load = if pkg.header.generation == EngineGeneration::Ue2 {
-                load_static_mesh_at
-            } else {
-                load_ue3_static_mesh_at
-            };
-            let c = load(&pkg, &data, idx, &mut search)
-                .with_context(|| format!("failed to load StaticMesh {}", sm.object_name))?;
-            write_static_mesh(&c.mesh, &c.materials, &c.textures, asset, work_dir)
+            load_ue23_static(idx)
         }
         Err(char_err)
-            if matches!(
-                pkg.header.generation,
-                EngineGeneration::Ue4 | EngineGeneration::Ue5
-            ) =>
+            if !selected_is_skeletal
+                && matches!(
+                    pkg.header.generation,
+                    EngineGeneration::Ue4 | EngineGeneration::Ue5
+                ) =>
         {
-            let Ok(lp) = unrealizer_core::archive::LoadedPackage::open(path) else {
+            let Some(idx) = find_static_mesh_index(&pkg, asset, source.export_index) else {
                 return Err(no_mesh(char_err, path));
             };
-            let Some(idx) = find_static_mesh_index(&lp.package, asset, source.export_index) else {
-                return Err(no_mesh(char_err, path));
-            };
-            let export = &lp.package.exports[idx];
-            let mesh = ue45::static_mesh::read_static_mesh(
-                &lp.package,
-                export,
-                &lp.data,
-                lp.bulk.as_deref(),
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no printable skeletal or static mesh in {}: {char_err}; {e}",
-                    path.display()
-                )
-            })?;
-            let absolute = std::path::absolute(path)?;
-            let root = absolute.ancestors().find(|a| {
-                a.file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("Content"))
-            });
-            let slots = ue45::material::resolve_mesh_materials(&lp, &mesh, &mut |name| {
-                unrealizer_core::convert::character::open_relative_content_package(root, name)
-            });
-            let materials: Vec<_> = slots.materials.into_iter().map(Some).collect();
-            write_static_mesh(&mesh, &materials, &slots.diffuse_textures, asset, work_dir)
+            load_ue45_static(idx, Some(char_err))
         }
         Err(e) => Err(e).with_context(|| format!("no printable mesh in {}", path.display())),
     }
@@ -781,5 +819,146 @@ mod tests {
         pkg.exports.push(second);
         assert_eq!(find_static_mesh_index(&pkg, Some("Dup"), None), Some(0));
         assert_eq!(find_static_mesh_index(&pkg, Some("Dup"), Some(1)), Some(1));
+    }
+
+    #[test]
+    fn to_gltf_dispatches_on_selected_export_class_not_name_fallback() {
+        use unrealizer_core::binary::BinaryWriter;
+        use unrealizer_core::package::fixtures::write_ue3_export_tail;
+        use unrealizer_core::package::PACKAGE_FILE_TAG;
+
+        let write_fstr = |w: &mut BinaryWriter, s: &str| {
+            w.write_i32((s.len() + 1) as i32);
+            w.write_bytes(s.as_bytes());
+            w.write_u8(0);
+        };
+        let names = ["None", "Core", "Class", "SkeletalMesh", "StaticMesh", "Dup"];
+        let version = 512u16;
+        let mut w = BinaryWriter::new();
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_u16(version);
+        w.write_u16(0);
+        w.write_i32(0);
+        write_fstr(&mut w, "None");
+        w.write_u32(0);
+        w.write_i32(names.len() as i32);
+        let name_off_pos = w.position();
+        w.write_i32(0);
+        w.write_i32(2); // SkeletalMesh Dup, StaticMesh Dup
+        let exp_off_pos = w.position();
+        w.write_i32(0);
+        w.write_i32(2); // imports: SkeletalMesh, StaticMesh
+        let imp_off_pos = w.position();
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_u32(0);
+        w.write_i32(0);
+
+        let imp_off = w.position();
+        for cls_idx in [3i32, 4i32] {
+            w.write_i32(1);
+            w.write_i32(0);
+            w.write_i32(2);
+            w.write_i32(0);
+            w.write_i32(0);
+            w.write_i32(cls_idx);
+            w.write_i32(0);
+        }
+        let name_off = w.position();
+        for name in names {
+            write_fstr(&mut w, name);
+            w.write_u64(0);
+        }
+        // Minimal valid UE3 SkeletalMesh (0 LODs) for export 0.
+        let mut skel_body = BinaryWriter::new();
+        skel_body.write_i32(0); // NetIndex
+        skel_body.write_i32(0); // "None" tag name index
+        skel_body.write_i32(0); // "None" tag upper
+        for _ in 0..7 {
+            skel_body.write_f32(0.0); // Bounds
+        }
+        skel_body.write_i32(0); // Materials
+        for _ in 0..3 {
+            skel_body.write_f32(0.0); // MeshOrigin
+        }
+        for _ in 0..3 {
+            skel_body.write_i32(0); // RotOrigin
+        }
+        skel_body.write_i32(0); // RefSkeleton
+        skel_body.write_i32(0); // SkeletalDepth
+        skel_body.write_i32(0); // LODModels
+        let skel_bytes = skel_body.into_bytes();
+
+        let exp_off = w.position();
+        let exp_len = 32 + 12 + 4 * 4;
+        let skel_off_pos_list = w.position();
+        for (class_ref, serial_size, serial_off) in
+            [(-1i32, skel_bytes.len() as i32, 0i32), (-2i32, 0i32, 0i32)]
+        {
+            w.write_i32(class_ref);
+            w.write_i32(0);
+            w.write_i32(0);
+            w.write_i32(5); // Dup
+            w.write_i32(0);
+            w.write_i32(0);
+            w.write_u64(0);
+            w.write_i32(serial_size);
+            w.write_i32(serial_off);
+            write_ue3_export_tail(&mut w, version as i32);
+        }
+        let data_off = w.position();
+        let _ = exp_len;
+        w.write_bytes(&skel_bytes);
+        let export_entry_size = (data_off - skel_off_pos_list) / 2;
+        w.patch_bytes(skel_off_pos_list + 32, &(data_off as i32).to_le_bytes());
+        w.patch_bytes(
+            skel_off_pos_list + export_entry_size + 32,
+            &((data_off as usize + skel_bytes.len()) as i32).to_le_bytes(),
+        );
+        w.patch_bytes(name_off_pos, &(name_off as i32).to_le_bytes());
+        w.patch_bytes(exp_off_pos, &(exp_off as i32).to_le_bytes());
+        w.patch_bytes(imp_off_pos, &(imp_off as i32).to_le_bytes());
+
+        let dir = crate::work_dir().unwrap();
+        let pkg_path = dir.join("Dups.upk");
+        std::fs::write(&pkg_path, w.into_bytes()).unwrap();
+
+        let err = to_gltf(
+            &Source {
+                path: pkg_path.clone(),
+                asset: Some("Dup".into()),
+                export_index: Some(1),
+                skins: Vec::new(),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to load StaticMesh Dup"),
+            "expected StaticMesh dispatch for export 1, got: {err:#}"
+        );
+        let skel_out = to_gltf(
+            &Source {
+                path: pkg_path,
+                asset: Some("Dup".into()),
+                export_index: Some(0),
+                skins: Vec::new(),
+            },
+            &dir,
+        );
+        assert!(
+            !skel_out
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("failed to load StaticMesh")),
+            "expected SkeletalMesh dispatch for export 0, got: {skel_out:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -406,3 +406,38 @@ pub fn minimal_compact_package(
 
     w.into_bytes()
 }
+
+/// Body of a rigged UE1 mesh (package version 69) in ActorX's axes: one
+/// triangle (front, left hand, head) on one bone, half size, pivot 10 units
+/// up, turned by the stock yaw. Its only material names skin 1.
+pub fn ue1_skeletal_mesh_body() -> Vec<u8> {
+    // Properties, two box + sphere pairs, empty arrays and counters.
+    let mut data = vec![0u8; 1 + 41 + 5 + 5 + 1 + 5 + 41 + 5 + 3 + 16];
+    let floats = |out: &mut Vec<u8>, v: &[f32]| {
+        out.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+    };
+    floats(&mut data, &[0.5; 3]); // MeshScale
+    floats(&mut data, &[0.0, 0.0, 10.0]); // MeshOrigin
+    for angle in [0i32, -16384, 0] {
+        data.extend(angle.to_le_bytes()); // RotOrigin
+    }
+    data.extend([0; 8 + 1]); // CurPoly, CurVertex, TextureLOD
+    data.extend([0, 0]); // CollapsePointThus, FaceLevel
+    data.extend([1, 0, 0, 1, 0, 2, 0, 0, 0]); // one face
+    data.push(0); // CollapseWedgeThus
+    data.extend([3, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]); // three wedges
+    data.extend([1, 0, 0, 0, 0, 1, 0, 0, 0]); // one material: skin 1
+    data.push(0); // SpecialFaces
+    data.extend([0; 8 + 24 + 1 + 4]); // ModelVerts .. OldFrameVerts
+    data.push(0); // float-UV wedges
+    data.push(3); // Points: front, left hand, head
+    floats(&mut data, &[0.0, -8.0, 10.0]);
+    floats(&mut data, &[6.0, 0.0, 10.0]);
+    floats(&mut data, &[0.0, 0.0, 90.0]);
+    data.push(1); // RefSkeleton: one bone
+    data.extend([0; 1 + 4 + 12]);
+    floats(&mut data, &[1.0]); // orientation W
+    data.extend([0; 12 + 4 + 12 + 4 + 4]);
+    data.extend([0; 3 + 4 + 1 + 4 + 48]); // weights .. WeaponAdjust
+    data
+}

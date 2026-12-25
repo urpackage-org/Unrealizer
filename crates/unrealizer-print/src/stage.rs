@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use unrealizer_core::assets::{ue1, ue45};
 use unrealizer_core::convert::character::{
-    load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, load_ue45_closure,
+    load_ue1_skeletal_closure, load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+    load_ue45_closure,
 };
 use unrealizer_core::convert::map::{
     default_search_dirs, load_static_mesh, load_ue3_static_mesh, PackageSearch,
@@ -72,18 +73,25 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
     skin_refs.extend(skins.iter().map(|(p, d)| (p, d.as_slice())));
 
     let closure = match pkg.header.generation {
-        EngineGeneration::Ue1 => load_ue1_vertex_closure(
-            CharacterSource::Ue1Package {
-                path: path.display().to_string(),
-                package_name: package_name.clone(),
-                object_name: asset.map(String::from),
-            },
-            &pkg,
-            &data,
-            asset,
-            &skin_refs,
-            &package_search_dirs(path),
-        ),
+        EngineGeneration::Ue1 => {
+            let load = if ue1::has_skeletal_mesh(&pkg, asset) {
+                load_ue1_skeletal_closure
+            } else {
+                load_ue1_vertex_closure
+            };
+            load(
+                CharacterSource::Ue1Package {
+                    path: path.display().to_string(),
+                    package_name: package_name.clone(),
+                    object_name: asset.map(String::from),
+                },
+                &pkg,
+                &data,
+                asset,
+                &skin_refs,
+                &package_search_dirs(path),
+            )
+        }
         EngineGeneration::Ue2 => load_ue2_closure(
             CharacterSource::Ue2Package {
                 path: path.display().to_string(),
@@ -649,6 +657,36 @@ mod tests {
         let gltf = to_gltf(&source, &dir).unwrap();
         let m = crate::pose::load_posed(&gltf, &crate::Pose::default()).unwrap();
         assert_eq!(m.mesh.triangle_color(0, &m.materials), [255, 0, 0, 255]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rigged_ue1_mesh_prints_standing_up() {
+        use unrealizer_core::package::fixtures::{minimal_compact_package, ue1_skeletal_mesh_body};
+        let dir = crate::work_dir().unwrap();
+        let mut bytes = minimal_compact_package(69, false, "SkeletalMesh", "Robot");
+        // The export ends with a zero serial size. Append the mesh.
+        bytes.pop();
+        let body = ue1_skeletal_mesh_body();
+        let offset = bytes.len() + 4;
+        for n in [body.len(), offset] {
+            bytes.extend([0x40 | (n & 63) as u8, (n >> 6) as u8]);
+        }
+        bytes.extend(body);
+        let path = dir.join("Robots.u");
+        std::fs::write(&path, bytes).unwrap();
+
+        let source = Source {
+            path,
+            asset: Some("Robot".into()),
+            ..Default::default()
+        };
+        let gltf = to_gltf(&source, &dir).unwrap();
+        let m = crate::pose::load_posed(&gltf, &crate::Pose::default()).unwrap();
+        let (lo, hi) = m.mesh.bounds().unwrap();
+        let size = hi - lo;
+        // 40 units tall, 4 deep and 3 wide after the stored half scale.
+        assert!((size.max_element() / size.min_element() - 40.0 / 3.0).abs() < 0.1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -82,7 +82,7 @@ Idle choices are local. Distinct source poses must exist as separate UT sequence
 | LeftClavicle | name | Bip01 L Clavicle |
 | RightClavicle | name | Bip01 R Clavicle |
 
-Require Spine2 below Spine1 and the three full-weight branches below Spine2. Thighs must be outside this tree. Each UE2 stage has one root. For envelope weight W, use `A=.5W`, `B=.25W/(1-A)`, `C=.25W/(1-.75W)`. The second stage contributes to the remaining weight, so `A+(1-A)B=.75W`. The last three disjoint roots each use C for a total of W. At full weight the three levels are .5, .5 and 1. This preserves the intended ramp even at partial weight.
+Require Spine2 below Spine1, Neck below Spine2 and both clavicles below Neck. Thighs must be outside this tree. Each UE2 stage has one root. For envelope weight W, use `A=.5W`, `B=.25W/(1-A)`, `C=.25W/(1-.75W)`. The second stage contributes to the remaining weight, so `A+(1-A)B=.75W`. The third level is the neck alone and uses C for a total of W. Both clavicles inherit it, so their own stages stay at zero. At full weight the three levels are .5, .5 and 1. This preserves the intended ramp even at partial weight.
 
 With `bStockArms` (ports built beside a UT2004 install) the upper stages blend in global pose, so a shot keeps the barrel on the aim however far the run turns the hips, as stock does. The look chain then drops U2's velocity lead, which would swing the gun into every strafe, and halves the pitch on the spine and neck (not the head or eyes): stock tilts the gun half the aim angle.
 

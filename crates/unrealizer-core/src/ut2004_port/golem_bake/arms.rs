@@ -324,7 +324,7 @@ impl Skin {
                     if bone == 0 {
                         return None;
                     }
-                    bone = us.rig.parents[bone] as usize;
+                    bone = usize::try_from(*us.rig.parents.get(bone)?).ok()?;
                 }
             })
             .collect();
@@ -980,5 +980,34 @@ impl BakeReport {
             self.slots.insert(to.clone(), slot);
             ch.animations.push(IrAnimSequence { name: to, ..seq });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skin_keeps_extra_roots_and_invalid_influences_outside_the_arms() {
+        use crate::ir::{IrInfluence, IrSkeletalMesh, IrVertex};
+
+        let mut mesh = IrSkeletalMesh::new("test");
+        for (i, parent) in [-1, 0, 1, 2, 0, 4, 5, -1].into_iter().enumerate() {
+            mesh.skeleton
+                .add_bone(IrBone::new(format!("bone{i}"), parent));
+        }
+        for bone in [7, 0, 8, 2] {
+            let mut v = IrVertex::new([0.; 3], [0.; 2]);
+            v.influences.push(IrInfluence { bone, weight: 1. });
+            mesh.vertices.push(v);
+        }
+        mesh.indices = vec![0, 1, 2, 0, 1, 3];
+        let skin = Skin::new(&Body {
+            rig: Rig::new(&mesh),
+            arms: [(1, 2, 3), (4, 5, 6)],
+            feet: [0; 2],
+            palm: [0.; 2],
+        });
+        assert_eq!(skin.body, [[0, 1, 2]]);
     }
 }

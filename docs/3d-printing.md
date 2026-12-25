@@ -45,7 +45,7 @@ Without `-o` the output is `<name>-print.3mf` in the current folder.
 | `--anim NAME --frame N` / `--time S` | Bake that animation frame (UE1 vertex meshes: `--frame N` alone) |
 | `--height MM` | Model height (default 100 mm) |
 | `--longest MM` | Longest side instead (weapons, maps) |
-| `--scale 1:10` | Real-world scale, 1 Unreal unit = 1 cm |
+| `--scale 1:10` | Real-world scale: a 1.8 m UT2004 character prints 18 cm tall |
 | `--base round\|square` | Add a display base (`--base-height`, `--base-size`) |
 | `--solid auto\|always\|never` | Rebuild as one watertight solid (default: only when needed) |
 | `--detail MM` | Solid rebuild detail (smaller = finer and slower) |

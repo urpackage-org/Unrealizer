@@ -263,13 +263,59 @@ fn flip(mesh: &mut Mesh, t: usize) {
     }
 }
 
-/// Make neighbouring faces agree, then turn each closed-ish piece so it faces
-/// outward (positive volume). Returns the number of faces flipped.
+// A consistently inward shell can bound a cavity. Test its six extreme
+// vertices against the signed solid angle of the other faces as loaded.
+fn enclosed(mesh: &Mesh, piece: &[u32]) -> bool {
+    if piece.len() == mesh.triangles.len() {
+        return false;
+    }
+    let mut member = vec![false; mesh.triangles.len()];
+    let mut extremes = [mesh.corner(piece[0] as usize, 0); 6];
+    for &t in piece {
+        member[t as usize] = true;
+        for k in 0..3 {
+            let p = mesh.corner(t as usize, k);
+            for axis in 0..3 {
+                if p[axis] < extremes[axis][axis] {
+                    extremes[axis] = p;
+                }
+                if p[axis] > extremes[axis + 3][axis] {
+                    extremes[axis + 3] = p;
+                }
+            }
+        }
+    }
+    extremes.iter().all(|p| {
+        let mut angle = 0.0;
+        for (t, tri) in mesh.triangles.iter().enumerate() {
+            if member[t] {
+                continue;
+            }
+            let [a, b, c] = tri.map(|v| mesh.positions[v as usize].as_dvec3() - p.as_dvec3());
+            let (x, y, z) = (a.length(), b.length(), c.length());
+            angle += a
+                .dot(b.cross(c))
+                .atan2(x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y);
+        }
+        // Each term is half a solid angle, so a full winding sums to 2π.
+        angle > std::f64::consts::PI
+    })
+}
+
+/// Orient connected faces consistently, keeping inward cavity walls.
 pub fn orient(mesh: &mut Mesh) -> usize {
+    // Only a model without holes can be hollow on purpose: game meshes have
+    // open parts, and mirrored pieces sunk into them must still face out.
+    let holes = edge_map(mesh).values().any(|faces| faces.len() == 1);
+    orient_pieces(mesh, !holes)
+}
+
+/// [`orient`]; inward shells are kept only when the model may be `hollow`.
+pub(crate) fn orient_pieces(mesh: &mut Mesh, hollow: bool) -> usize {
     let edges = edge_map(mesh);
     let n = mesh.triangles.len();
     let mut visited = vec![false; n];
-    let mut flipped = 0;
+    let mut reverse = vec![false; n];
     let mut piece: Vec<u32> = Vec::new();
     for seed in 0..n {
         if visited[seed] {
@@ -277,27 +323,34 @@ pub fn orient(mesh: &mut Mesh) -> usize {
         }
         visited[seed] = true;
         piece.clear();
+        let mut closed_consistent = true;
         let mut queue = vec![seed as u32];
         while let Some(t) = queue.pop() {
             piece.push(t);
-            let tri = mesh.triangles[t as usize];
+            // Walk the face as it will be after flipping: the order decides
+            // the outcome on non-manifold meshes.
+            let mut tri = mesh.triangles[t as usize];
+            if reverse[t as usize] {
+                tri.swap(1, 2);
+            }
             for k in 0..3 {
                 let (a, b) = (tri[k], tri[(k + 1) % 3]);
                 let Some(faces) = edges.get(&key(a, b)) else {
                     continue;
                 };
                 if faces.len() != 2 {
+                    closed_consistent = false;
                     continue;
                 }
                 let o = if faces[0] == t { faces[1] } else { faces[0] };
+                let disagree = has_directed(&mesh.triangles[o as usize], a, b);
+                // True when the two faces already agreed as loaded.
+                closed_consistent &= disagree == reverse[t as usize];
                 if visited[o as usize] {
                     continue;
                 }
                 visited[o as usize] = true;
-                if has_directed(&mesh.triangles[o as usize], a, b) {
-                    flip(mesh, o as usize);
-                    flipped += 1;
-                }
+                reverse[o as usize] = disagree;
                 queue.push(o);
             }
         }
@@ -307,13 +360,20 @@ pub fn orient(mesh: &mut Mesh) -> usize {
         for &t in &piece {
             let tri = mesh.triangles[t as usize];
             let p = |i: u32| mesh.positions[i as usize].as_dvec3();
-            vol += p(tri[0]).dot(p(tri[1]).cross(p(tri[2])));
+            let v = p(tri[0]).dot(p(tri[1]).cross(p(tri[2])));
+            vol += if reverse[t as usize] { -v } else { v };
         }
-        if vol < 0.0 {
+        if vol < 0.0 && !(hollow && closed_consistent && enclosed(mesh, &piece)) {
             for &t in &piece {
-                flip(mesh, t as usize);
+                reverse[t as usize] ^= true;
             }
-            flipped += piece.len();
+        }
+    }
+    let mut flipped = 0;
+    for (t, change) in reverse.into_iter().enumerate() {
+        if change {
+            flip(mesh, t);
+            flipped += 1;
         }
     }
     flipped

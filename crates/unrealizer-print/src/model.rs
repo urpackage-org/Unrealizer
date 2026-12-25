@@ -58,6 +58,10 @@ impl Material {
             .as_ref()
             .map(|t| t.sample(uv))
             .unwrap_or([255; 4]);
+        self.tint(t)
+    }
+
+    pub(crate) fn tint(&self, t: [u8; 4]) -> [u8; 4] {
         let mut out = [0u8; 4];
         for i in 0..4 {
             out[i] = (t[i] as f32 * self.color[i].clamp(0.0, 1.0)).round() as u8;

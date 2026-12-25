@@ -80,7 +80,7 @@ pub fn encode(job: &PrintJob, color: ColorMode) -> anyhow::Result<Vec<u8>> {
                 let c = m.color_at([0.0, 0.0]);
                 // Textured: the average texel is the fallback colour.
                 let c = match &m.texture {
-                    Some(t) => average(t),
+                    Some(t) => average(t, m),
                     None => [c[0], c[1], c[2]],
                 };
                 let _ = writeln!(
@@ -101,7 +101,11 @@ pub fn encode(job: &PrintJob, color: ColorMode) -> anyhow::Result<Vec<u8>> {
             for (mi, m) in job.materials.iter().enumerate() {
                 let Some(img) = &m.texture else { continue };
                 let mut png = Vec::new();
-                image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
+                let mut rgba = img.rgba.clone();
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    *pixel = m.tint(*pixel);
+                }
+                image::RgbaImage::from_raw(img.width, img.height, rgba)
                     .ok_or_else(|| anyhow::anyhow!("bad texture size for {}", m.name))?
                     .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
                 let path = format!("/3D/Textures/tex{mi}.png");
@@ -302,13 +306,51 @@ pub fn encode(job: &PrintJob, color: ColorMode) -> anyhow::Result<Vec<u8>> {
     Ok(zip.finish())
 }
 
-fn average(img: &crate::model::Image) -> [u8; 3] {
+fn average(img: &crate::model::Image, material: &crate::Material) -> [u8; 3] {
     let mut acc = [0u64; 3];
     let n = (img.rgba.len() / 4).max(1) as u64;
     for p in img.rgba.as_chunks::<4>().0 {
+        let p = material.tint(*p);
         for i in 0..3 {
             acc[i] += p[i] as u64;
         }
     }
     acc.map(|v| (v / n) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn tinted_png_matches_fallback() {
+        let mut m = crate::Material::solid("Tint", [0.5, 0.25, 1.0, 0.5]);
+        m.texture = Some(std::sync::Arc::new(crate::model::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 160, 80, 255],
+        }));
+        let job = PrintJob {
+            name: "Tint".into(),
+            materials: vec![m],
+            parts: vec![],
+        };
+        let bytes = encode(&job, ColorMode::Texture).unwrap();
+        let entry = |name: &str| {
+            let i = bytes
+                .windows(name.len())
+                .position(|w| w == name.as_bytes())
+                .unwrap();
+            let mut raw = Vec::new();
+            flate2::read::DeflateDecoder::new(&bytes[i + name.len()..])
+                .read_to_end(&mut raw)
+                .unwrap();
+            raw
+        };
+        let png = image::load_from_memory(&entry("3D/Textures/tex0.png")).unwrap();
+        assert_eq!(png.to_rgba8().as_raw(), &[100, 40, 80, 128]);
+        let xml = String::from_utf8(entry("3D/3dmodel.model")).unwrap();
+        assert!(xml.contains("#642850FF"), "{xml}");
+    }
 }

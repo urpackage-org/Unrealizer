@@ -23,7 +23,7 @@ pub fn cut(mesh: &Mesh, axis: usize, at: f32, cap_material: u32) -> (Mesh, Mesh,
         .map(|p| {
             let d = p[axis] - at;
             if d.abs() < EPS {
-                EPS
+                0.0
             } else {
                 d
             }
@@ -34,6 +34,12 @@ pub fn cut(mesh: &Mesh, axis: usize, at: f32, cap_material: u32) -> (Mesh, Mesh,
     let mut halves = [Mesh::default(), Mesh::default()];
     let mut cache: HashMap<(u32, u32), u32> = HashMap::new();
     let mut split_vertex = |a: u32, b: u32, positions: &mut Vec<Vec3>| -> (u32, f32) {
+        if side[a as usize] == 0.0 {
+            return (a, 0.0);
+        }
+        if side[b as usize] == 0.0 {
+            return (b, 1.0);
+        }
         let f = side[a as usize] / (side[a as usize] - side[b as usize]);
         let key = if a < b { (a, b) } else { (b, a) };
         let id = *cache.entry(key).or_insert_with(|| {
@@ -48,11 +54,14 @@ pub fn cut(mesh: &Mesh, axis: usize, at: f32, cap_material: u32) -> (Mesh, Mesh,
         |a: [f32; 2], b: [f32; 2], f: f32| [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
 
     for (t, tri) in mesh.triangles.iter().enumerate() {
-        let above = tri.map(|i| side[i as usize] > 0.0);
+        let above = tri.map(|i| side[i as usize] >= 0.0);
         let mat = mesh.material.get(t).copied().unwrap_or(0);
         let uv = if uvs { mesh.uvs[t] } else { [[0.0; 2]; 3] };
         let col = if colors { mesh.colors[t] } else { [0; 4] };
         let mut push = |h: usize, tri: [u32; 3], tuv: [[f32; 2]; 3]| {
+            if tri[0] == tri[1] || tri[0] == tri[2] || tri[1] == tri[2] {
+                return;
+            }
             halves[h].triangles.push(tri);
             halves[h].material.push(mat);
             if uvs {
@@ -314,6 +323,23 @@ mod tests {
         weld(&mut m, 1e-4);
         m.transform(|p| p * size);
         m
+    }
+
+    #[test]
+    fn cut_on_existing_ring_reuses_vertices() {
+        let mut prism = cube(5.0);
+        let mut upper = prism.clone();
+        upper.transform(|p| p + Vec3::Z * 5.0);
+        prism.append(&upper, 0);
+        prism = prism.retain(|t| !(0..3).all(|k| prism.corner(t, k).z == 5.0));
+        weld(&mut prism, 1e-4);
+        let (low, high, capped) = cut(&prism, 2, 5.0, 0);
+        assert!(capped);
+        for part in [&low, &high] {
+            assert!(analyze(part).watertight);
+            assert!((0..part.triangles.len()).all(|t| part.area(t) > 0.0));
+        }
+        assert!((low.signed_volume() + high.signed_volume() - prism.signed_volume()).abs() < 1e-4);
     }
 
     #[test]

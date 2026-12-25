@@ -63,7 +63,7 @@ pub fn list_animations(path: &Path) -> anyhow::Result<Vec<AnimationInfo>> {
             // Pose these with a frame number and no animation name.
             out.push(AnimationInfo {
                 name: String::new(),
-                frames,
+                frames: frames + 1,
                 duration: 0.0,
             });
         }
@@ -113,6 +113,9 @@ impl Trs {
 
 /// Load `path` and bake `pose` into a [`Model`] in print space.
 pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
+    if pose.time.is_some_and(|t| !t.is_finite()) {
+        bail!("--time must be finite");
+    }
     let (doc, buffers, images) =
         gltf::import(path).with_context(|| format!("failed to import {}", path.display()))?;
     let get = |b: gltf::Buffer| buffers.get(b.index()).map(|d| &d.0[..]);
@@ -218,15 +221,24 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
                 }
                 (Property::MorphTargetWeights, ReadOutputs::MorphTargetWeights(it)) => {
                     let flat: Vec<f32> = it.into_f32().collect();
-                    let n = flat.len() / inputs.len().max(1);
+                    let sets = if interp == Interpolation::CubicSpline {
+                        3
+                    } else {
+                        1
+                    };
+                    let n = flat.len() / inputs.len().max(1) / sets;
                     if n == 0 {
                         continue;
                     }
-                    let frames: Vec<Vec<f32>> = flat.chunks(n).map(|c| c.to_vec()).collect();
-                    let w = sample(&inputs, &frames, t, interp, |a, b, f| {
-                        a.iter().zip(&b).map(|(x, y)| x + (y - x) * f).collect()
-                    });
-                    if let Some(w) = w {
+                    let mut track = Vec::with_capacity(inputs.len() * sets);
+                    let weights: Option<Vec<_>> = (0..n)
+                        .map(|target| {
+                            track.clear();
+                            track.extend(flat.iter().skip(target).step_by(n).copied());
+                            sample(&inputs, &track, t, interp, |a, b, f| a + (b - a) * f)
+                        })
+                        .collect();
+                    if let Some(w) = weights {
                         morph_weights.insert(node, w);
                     }
                 }
@@ -238,6 +250,18 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
     // Vertex-animated meshes without named sequences (UE1 `.3d`): a bare
     // frame number picks that morph frame.
     if pose.animation.is_none() {
+        if (pose.frame.is_some() || pose.time.is_some())
+            && doc.animations().len() > 0
+            && !doc
+                .meshes()
+                .any(|m| m.primitives().any(|p| p.morph_targets().len() > 0))
+        {
+            let names: Vec<_> = doc.animations().map(|a| anim_name(&a)).collect();
+            bail!(
+                "choose --anim for --frame or --time. Available animations: {}",
+                names.join(", ")
+            );
+        }
         if let Some(f) = pose.frame {
             for node in doc.nodes() {
                 let Some(m) = node.mesh() else { continue };
@@ -248,7 +272,9 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
                     .unwrap_or(0);
                 if targets > 0 {
                     let mut w = vec![0.0; targets];
-                    w[f.min(targets - 1)] = 1.0;
+                    if f > 0 {
+                        w[(f - 1).min(targets - 1)] = 1.0;
+                    }
                     morph_weights.insert(node.index(), w);
                 }
             }
@@ -264,6 +290,12 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
     let mut in_scene = vec![false; world.len()];
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
+        if in_scene[node.index()] {
+            bail!(
+                "invalid glTF hierarchy: node {} appears twice",
+                node.index()
+            );
+        }
         let m = parent * trs[node.index()].matrix();
         world[node.index()] = m;
         in_scene[node.index()] = true;
@@ -273,12 +305,30 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
     }
 
     // --- bake geometry ----------------------------------------------------
+    let mesh_names: std::collections::HashSet<_> = doc
+        .nodes()
+        .filter(|n| in_scene[n.index()])
+        .filter_map(|n| Some(n.mesh()?.name()?.to_ascii_lowercase()))
+        .collect();
     let mut mesh = Mesh::default();
     let mut any_uv = false;
     for node in doc.nodes() {
         let Some(gmesh) = node.mesh() else { continue };
         if !in_scene[node.index()] {
             continue;
+        }
+        // Unrealizer exports collision hulls alongside the render mesh.
+        if let Some((name, number)) = gmesh
+            .name()
+            .and_then(|s| s.strip_prefix("UCX_"))
+            .and_then(|s| s.rsplit_once('_'))
+        {
+            if number.len() >= 2
+                && number.bytes().all(|c| c.is_ascii_digit())
+                && mesh_names.contains(&name.to_ascii_lowercase())
+            {
+                continue;
+            }
         }
         let joint_mats: Option<Vec<Mat4>> = node.skin().map(|skin| {
             let ibms: Vec<Mat4> = skin
@@ -295,13 +345,17 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
         let weights: Vec<f32> = morph_weights
             .get(&node.index())
             .cloned()
+            .or_else(|| node.weights().map(|w| w.to_vec()))
             .or_else(|| gmesh.weights().map(|w| w.to_vec()))
             .unwrap_or_default();
 
         for prim in gmesh.primitives() {
-            if prim.mode() != gltf::mesh::Mode::Triangles {
-                continue;
-            }
+            use gltf::mesh::Mode;
+            let step = match prim.mode() {
+                Mode::Triangles => 3,
+                Mode::TriangleStrip | Mode::TriangleFan => 1,
+                _ => continue,
+            };
             let reader = prim.reader(get);
             let Some(pos) = reader.read_positions() else {
                 continue;
@@ -320,11 +374,25 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
                 }
             }
             // Skinning or rigid transform.
-            match (&joint_mats, reader.read_joints(0), reader.read_weights(0)) {
-                (Some(jm), Some(joints), Some(wts)) => {
-                    for ((p, j), w) in pos.iter_mut().zip(joints.into_u16()).zip(wts.into_f32()) {
-                        let mut m = Mat4::ZERO;
-                        let mut total = 0.0;
+            let mut sets: Vec<_> = prim
+                .attributes()
+                .filter_map(|(attr, _)| {
+                    let gltf::Semantic::Joints(i) = attr else {
+                        return None;
+                    };
+                    Some(
+                        reader
+                            .read_joints(i)?
+                            .into_u16()
+                            .zip(reader.read_weights(i)?.into_f32()),
+                    )
+                })
+                .collect();
+            for p in &mut pos {
+                let mut m = Mat4::ZERO;
+                let mut total = 0.0;
+                if let Some(jm) = &joint_mats {
+                    for (j, w) in sets.iter_mut().filter_map(|set| set.next()) {
                         for k in 0..4 {
                             if w[k] > 0.0 {
                                 if let Some(jmat) = jm.get(j[k] as usize) {
@@ -333,23 +401,24 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
                                 }
                             }
                         }
-                        *p = if total > 0.0 {
-                            (m * (1.0 / total)).transform_point3(*p)
-                        } else {
-                            node_world.transform_point3(*p)
-                        };
                     }
                 }
-                _ => {
-                    for p in &mut pos {
-                        *p = node_world.transform_point3(*p);
-                    }
-                }
+                *p = if total > 0.0 {
+                    (m * (1.0 / total)).transform_point3(*p)
+                } else {
+                    node_world.transform_point3(*p)
+                };
             }
             let mirrored = joint_mats.is_none() && node_world.determinant() < 0.0;
 
-            let uvs: Option<Vec<[f32; 2]>> =
-                reader.read_tex_coords(0).map(|t| t.into_f32().collect());
+            let uv_set = prim
+                .material()
+                .pbr_metallic_roughness()
+                .base_color_texture()
+                .map_or(0, |t| t.tex_coord());
+            let uvs: Option<Vec<[f32; 2]>> = reader
+                .read_tex_coords(uv_set)
+                .map(|t| t.into_f32().collect());
             let indices: Vec<u32> = match reader.read_indices() {
                 Some(i) => i.into_u32().collect(),
                 None => (0..pos.len() as u32).collect(),
@@ -365,15 +434,19 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
             let base = mesh.positions.len() as u32;
             mesh.positions.extend(pos.iter().map(|p| gltf_to_print(*p)));
             any_uv |= uvs.is_some();
-            for tri in indices.as_chunks::<3>().0 {
+            for i in (2..indices.len()).step_by(step) {
+                let mut tri = [indices[i - 2], indices[i - 1], indices[i]];
+                match prim.mode() {
+                    Mode::TriangleStrip if i % 2 == 1 => tri.swap(0, 1),
+                    Mode::TriangleFan => tri[0] = indices[0],
+                    _ => {}
+                }
                 if tri.iter().any(|&i| i as usize >= pos.len()) {
                     continue;
                 }
-                let tri = if mirrored {
-                    [tri[0], tri[2], tri[1]]
-                } else {
-                    [tri[0], tri[1], tri[2]]
-                };
+                if mirrored {
+                    tri.swap(1, 2);
+                }
                 mesh.triangles.push(tri.map(|i| i + base));
                 mesh.material.push(material);
                 let uv = |i: u32| {
@@ -405,14 +478,14 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
 }
 
 /// Sample a keyframed track at `t` (clamped to the track's range).
-fn sample<T: Clone>(
+fn sample<T: Copy + std::ops::Add<Output = T> + std::ops::Mul<f32, Output = T>>(
     times: &[f32],
     values: &[T],
     t: f32,
     interp: Interpolation,
     lerp: impl Fn(T, T, f32) -> T,
 ) -> Option<T> {
-    if times.is_empty() {
+    if times.is_empty() || !t.is_finite() {
         return None;
     }
     // Cubic splines store (in-tangent, value, out-tangent) per key.
@@ -422,7 +495,7 @@ fn sample<T: Clone>(
             _ => values.get(i).cloned(),
         }
     };
-    if t <= times[0] {
+    if times.len() == 1 || t <= times[0] {
         return value(0);
     }
     let last = times.len() - 1;
@@ -434,7 +507,20 @@ fn sample<T: Clone>(
     let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
     match interp {
         Interpolation::Step => value(i),
-        _ => Some(lerp(value(i)?, value(i + 1)?, f)),
+        Interpolation::CubicSpline => {
+            let outgoing = *values.get(i * 3 + 2)?;
+            let incoming = *values.get(i * 3 + 3)?;
+            let f2 = f * f;
+            let f3 = f2 * f;
+            let dt = t1 - t0;
+            Some(
+                value(i)? * (2.0 * f3 - 3.0 * f2 + 1.0)
+                    + outgoing * ((f3 - 2.0 * f2 + f) * dt)
+                    + value(i + 1)? * (3.0 * f2 - 2.0 * f3)
+                    + incoming * ((f3 - f2) * dt),
+            )
+        }
+        Interpolation::Linear => Some(lerp(value(i)?, value(i + 1)?, f)),
     }
 }
 
@@ -472,6 +558,293 @@ fn to_rgba(img: gltf::image::Data) -> Option<Arc<Image>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use serde_json::{json, Value};
+
+    fn accessor(doc: &mut Value, bytes: &mut Vec<u8>, kind: &str, data: &[f32]) -> usize {
+        let n = match kind {
+            "VEC4" => 4,
+            "VEC3" => 3,
+            "VEC2" => 2,
+            _ => 1,
+        };
+        let i = doc["accessors"].as_array().unwrap().len();
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({
+            "buffer":0, "byteOffset":bytes.len(), "byteLength":data.len()*4
+        }));
+        doc["accessors"].as_array_mut().unwrap().push(json!({
+            "bufferView":i, "componentType":5126, "count":data.len()/n, "type":kind
+        }));
+        bytes.extend(data.iter().flat_map(|x| x.to_le_bytes()));
+        i
+    }
+
+    fn scene(edit: impl FnOnce(&mut Value, &mut Vec<u8>, &Path), check: impl FnOnce(&Path)) {
+        let dir = crate::work_dir().unwrap();
+        let mut doc = json!({
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "bufferViews":[], "accessors":[]
+        });
+        let mut bytes = Vec::new();
+        accessor(
+            &mut doc,
+            &mut bytes,
+            "VEC3",
+            &[0., 0., 0., 1., 0., 0., 0., 1., 0.],
+        );
+        doc["accessors"][0]["min"] = json!([0, 0, 0]);
+        doc["accessors"][0]["max"] = json!([1, 1, 0]);
+        edit(&mut doc, &mut bytes, &dir);
+        doc["buffers"] = json!([{"uri":"mesh.bin","byteLength":bytes.len()}]);
+        let path = dir.join("mesh.gltf");
+        std::fs::write(dir.join("mesh.bin"), bytes).unwrap();
+        std::fs::write(&path, doc.to_string()).unwrap();
+        check(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn morph(doc: &mut Value, bytes: &mut Vec<u8>, _: &Path) {
+        let delta = accessor(doc, bytes, "VEC3", &[1., 0., 0., 1., 0., 0., 1., 0., 0.]);
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":delta}]);
+        doc["meshes"][0]["weights"] = json!([0.0]);
+    }
+
+    #[test]
+    fn bare_frames_start_with_the_base_mesh() {
+        scene(morph, |path| {
+            assert_eq!(list_animations(path).unwrap()[0].frames, 2);
+            for frame in 0..2 {
+                let pose = Pose {
+                    frame: Some(frame),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    load_posed(path, &pose).unwrap().mesh.positions[0].x,
+                    frame as f32 * 1000.0
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rest_pose_uses_node_weights() {
+        scene(
+            |d, b, p| {
+                morph(d, b, p);
+                d["nodes"] = json!([{"mesh":0},{"mesh":0,"weights":[1.0]}]);
+                d["scenes"][0]["nodes"] = json!([0, 1]);
+            },
+            |path| {
+                let m = load_posed(path, &Pose::default()).unwrap().mesh;
+                assert_eq!((m.positions[0].x, m.positions[3].x), (0., 1000.));
+            },
+        );
+    }
+
+    fn animation(doc: &mut Value, bytes: &mut Vec<u8>, path: &str, kind: &str, keys: &[f32]) {
+        let input = accessor(doc, bytes, "SCALAR", &[0., 1.]);
+        let output = accessor(doc, bytes, kind, keys);
+        doc["animations"] = json!([{"name":"Hold",
+            "samplers":[{"input":input,"output":output,"interpolation":"CUBICSPLINE"}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":path}}]
+        }]);
+    }
+
+    #[test]
+    fn cubic_morph_keys_have_three_sets() {
+        scene(
+            |d, b, p| {
+                morph(d, b, p);
+                animation(d, b, "weights", "SCALAR", &[0., 0., 0., 0., 1., 0.]);
+            },
+            |path| {
+                let pose = Pose {
+                    animation: Some("Hold".into()),
+                    time: Some(0.5),
+                    frame: None,
+                };
+                assert_eq!(load_posed(path, &pose).unwrap().mesh.positions[0].x, 500.);
+            },
+        );
+    }
+
+    #[test]
+    fn named_tracks_need_an_animation_selection() {
+        scene(
+            |d, b, _| animation(d, b, "translation", "VEC3", &[0.; 18]),
+            |path| {
+                for pose in [
+                    Pose {
+                        frame: Some(0),
+                        ..Default::default()
+                    },
+                    Pose {
+                        time: Some(0.),
+                        ..Default::default()
+                    },
+                ] {
+                    let err = load_posed(path, &pose).unwrap_err().to_string();
+                    assert!(err.contains("--anim") && err.contains("Hold"));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn cubic_tracks_use_tangents_and_key_duration() {
+        let sample_x = |dt, out, incoming| {
+            sample(
+                &[0., dt],
+                &[0., 1., out, incoming, 2., 0.],
+                dt * 0.25,
+                Interpolation::CubicSpline,
+                |a, b, f| a + (b - a) * f,
+            )
+            .unwrap()
+        };
+        assert_eq!(sample_x(1., 0., 0.), 1.15625);
+        assert_eq!(sample_x(2., 1., 1.), 1.34375);
+    }
+
+    #[test]
+    fn non_finite_time_is_rejected() {
+        assert_eq!(
+            sample(&[0.], &[1.], f32::NAN, Interpolation::Linear, |a, _, _| a),
+            None
+        );
+        scene(
+            |_, _, _| {},
+            |path| {
+                let pose = Pose {
+                    time: Some(f32::NAN),
+                    ..Default::default()
+                };
+                assert!(load_posed(path, &pose)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--time"));
+            },
+        );
+    }
+
+    #[test]
+    fn scene_cycles_are_rejected() {
+        for nodes in [
+            json!([{"children":[0]}]),
+            json!([{"children":[1]},{"children":[0]}]),
+        ] {
+            scene(
+                |d, _, _| d["nodes"] = nodes,
+                |path| {
+                    let err = load_posed(path, &Pose::default()).unwrap_err();
+                    assert!(err.to_string().contains("hierarchy"));
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn only_paired_collision_hulls_are_excluded() {
+        scene(
+            |d, _, _| {
+                let primitive = d["meshes"][0]["primitives"].clone();
+                d["meshes"] = json!([
+                    {"name":"Rail","primitives":primitive},
+                    {"name":"UCX_Rail_00","primitives":primitive},
+                    {"name":"UCX_Orphan_00","primitives":primitive}
+                ]);
+                d["nodes"] = json!([{"mesh":0},{"mesh":1,"scale":[3,3,3]},{"mesh":2}]);
+                d["scenes"][0]["nodes"] = json!([0, 1, 2]);
+            },
+            |path| {
+                let m = load_posed(path, &Pose::default()).unwrap().mesh;
+                assert_eq!(m.triangles.len(), 2);
+                assert_eq!(m.bounds().unwrap().1.x, 1000.);
+            },
+        );
+    }
+
+    #[test]
+    fn strips_and_fans_keep_winding() {
+        for (mode, last) in [(5, [5, 4, 6]), (6, [3, 5, 6])] {
+            scene(
+                |d, b, _| {
+                    let i = accessor(
+                        d,
+                        b,
+                        "VEC3",
+                        &[0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 1., 0.],
+                    );
+                    d["accessors"][i]["min"] = json!([0, 0, 0]);
+                    d["accessors"][i]["max"] = json!([1, 1, 0]);
+                    d["meshes"][0]["primitives"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"mode":mode,"attributes":{"POSITION":i}}));
+                },
+                |path| {
+                    let m = load_posed(path, &Pose::default()).unwrap().mesh;
+                    assert_eq!(m.triangles, [[0, 1, 2], [3, 4, 5], last]);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn skin_uses_the_fifth_joint() {
+        scene(
+            |d, b, _| {
+                d["nodes"] = json!([{"mesh":0,"skin":0},{},{},{},{},{"translation":[1,0,0]}]);
+                d["scenes"][0]["nodes"] = json!([0, 1, 2, 3, 4, 5]);
+                d["skins"] = json!([{"joints":[1,2,3,4,5]}]);
+                for (set, joints, weights) in [
+                    (0, [0, 1, 2, 3], [0.2; 4]),
+                    (1, [4, 0, 0, 0], [0.2, 0., 0., 0.]),
+                ] {
+                    let j = accessor(d, b, "VEC4", &[0.; 12]);
+                    d["accessors"][j]["componentType"] = json!(5121);
+                    let offset = b.len() - 48;
+                    b[offset..offset + 12].copy_from_slice(&joints.repeat(3));
+                    let w = accessor(d, b, "VEC4", &weights.repeat(3));
+                    let attrs = &mut d["meshes"][0]["primitives"][0]["attributes"];
+                    attrs[format!("JOINTS_{set}")] = json!(j);
+                    attrs[format!("WEIGHTS_{set}")] = json!(w);
+                }
+            },
+            |path| {
+                let m = load_posed(path, &Pose::default()).unwrap().mesh;
+                assert_eq!(m.positions[0].x, 200.);
+            },
+        );
+    }
+
+    #[test]
+    fn material_selects_second_uv_set() {
+        scene(
+            |d, b, dir| {
+                let first = accessor(d, b, "VEC2", &[0.; 6]);
+                let second = accessor(d, b, "VEC2", &[0.75; 6]);
+                d["meshes"][0]["primitives"][0] = json!({"material":0,"attributes":{"POSITION":0,"TEXCOORD_0":first,"TEXCOORD_1":second}});
+                d["materials"] =
+                    json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}}]);
+                d["textures"] = json!([{"source":0}]);
+                d["images"] = json!([{"uri":"two.png"}]);
+                image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255])
+                    .unwrap()
+                    .save(dir.join("two.png"))
+                    .unwrap();
+            },
+            |path| {
+                let model = load_posed(path, &Pose::default()).unwrap();
+                assert_eq!(model.mesh.uvs[0][0], [0.75; 2]);
+                assert_eq!(
+                    model.mesh.triangle_color(0, &model.materials),
+                    [0, 0, 255, 255]
+                );
+            },
+        );
+    }
 
     #[test]
     fn axes_keep_handedness() {

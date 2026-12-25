@@ -339,7 +339,7 @@ unrealizer print <INPUT> -o <OUTPUT.3mf|.stl|.obj> [options]
 | `--frame <N>` / `--time <S>` | Where in the animation |
 | `--height <MM>` | Model height (default 100) |
 | `--longest <MM>` | Longest side instead (weapons, maps) |
-| `--scale <1:N\|FACTOR>` | Real-world scale, 1 Unreal unit = 1 cm |
+| `--scale <1:N\|FACTOR>` | Real-world scale: a 1.8 m character prints 18 cm tall at 1:10 |
 | `--base round\|square\|none` | Display base |
 | `--base-height <MM>` | Base thickness (default 3) |
 | `--base-size <MM>` | Base diameter or side (fits the feet when omitted) |

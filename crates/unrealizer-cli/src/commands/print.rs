@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use clap::Args;
+use unrealizer_core::files::{write_atomic, OutputGuard};
 use unrealizer_print::{
     pose, BaseOptions, BaseShape, ColorMode, Pose, PrintOptions, PrintReport, Size, SolidMode,
     Source, Split,
@@ -49,7 +50,7 @@ pub struct PrintArgs {
     /// Longest side in mm (good for weapons and maps)
     #[arg(long, conflicts_with = "scale")]
     pub longest: Option<f32>,
-    /// Real-world scale like 1:10, or a plain factor (1 Unreal unit = 1 cm)
+    /// Real-world scale like 1:10, or a plain factor
     #[arg(long)]
     pub scale: Option<String>,
 
@@ -174,10 +175,13 @@ fn check_non_negative(flag: &str, v: f32) -> anyhow::Result<f32> {
 }
 
 fn options(a: &PrintArgs) -> anyhow::Result<PrintOptions> {
+    if a.time.is_some_and(|t| !t.is_finite()) {
+        bail!("--time must be finite");
+    }
     let size = match (a.height, a.longest, &a.scale) {
         (Some(h), _, _) => Size::HeightMm(check_positive("--height", h)?),
         (_, Some(l), _) => Size::LongestMm(check_positive("--longest", l)?),
-        // glTF metres × 1000 = mm, and 1 UU = 1 cm = 10 mm.
+        // glTF metres × 1000 = mm.
         (_, _, Some(s)) => Size::Factor(parse_scale(s)?),
         _ => Size::HeightMm(100.0),
     };
@@ -186,6 +190,9 @@ fn options(a: &PrintArgs) -> anyhow::Result<PrintOptions> {
         .map(|d| check_positive("--detail", d))
         .transpose()?;
     let thicken = check_non_negative("--thicken", a.thicken)?;
+    if thicken > 0.0 && a.solid == "never" {
+        bail!("--thicken requires solid remeshing, remove --solid never");
+    }
     let min_wall = check_non_negative("--min-wall", a.min_wall)?;
     let mut split = match a.split.as_str() {
         "pieces" => Split::Pieces,
@@ -193,6 +200,9 @@ fn options(a: &PrintArgs) -> anyhow::Result<PrintOptions> {
         _ => Split::None,
     };
     if !a.cut.is_empty() {
+        if split != Split::None {
+            bail!("--cut cannot be combined with --split {}", a.split);
+        }
         split = Split::Planes(
             a.cut
                 .iter()
@@ -220,8 +230,11 @@ fn options(a: &PrintArgs) -> anyhow::Result<PrintOptions> {
                 } else {
                     BaseShape::Round
                 },
-                height_mm: a.base_height,
-                size_mm: a.base_size,
+                height_mm: check_positive("--base-height", a.base_height)?,
+                size_mm: a
+                    .base_size
+                    .map(|v| check_positive("--base-size", v))
+                    .transpose()?,
                 ..Default::default()
             }),
             _ => None,
@@ -238,6 +251,10 @@ pub fn run(a: &PrintArgs, json: bool) -> anyhow::Result<()> {
     result
 }
 
+fn auto_map(a: &PrintArgs, is_map: impl FnOnce(&Path) -> bool) -> bool {
+    a.asset.is_none() && is_map(&a.input)
+}
+
 fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
     // A mistyped flag should not cost a conversion first.
     let opts = options(a)?;
@@ -251,7 +268,7 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
         .to_ascii_lowercase();
     let is_package = !matches!(ext.as_str(), "gltf" | "glb" | "json" | "3d");
     let gltf = if super::ue45::using_game() && is_package && !a.input.is_file() {
-        if ext == "umap" {
+        if a.asset.is_none() && ext == "umap" {
             let dir = work.join("map");
             super::ue45::convert_map(&a.input, &dir).context("failed to convert the map")?;
             find_gltf(&dir)?
@@ -261,11 +278,11 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
             super::ue45::export_textured_gltf(&a.input, a.asset.as_deref(), &[], &dir, false)?;
             find_gltf(&dir)?
         }
-    } else if super::ue45::is_ue45_umap(&a.input) {
+    } else if auto_map(a, super::ue45::is_ue45_umap) {
         let dir = work.join("map");
         super::ue45::convert_map(&a.input, &dir).context("failed to convert the map")?;
         find_gltf(&dir)?
-    } else if is_package && super::convert_map::is_map(&a.input).unwrap_or(false) {
+    } else if is_package && auto_map(a, |p| super::convert_map::is_map(p).unwrap_or(false)) {
         let dir = work.join("map");
         super::convert_map::run(&a.input, &dir, None, &a.search, true)
             .context("failed to convert the map")?;
@@ -323,10 +340,16 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
     };
     let model = pose::load_posed(&gltf, &pose)?;
     let (job, mut report) = unrealizer_print::prepare(model, &opts)?;
-    report.files = unrealizer_print::write::write(&job, &output, opts.color)?;
+    // Neither the print nor the report may replace a file we read.
+    let mut guard = OutputGuard::new(std::iter::once(&a.input).chain(&a.skins));
+    if let Some(path) = &a.report {
+        guard.export(path)?;
+    }
+    report.files = unrealizer_print::write::write_guarded(&job, &output, opts.color, &mut guard)?;
 
     if let Some(path) = &a.report {
-        std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        write_atomic(path, serde_json::to_string_pretty(&report)?.as_bytes())
+            .with_context(|| format!("failed to write {}", path.display()))?;
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -373,10 +396,7 @@ fn print_report(r: &PrintReport) {
             yes(r.result.watertight)
         );
     }
-    println!(
-        "  walls     thinnest {:.2} mm, {:.1}% under {:.1} mm",
-        r.thickness.thinnest_mm, r.thickness.thin_area_percent, r.thickness.min_wall_mm
-    );
+    println!("  walls     {}", wall_summary(&r.thickness));
     println!("  volume    {:.1} cm³", r.result.volume_mm3 / 1000.0);
     if r.parts.len() > 1 {
         for p in &r.parts {
@@ -401,6 +421,22 @@ fn print_report(r: &PrintReport) {
     }
 }
 
+fn wall_summary(wall: &unrealizer_print::ThicknessReport) -> String {
+    if wall.min_wall_mm == 0.0 {
+        "wall check disabled".into()
+    } else if wall.thinnest_mm == 0.0 {
+        format!(
+            "no wall thinner than {:.2} mm (4 times the minimum)",
+            4.0 * wall.min_wall_mm
+        )
+    } else {
+        format!(
+            "thinnest {:.2} mm, {:.1}% under {:.1} mm",
+            wall.thinnest_mm, wall.thin_area_percent, wall.min_wall_mm
+        )
+    }
+}
+
 fn yes(b: bool) -> &'static str {
     if b {
         "yes"
@@ -412,6 +448,56 @@ fn yes(b: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(flags: &[&str]) -> PrintArgs {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestArgs {
+            #[command(flatten)]
+            args: PrintArgs,
+        }
+        TestArgs::try_parse_from(
+            ["print", "Arena.ut2"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .unwrap()
+        .args
+    }
+
+    #[test]
+    fn explicit_asset_disables_map_conversion() {
+        assert!(!auto_map(&args(&["--asset", "Crate"]), |_| true));
+        assert!(auto_map(&args(&[]), |_| true));
+    }
+
+    #[test]
+    fn reject_manual_and_automatic_splits() {
+        for mode in ["fit", "pieces"] {
+            assert!(options(&args(&["--split", mode, "--cut", "z=50"])).is_err());
+        }
+        assert!(options(&args(&["--cut", "z=50"])).is_ok());
+    }
+
+    #[test]
+    fn invalid_base_and_pose_flags_fail() {
+        for flags in [
+            &["--base", "round", "--base-height", "inf"],
+            &["--base", "square", "--base-size", "NaN"],
+            &["--anim", "Hold", "--time", "NaN"],
+        ] {
+            assert!(options(&args(flags)).is_err());
+        }
+    }
+
+    #[test]
+    fn unmeasured_walls_show_search_limit() {
+        let wall = unrealizer_print::ThicknessReport {
+            min_wall_mm: 0.8,
+            ..Default::default()
+        };
+        assert!(wall_summary(&wall).contains("no wall thinner than 3.20 mm"));
+    }
 
     #[test]
     fn print_flag_parsers_reject_zero_negative_and_nan() {

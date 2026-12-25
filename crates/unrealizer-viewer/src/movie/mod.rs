@@ -345,7 +345,9 @@ impl Fire {
     pub fn shots(&self) -> Vec<f32> {
         let n = (self.duration * self.rate).floor().max(1.0) as usize;
         let gap = 1.0 / self.rate.max(0.1);
-        (0..n).map(|i| self.start + i as f32 * gap).collect()
+        (0..n.min(100_000))
+            .map(|i| self.start + i as f32 * gap)
+            .collect()
     }
 }
 
@@ -592,7 +594,7 @@ impl Movie {
             raw_base.to_path_buf()
         };
         let fix = |p: &mut PathBuf| {
-            if p.is_relative() && !p.as_os_str().is_empty() {
+            if p.is_relative() && !p.has_root() && !p.as_os_str().is_empty() {
                 *p = base.join(&*p);
             }
         };
@@ -630,17 +632,91 @@ impl Movie {
         };
         fix_overlays(&mut m.overlays);
         if let Some(p) = m.photo.as_mut() {
+            if let photo::Background::Image { path, .. } | photo::Background::Hdri { path, .. } =
+                &mut p.background
+            {
+                let typed = path.clone();
+                fix(path);
+                // Older versions read it from the working folder; keep that working.
+                if !path.exists() && typed.exists() {
+                    *path = std::path::absolute(&typed).unwrap_or(typed);
+                }
+            }
             fix_overlays(&mut p.overlays);
         }
         m.normalize();
         Ok(m)
     }
 
+    fn shot_json(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string_pretty(self)? + "\n")
+    }
+
+    /// A generated or typed destination may repeat an identical export.
+    pub fn check_shot_path(&self, path: &Path) -> anyhow::Result<()> {
+        if path.try_exists()? {
+            let json = self.shot_json()?;
+            if std::fs::metadata(path)?.len() != json.len() as u64
+                || std::fs::read(path)? != json.as_bytes()
+            {
+                anyhow::bail!(
+                    "{} already exists with different content; choose another shot file",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Protect every file the movie needs, including assets used only for sound.
+    pub fn output_guard(&self) -> unrealizer_core::files::OutputGuard {
+        let mut guard = unrealizer_core::files::OutputGuard::new(&self.map);
+        for a in &self.actors {
+            guard.protect(&a.source);
+            if let Some(w) = &a.weapon {
+                guard.protect(&w.source);
+            }
+            for sound in a.fire.iter().filter_map(|f| f.sound.as_ref()) {
+                guard.protect(&sound.file);
+            }
+        }
+        for s in self
+            .sounds
+            .iter()
+            .map(|c| &c.sound)
+            .chain(self.music.iter().map(|m| &m.sound))
+            .chain(&self.footstep)
+        {
+            guard.protect(&s.file);
+        }
+        if let Some(p) = &self.photo {
+            if let photo::Background::Image { path, .. } | photo::Background::Hdri { path, .. } =
+                &p.background
+            {
+                guard.protect(path);
+            }
+        }
+        for overlay in self
+            .overlays
+            .iter()
+            .chain(self.photo.iter().flat_map(|p| &p.overlays))
+        {
+            match overlay {
+                photo::Overlay::Logo { path, .. }
+                | photo::Overlay::Text {
+                    font: Some(path), ..
+                } => guard.protect(path),
+                _ => {}
+            }
+        }
+        guard
+    }
+
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)? + "\n")
+        unrealizer_core::files::write_atomic(path, self.shot_json()?.as_bytes())
             .with_context(|| format!("writing {}", path.display()))
     }
 
@@ -749,6 +825,42 @@ impl Movie {
         let mut s = self.photo.clone().unwrap_or_default();
         if let Some(style) = &self.style {
             s.apply_style(style)?;
+            if let Some(p) = &self.photo {
+                // A field left out reads as the default, so only changed fields count.
+                let defaults = PhotoSettings::default();
+                macro_rules! restore {
+                    ($($field:ident$(.$part:ident)*),*) => {
+                        $(if p.$field$(.$part)* != defaults.$field$(.$part)* {
+                            s.$field$(.$part)* = p.$field$(.$part)*.clone();
+                        })*
+                    };
+                }
+                restore!(
+                    background,
+                    light,
+                    light_angle,
+                    camera.focal_mm,
+                    camera.exact,
+                    camera.dof.enabled,
+                    camera.dof.fstop,
+                    camera.dof.focus_distance,
+                    camera.dof.focus_offset,
+                    post.look,
+                    post.tonemap,
+                    post.cinematic_materials,
+                    post.bloom,
+                    post.bloom_threshold,
+                    post.outline,
+                    post.outline_color,
+                    post.vignette,
+                    post.exposure,
+                    post.contrast,
+                    post.saturation,
+                    post.grain,
+                    post.ground_shadow,
+                    post.shadows
+                );
+            }
         }
         s.width = self.width;
         s.height = self.height;
@@ -775,12 +887,16 @@ impl Title {
 }
 
 impl AnimClip {
+    fn effective_looping(&self) -> bool {
+        self.looping && !self.hold
+    }
+
     /// Seconds into the animation at movie time `t`.
     pub fn local_time(&self, t: f32, anim_duration: f32) -> f32 {
         let local = (t - self.start).max(0.0) * self.rate + self.offset;
         if anim_duration <= 0.0 {
             0.0
-        } else if self.looping {
+        } else if self.effective_looping() {
             local.rem_euclid(anim_duration)
         } else {
             local.clamp(0.0, anim_duration)
@@ -1001,6 +1117,13 @@ pub fn title_lines(t: &Title) -> Vec<(String, f32, Rgb)> {
         out.push((sub.clone(), t.size * 0.45, Rgb::hex(0xc8d2e0)));
     }
     out
+}
+
+#[cfg(test)]
+fn test_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("movie-{label}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
 }
 
 #[cfg(test)]
@@ -1264,5 +1387,74 @@ mod tests {
             }
             _ => panic!("expected text overlay with font"),
         }
+    }
+
+    #[test]
+    fn save_replaces_the_file_without_truncating_the_old_copy() {
+        let dir = test_dir("atomic");
+        let path = dir.join("shot.json");
+        let old = dir.join("old.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, &old).unwrap();
+        Movie::default().save(&path).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(Movie::load(&path).unwrap(), Movie::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn burst_count_is_bounded() {
+        let burst: Fire = serde_json::from_str(r#"{"duration":1,"rate":1e30}"#).unwrap();
+        assert_eq!(burst.shots().len(), 100_000);
+    }
+
+    #[test]
+    fn backgrounds_are_relative_to_the_shot_file() {
+        let dir = test_dir("background");
+        let path = dir.join("movie.json");
+        for kind in ["image", "hdri"] {
+            let json = serde_json::json!({"map":"/Game/Set.umap","photo":{"background":{"type":kind,"path":"bg.png"}}});
+            std::fs::write(&path, json.to_string()).unwrap();
+            let m = Movie::load(&path).unwrap();
+            assert_eq!(m.map.as_deref(), Some(Path::new("/Game/Set.umap")));
+            match m.photo.unwrap().background {
+                photo::Background::Image { path, .. } | photo::Background::Hdri { path, .. } => {
+                    assert_eq!(path, dir.join("bg.png"))
+                }
+                _ => panic!("wrong background"),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_background_in_the_working_folder_is_still_found() {
+        let dir = test_dir("cwd-background");
+        let path = dir.join("movie.json");
+        // Tests run in the crate folder, which holds Cargo.toml.
+        std::fs::write(
+            &path,
+            r#"{"photo":{"background":{"type":"image","path":"Cargo.toml"}}}"#,
+        )
+        .unwrap();
+        let found = |m: Movie| match m.photo.unwrap().background {
+            photo::Background::Image { path, .. } => path,
+            _ => panic!("wrong background"),
+        };
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(found(Movie::load(&path).unwrap()), cwd.join("Cargo.toml"));
+        std::fs::write(dir.join("Cargo.toml"), "beside").unwrap();
+        assert_eq!(found(Movie::load(&path).unwrap()), dir.join("Cargo.toml"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn photo_overrides_only_custom_style_fields() {
+        let movie: Movie = serde_json::from_str(r#"{"style":"cinematic","photo":{"background":{"type":"transparent"},"camera":{"focal_mm":35},"post":{"bloom":0}}}"#).unwrap();
+        let s = movie.photo_settings().unwrap();
+        assert_eq!(s.background, photo::Background::Transparent);
+        assert_eq!(s.camera.focal_mm, 35.0);
+        assert_eq!(s.post.bloom, 0.0);
+        assert!(s.camera.dof.enabled && s.post.cinematic_materials);
     }
 }

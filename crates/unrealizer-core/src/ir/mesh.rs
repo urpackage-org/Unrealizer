@@ -245,21 +245,25 @@ pub fn smooth_vertex_normals(mesh: &IrSkeletalMesh) -> Vec<[f32; 3]> {
                 entry[0] += n[0];
                 entry[1] += n[1];
                 entry[2] += n[2];
-            } else {
-                fallback[idx][0] += n[0];
-                fallback[idx][1] += n[1];
-                fallback[idx][2] += n[2];
             }
+            fallback[idx][0] += n[0];
+            fallback[idx][1] += n[1];
+            fallback[idx][2] += n[2];
         }
     }
     mesh.vertices
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let n = weld_key(v.position)
+            let mut n = weld_key(v.position)
                 .and_then(|k| welded.get(&k).copied())
                 .unwrap_or(fallback[i]);
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            // Opposite sides of a thin surface can cancel at a shared position.
+            let length_sq = |v: [f32; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if length_sq(n) < 1e-6 * length_sq(fallback[i]) {
+                n = fallback[i];
+            }
+            let len = length_sq(n).sqrt();
             if len > 1e-8 && len.is_finite() {
                 [n[0] / len, n[1] / len, n[2] / len]
             } else {
@@ -307,6 +311,22 @@ mod tests {
         mesh.vertices[0].normal = [1.0, 0.0, 0.0];
         mesh.ensure_smooth_normals();
         assert_eq!(mesh.vertices[0].normal, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn opposing_faces_keep_separate_normals() {
+        for z in [1.0, 1.0004] {
+            let mut mesh = IrSkeletalMesh::new("two sides");
+            for height in [1.0, z] {
+                for p in [[0.0; 3], [0.0, 0.0, height], [1.0, 0.0, 0.0]] {
+                    mesh.add_vertex(IrVertex::new(p, [0.0; 2]));
+                }
+            }
+            mesh.indices = vec![0, 1, 2, 3, 5, 4];
+            let normals = smooth_vertex_normals(&mesh);
+            assert_eq!(normals[..3], [[0.0, -1.0, 0.0]; 3]);
+            assert_eq!(normals[3..], [[0.0, 1.0, 0.0]; 3]);
+        }
     }
 
     #[test]

@@ -198,6 +198,29 @@ impl RecipeFile {
                     }
                 }
             }
+        } else {
+            match self.weapon() {
+                Err(e) => out.push(format!("recipe: {e}")),
+                Ok(weapon) => {
+                    if !weapon.sources.contains_key(&weapon.base) {
+                        out.push(format!("base `{}` is not in sources", weapon.base));
+                    }
+                    for pick in &weapon.parts {
+                        if !weapon.sources.contains_key(&pick.source) {
+                            out.push(format!("part source `{}` is not in sources", pick.source));
+                        }
+                    }
+                    for id in weapon
+                        .fire_modes
+                        .iter()
+                        .filter_map(|m| m.projectile.as_ref())
+                    {
+                        if !weapon.projectiles.contains_key(id) {
+                            out.push(format!("projectile `{id}` is not in projectiles"));
+                        }
+                    }
+                }
+            }
         }
         let mut recipe = self.recipe.clone();
         for_each_package_path(&mut recipe, &mut |p| {
@@ -215,7 +238,8 @@ pub fn split_game_path(path: &Path) -> Option<(Game, PathBuf)> {
     let s = path.to_str()?;
     let (prefix, rest) = s.split_once(':')?;
     let game = Game::from_id(prefix)?;
-    Some((game, PathBuf::from(rest.trim_start_matches(['/', '\\']))))
+    let rest = rest.replace('\\', "/");
+    Some((game, PathBuf::from(rest.trim_start_matches('/'))))
 }
 
 fn has_parent_dir(path: &Path) -> bool {
@@ -238,8 +262,13 @@ fn has_unsafe_rel_components(rel: &Path) -> bool {
 }
 
 fn portability_problem(path: &Path, games: &[String]) -> Option<String> {
+    let s = path.to_string_lossy();
     if let Some((game, rel)) = split_game_path(path) {
-        if has_unsafe_rel_components(&rel) {
+        // Check the original spelling before split_game_path strips leading separators.
+        let windows_root = s
+            .split_once(':')
+            .is_some_and(|(_, rest)| rest.starts_with(r"\\") || rest.get(1..2) == Some(":"));
+        if windows_root || has_unsafe_rel_components(&rel) {
             return Some(format!(
                 "{} contains parent (`..`) or root path segments",
                 path.display()
@@ -254,8 +283,7 @@ fn portability_problem(path: &Path, games: &[String]) -> Option<String> {
         }
         return None;
     }
-    let s = path.to_string_lossy();
-    let absolute = path.is_absolute() || s.starts_with('/') || s.get(1..2) == Some(":");
+    let absolute = path.is_absolute() || s.starts_with(['/', '\\']) || s.get(1..2) == Some(":");
     absolute.then(|| {
         format!(
             "{} is an absolute path on the author's machine; use a game path like `ut2004:Animations/...`",
@@ -519,6 +547,64 @@ mod tests {
         assert!(problems.iter().any(|p| p.contains("base `nobody`")));
         assert!(problems.iter().any(|p| p.contains("absolute path")));
         assert!(problems.iter().any(|p| p.contains("does not list")));
+    }
+
+    #[test]
+    fn check_validates_weapon_body_and_references() {
+        let mut file = RecipeFile::parse(
+            r#"{"unrealizer_recipe":1,"kind":"weapon","meta":{"title":"W"},"recipe":{}}"#,
+        )
+        .unwrap();
+        assert!(!file.check().is_empty());
+        file.recipe = serde_json::json!({
+            "name":"W", "base":"a", "sources":{"a":{"package":"a.u"}},
+            "parts":[{"source":"a","parts":["barrel"]}],
+            "fire_modes":[{"mode":"primary","projectile":"r"},{"mode":"alt"}],
+            "projectiles":{"r":{"package":"b.u","class":"Rocket"}}
+        });
+        assert!(file.check().is_empty(), "{:?}", file.check());
+        file.recipe["base"] = "unknown".into();
+        file.recipe["parts"][0]["source"] = "missing".into();
+        file.recipe["fire_modes"][0]["projectile"] = "ghost".into();
+        let problems = file.check();
+        for id in ["unknown", "missing", "ghost"] {
+            assert!(problems.iter().any(|p| p.contains(id)), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn game_paths_accept_windows_separators() {
+        let root = std::env::temp_dir().join(format!("unz-game-path-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("Animations")).unwrap();
+        let package = root.join("Animations/X.ukx");
+        std::fs::write(&package, []).unwrap();
+        let installs = [GameInstall {
+            game: Game::Ut2004,
+            root: root.clone(),
+        }];
+        let mut file = RecipeFile::parse(
+            r#"{"name":"C","base":"a","sources":{"a":{"package":"ut2004:Animations\\X.ukx"},
+                "b":{"package":"ut2004:Animations/X.ukx"}}}"#,
+        )
+        .unwrap();
+        let result = resolve_paths(&mut file, Path::new("."), &installs);
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+        let mix = file.character().unwrap();
+        assert_eq!(mix.sources["a"].package, package);
+        assert_eq!(mix.sources["b"].package, package);
+    }
+
+    #[test]
+    fn check_rejects_windows_network_paths() {
+        for path in [r"\\server\share\A.ukx", r"\Games\A.ukx"] {
+            assert!(portability_problem(Path::new(path), &[]).is_some());
+        }
+        let games = ["ut2004".to_string()];
+        assert!(portability_problem(Path::new("ut2004:C:/Games/A.ukx"), &games).is_some());
+        assert!(portability_problem(Path::new(r"ut2004:\\server\share\A.ukx"), &games).is_some());
+        assert!(portability_problem(Path::new("Games/A.ukx"), &[]).is_none());
     }
 
     #[test]

@@ -68,6 +68,18 @@ pub fn decode_pvr(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     // Respect PVRT `data_size` (which includes 8 bytes of header after itself)
     // so trailing disc/file padding does not corrupt mip-end offsets.
     let payload = if let Some(declared) = data_size.checked_sub(8) {
+        if declared > raw_payload.len()
+            && matches!(
+                data_fmt,
+                DATA_TWIDDLED_MIPS | DATA_VQ_MIPS | DATA_SMALL_VQ_MIPS
+            )
+        {
+            return Err(ParseError::UnexpectedEof {
+                offset: (base + 16) as u64,
+                needed: declared,
+                available: raw_payload.len(),
+            });
+        }
         if declared > 0 && declared <= raw_payload.len() {
             &raw_payload[..declared]
         } else {
@@ -360,16 +372,23 @@ fn decode_vq(
     }
 
     // Mipmapped VQ stores small mip index tables before the top level.
-    let indices = if has_mipmaps {
-        &payload[payload.len() - index_bytes..]
+    let index_start = if has_mipmaps {
+        payload.len() - index_bytes
     } else {
-        &payload[codebook_bytes..codebook_bytes + index_bytes]
+        codebook_bytes
     };
 
     let mut out = vec![0u8; w * h * 4];
     for by in 0..bh {
         for bx in 0..bw {
-            let code = indices[twiddle_index(bx, by, bw, bh)] as usize;
+            let index = index_start + twiddle_index(bx, by, bw, bh);
+            let code = payload[index] as usize;
+            if code >= codebook_entries {
+                return Err(ParseError::InvalidData {
+                    offset: (offset + index) as u64,
+                    message: format!("PVRT index {code} exceeds {codebook_entries}-entry codebook"),
+                });
+            }
             let quad = codebook[code];
             // 2x2 texels in the codebook follow Morton order: (0,0), (0,1), (1,0), (1,1).
             let coords = [
@@ -452,6 +471,39 @@ mod tests {
         let (_, _, rgba_rect) = decode_pvr(&rect).unwrap();
         assert_eq!(&rgba_rect[0..4], &[0x88, 0x44, 0x22, 0xFF]);
         assert_eq!(&rgba_rect[4..8], &[0x11, 0x22, 0x33, 0x00]);
+    }
+
+    #[test]
+    fn mipmapped_pvr_requires_the_declared_payload() {
+        for (fmt, size) in [
+            (DATA_TWIDDLED_MIPS, 40),
+            (DATA_VQ_MIPS, 2053),
+            (DATA_SMALL_VQ_MIPS, 133),
+        ] {
+            let mut pvr = pvr_header(PIXEL_RGB565, fmt, 4, 4, size);
+            pvr.resize(16 + size - 1, 0);
+            assert!(matches!(
+                decode_pvr(&pvr),
+                Err(ParseError::UnexpectedEof { .. })
+            ));
+            pvr.push(0);
+            let image = decode_pvr(&pvr).unwrap();
+            pvr.extend([0xff; 4]);
+            assert_eq!(decode_pvr(&pvr).unwrap(), image);
+        }
+    }
+
+    #[test]
+    fn small_vq_rejects_missing_codebook_entries() {
+        let mut pvr = pvr_header(PIXEL_RGB565, DATA_SMALL_VQ, 4, 4, 128 + 4);
+        pvr.extend([0; 128]);
+        pvr.extend([15, 0, 0, 0]);
+        assert_eq!(decode_pvr(&pvr).unwrap().2[3], 255);
+        pvr[16 + 128] = 16;
+        assert!(matches!(
+            decode_pvr(&pvr),
+            Err(ParseError::InvalidData { .. })
+        ));
     }
 
     #[test]

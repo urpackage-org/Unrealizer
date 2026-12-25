@@ -107,8 +107,61 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
 /// Device and file number, or the real path where the system has none.
 #[cfg(unix)]
 type FileId = (u64, u64);
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FileId {
+    Handle(u32, u32, u32),
+    Path(String),
+}
+#[cfg(not(any(unix, windows)))]
 type FileId = String;
+
+#[cfg(windows)]
+fn windows_handle_id(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file` is a valid open Win32 handle and `info` points to writable
+    // BY_HANDLE_FILE_INFORMATION storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: GetFileInformationByHandle returned non-zero and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.volume_serial_number,
+        info.file_index_high,
+        info.file_index_low,
+    ))
+}
 
 /// Where a write to `path` lands: links are followed, also one that points at
 /// nothing yet, and so is `new/../Hero.ukx`, where the folder `new` is only
@@ -143,7 +196,15 @@ fn file_id(path: &Path) -> Option<FileId> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some((vol, hi, lo)) = windows_handle_id(path) {
+            return Some(FileId::Handle(vol, hi, lo));
+        }
+        let real = std::fs::canonicalize(path).ok()?;
+        Some(FileId::Path(real.to_string_lossy().to_lowercase()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let real = std::fs::canonicalize(path).ok()?;
         Some(real.to_string_lossy().to_lowercase())

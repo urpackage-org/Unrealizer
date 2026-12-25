@@ -155,6 +155,10 @@ def default_branch(repo: str, user: str | None) -> str:
     return gh([f"repos/{repo}"], user)["default_branch"]
 
 
+def branch_head(repo: str, branch: str, user: str | None) -> str:
+    return gh([f"repos/{repo}/git/ref/heads/{branch}"], user)["object"]["sha"]
+
+
 def find_pr(repo: str, branch: str, user: str | None):
     owner = repo.split("/")[0]
     prs = gh([f"repos/{repo}/pulls?head={owner}:{branch}&state=all&per_page=5"], user)
@@ -184,7 +188,8 @@ class Run:
 
     # -- generic "commit these files as a PR, then merge" -------------------
     def pr_files(self, repo: str, user: str | None, branch: str, title: str,
-                 edits: dict[str, str], merge: bool = True, need_checks: bool = True) -> None:
+                 edits: dict[str, str], merge: bool = True, need_checks: bool = True,
+                 base_sha: str | None = None) -> None:
         base = default_branch(repo, user)
         pr = find_pr(repo, branch, user)
         if pr and pr.get("merged_at"):
@@ -198,7 +203,7 @@ class Run:
                 print(f"  edit: {repo}:{p}")
             if not self.ok(f"push branch {branch} to {repo} and open a PR"):
                 return
-            head = gh([f"repos/{repo}/git/ref/heads/{base}"], user)["object"]["sha"]
+            head = base_sha or branch_head(repo, base, user)
             base_tree = gh([f"repos/{repo}/git/commits/{head}"], user)["tree"]["sha"]
             tree = gh([f"repos/{repo}/git/trees"], user, {
                 "base_tree": base_tree,
@@ -273,16 +278,17 @@ class Run:
         print(f"[1/6] Bump version to {v}")
         user = self.a.gh_user
         base = default_branch(REPO, user)
+        head = branch_head(REPO, base, user)
         edits = {}
         for path in VERSION_FILES:
-            text = get_file(REPO, path, base, user)
+            text = get_file(REPO, path, head, user)
             vers = set(find_versions(path, text))
             if vers != {v}:
                 edits[path] = set_version(path, text, v)
         if not edits:
             print(f"  done: {base} is already {v}")
             return
-        self.pr_files(REPO, user, f"release/v{v}", f"Release Unrealizer v{v}", edits)
+        self.pr_files(REPO, user, f"release/v{v}", f"Release Unrealizer v{v}", edits, base_sha=head)
 
     def step_tag(self, v: str) -> None:
         print(f"[2/6] Tag v{v}")
@@ -372,17 +378,19 @@ class Run:
             print(f"  would: add v{v} to CHANGELOG.md once the release is published")
             return
         base = default_branch(REPO, user)
-        text = get_file(REPO, "CHANGELOG.md", base, user)
+        head = branch_head(REPO, base, user)
+        text = get_file(REPO, "CHANGELOG.md", head, user)
         new = changelog_add(text, changelog_entry(rel["tag_name"], rel["published_at"][:10], rel["body"]))
         self.pr_files(REPO, user, f"changelog/v{v}", f"Add v{v} to the changelog",
-                      {"CHANGELOG.md": new} if new != text else {})
+                      {"CHANGELOG.md": new} if new != text else {}, base_sha=head)
 
     def step_sites(self, v: str) -> None:
         print(f"[5/6] Mod Hub and profile")
         for repo, files in ((HUB_REPO, ("index.html", "app.js")), (PROFILE_REPO, ("README.md",))):
             user = self.a.site_user
             base = default_branch(repo, user)
-            texts = {f: get_file(repo, f, base, user) for f in files}
+            head = branch_head(repo, base, user)
+            texts = {f: get_file(repo, f, head, user) for f in files}
             old = next((site_version(t) for t in texts.values() if site_version(t)), None)
             edits = {}
             if old and old != v:
@@ -390,7 +398,8 @@ class Run:
                     new = site_bump(text, old, v)
                     if new != text:
                         edits[f] = new
-            self.pr_files(repo, user, f"unrealizer-v{v}", f"Unrealizer v{v}", edits, need_checks=False)
+            self.pr_files(repo, user, f"unrealizer-v{v}", f"Unrealizer v{v}", edits,
+                          need_checks=False, base_sha=head)
 
     def step_done(self, v: str) -> None:
         print("[6/6] Manual follow-ups")
@@ -483,7 +492,9 @@ def cmd_video(args) -> int:
     if not re.fullmatch(r"\d+:\d\d", length):
         print("length must look like 3:17", file=sys.stderr)
         return 2
-    readme = get_file(REPO, "README.md", default_branch(REPO, args.gh_user), args.gh_user)
+    repo_base = default_branch(REPO, args.gh_user)
+    repo_head = branch_head(REPO, repo_base, args.gh_user)
+    readme = get_file(REPO, "README.md", repo_head, args.gh_user)
     m = re.search(r"YouTube Walkthrough \(\d+:\d\d\)\]\(https://youtu\.be/([\w-]+)\)", readme)
     if not m:
         print("README has no 'YouTube Walkthrough (m:ss)](https://youtu.be/ID)' link", file=sys.stderr)
@@ -493,7 +504,7 @@ def cmd_video(args) -> int:
         print("Unrealizer README")
         new = video_edits(readme, old_id, new_id, length, v)
         r.pr_files(REPO, args.gh_user, f"video-v{v}", f"docs: link the v{v} walkthrough video",
-                   {"README.md": new} if new != readme else {})
+                   {"README.md": new} if new != readme else {}, base_sha=repo_head)
         rel = r.release(v)
         if rel and rel["body"]:
             body = video_edits(rel["body"], old_id, new_id, length, v)
@@ -502,14 +513,15 @@ def cmd_video(args) -> int:
         for repo, files in () if args.skip_sites else ((HUB_REPO, ("index.html", "README.md")), (PROFILE_REPO, ("README.md",))):
             print(repo)
             base = default_branch(repo, args.site_user)
+            head = branch_head(repo, base, args.site_user)
             edits = {}
             for f in files:
-                t = get_file(repo, f, base, args.site_user)
+                t = get_file(repo, f, head, args.site_user)
                 n = video_edits(t, old_id, new_id, length, v)
                 if n != t:
                     edits[f] = n
             r.pr_files(repo, args.site_user, f"video-v{v}", f"Link the Unrealizer v{v} video", edits,
-                       need_checks=False)
+                       need_checks=False, base_sha=head)
     except Stop as s:
         print(f"\nStopped: {s}")
         return 3
@@ -546,21 +558,30 @@ def cmd_bump(args) -> int:
 def cmd_tidy_branches(args) -> int:
     user = args.gh_user
     keep = {default_branch(REPO, user)}
-    branches = []
+    branches: list[tuple[str, str | None]] = []
     page = 1
     while True:
         chunk = gh([f"repos/{REPO}/branches?per_page=100&page={page}"], user)
-        branches += [b["name"] for b in chunk]
+        branches += [(b["name"], (b.get("commit") or {}).get("sha")) for b in chunk]
         if len(chunk) < 100:
             break
         page += 1
     gone = 0
-    for b in branches:
+    for b, tip in branches:
         if b in keep:
             continue
         pr = find_pr(REPO, b, user)
         if not pr or pr["state"] != "closed":
             print(f"  keep: {b} ({'open PR #%d' % pr['number'] if pr else 'no PR'})")
+            continue
+        pr_head = (pr.get("head") or {}).get("sha")
+        ref = gh([f"repos/{REPO}/git/ref/heads/{b}"], user, ok404=True)
+        if ref is None:
+            continue
+        live_tip = (ref.get("object") or {}).get("sha")
+        if not pr_head or not live_tip or (tip and tip != pr_head) or live_tip != pr_head:
+            shown = live_tip or tip or "?"
+            print(f"  keep: {b} (tip {shown[:7]} differs from PR #{pr['number']} head {(pr_head or '?')[:7]})")
             continue
         label = f"delete {b} (PR #{pr['number']} {'merged' if pr.get('merged_at') else 'closed'})"
         if args.yes:

@@ -105,10 +105,10 @@ struct BodyFrame {
 
 /// How an IR skeleton's bind rotations are stored.
 ///
-/// The UE1-3 readers keep Unreal's legacy `FMeshBone` quaternions, which are
-/// inverted for every bone but the root (the glTF exporter compensates on
-/// write); the UE5 reader stores standard rotations. Composing a legacy
-/// skeleton as if it were standard puts the bones nowhere near the mesh.
+/// Every reader hands over standard rotations. Files up to UE2 (and `.psk`)
+/// store Unreal's legacy `FMeshBone` quaternions, inverted for every bone but
+/// the root. Composing a legacy skeleton as if it were standard puts the
+/// bones nowhere near the mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindConvention {
     Standard,

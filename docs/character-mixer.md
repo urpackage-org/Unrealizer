@@ -64,10 +64,8 @@ Code: `crates/unrealizer-core/src/mixer/` (library) and `games/` (installs).
    (`{"MyOddBone": "left_hand"}`) for rigs the rules miss.
 2. **Parts** (`mixer/part.rs`). Each triangle belongs to the region holding
    most of its three vertices' skin weight.
-3. **Bind convention.** The UE1-3 readers keep Unreal's legacy bone
-   quaternions (inverted for non-root bones); the UE5 reader stores standard
-   ones. `BindConvention::detect` picks whichever convention puts skinned
-   vertices next to their bones, so bone positions are right for both.
+3. **Bind convention.** Every reader hands over standard bone rotations; the
+   inverted ones that UE1, UE2 and `.psk` files store are undone on load.
 4. **Retarget** (`mixer/retarget.rs`). Uses landmark positions only, never
    bone axes (they differ per rig):
    - a body frame (pelvis origin, pelvis->head up, right->left side) aligns

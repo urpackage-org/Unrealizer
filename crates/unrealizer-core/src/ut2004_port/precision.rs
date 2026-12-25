@@ -27,11 +27,11 @@ use crate::convert::precision_retarget::motion_fit::{
     is_descendant_of, solve_two_bone_limb_ik_with_context, LimbIkContext,
 };
 use crate::convert::precision_retarget::{
-    build_collapse_map, convert_skeleton_to_legacy_unreal, detect_convention,
-    eval_world_bind_transforms, eval_world_frame_transforms, evaluate_precision_port,
-    local_to_stored_quat, rebind_mesh_to_skeleton, retarget_animation_precision,
-    sanitize_mesh_seams_and_lr, stored_to_local_quat, weld_mesh_seam_positions, MotionFitOptions,
-    PrecisionPortReport, RebindOptions, SkeletonConvention,
+    build_collapse_map, convert_skeleton_to_legacy_unreal, eval_world_bind_transforms,
+    eval_world_frame_transforms, evaluate_precision_port, local_to_stored_quat,
+    rebind_mesh_with_conventions, retarget_animation_precision, sanitize_mesh_seams_and_lr,
+    stored_to_local_quat, weld_mesh_seam_positions, MotionFitOptions, PrecisionPortReport,
+    RebindOptions, SkeletonConvention,
 };
 use crate::convert::vertex_to_skeletal::procrustes::{
     enforce_quat_continuity, eval_lbs_mesh, mat3_det, mat3_mul, mat3_mul_vec, mat3_to_quat,
@@ -606,15 +606,7 @@ pub fn port_character_precision(
 
     // 1. Normalize target stock into UT2004 pawn space (baking any LegacyMeshPlacement).
     let mut stock_norm = normalize_to_pawn_space(target_stock);
-    let stock_conv = detect_convention(&stock_norm.mesh, &stock_norm.skeleton);
-    if stock_conv != SkeletonConvention::LegacyUnreal {
-        convert_skeleton_to_legacy_unreal(
-            &mut stock_norm.skeleton,
-            &mut stock_norm.animations,
-            stock_conv,
-        );
-        stock_norm.sync_mesh_skeleton();
-    }
+    to_legacy_unreal(&mut stock_norm);
 
     let base = measure_stock_baseline(&stock_norm)?;
 
@@ -1323,6 +1315,17 @@ fn has_ut2004_core_clips(anims: &[IrAnimSequence]) -> bool {
     hits >= 4
 }
 
+/// Every reader hands over Standard rotations. Guessing from the mesh fails
+/// on loose heads and armour plates, which lie far from most bones.
+fn to_legacy_unreal(ch: &mut IrCharacter) {
+    convert_skeleton_to_legacy_unreal(
+        &mut ch.skeleton,
+        &mut ch.animations,
+        SkeletonConvention::Standard,
+    );
+    ch.sync_mesh_skeleton();
+}
+
 fn port_mode_b1(
     source: &IrCharacter,
     stock_norm: &IrCharacter,
@@ -1331,11 +1334,7 @@ fn port_mode_b1(
     config: &PrecisionPortConfig,
 ) -> Result<(IrCharacter, f32, usize, usize, bool)> {
     let mut src = normalize_to_pawn_space(source);
-    let src_conv = detect_convention(&src.mesh, &src.skeleton);
-    if src_conv != SkeletonConvention::LegacyUnreal {
-        convert_skeleton_to_legacy_unreal(&mut src.skeleton, &mut src.animations, src_conv);
-        src.sync_mesh_skeleton();
-    }
+    to_legacy_unreal(&mut src);
 
     let rebind_opts = RebindOptions {
         max_influences: config.max_influences.clamp(1, 8),
@@ -1345,8 +1344,10 @@ fn port_mode_b1(
         enforce_lr_guard: true,
     };
 
-    let res = rebind_mesh_to_skeleton(
+    let res = rebind_mesh_with_conventions(
         &src.mesh,
+        &src.skeleton,
+        SkeletonConvention::LegacyUnreal,
         &stock_norm.skeleton,
         SkeletonConvention::LegacyUnreal,
         &rebind_opts,
@@ -1400,11 +1401,7 @@ fn port_mode_b2(
     config: &PrecisionPortConfig,
 ) -> Result<(IrCharacter, f32, usize, usize, bool)> {
     let mut src = normalize_to_pawn_space(source);
-    let src_conv = detect_convention(&src.mesh, &src.skeleton);
-    if src_conv != SkeletonConvention::LegacyUnreal {
-        convert_skeleton_to_legacy_unreal(&mut src.skeleton, &mut src.animations, src_conv);
-        src.sync_mesh_skeleton();
-    }
+    to_legacy_unreal(&mut src);
     sanitize_mesh_seams_and_lr(&mut src.mesh, config.max_influences.clamp(1, 8), 1e-4, true)?;
     src.sync_mesh_skeleton();
 
@@ -2255,7 +2252,7 @@ pub fn normalize_to_pawn_space(ch: &IrCharacter) -> IrCharacter {
         }
     }
 
-    let conv = detect_convention(&ch.mesh, &ch.skeleton);
+    let conv = SkeletonConvention::Standard;
     let root_flags: Vec<bool> = out.skeleton.bones.iter().map(|b| b.parent < 0).collect();
     for (b, bone) in out.skeleton.bones.iter_mut().enumerate() {
         if root_flags[b] {
@@ -3047,6 +3044,39 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn loose_part_keeps_its_bone_turns() {
+        use std::f32::consts::FRAC_1_SQRT_2 as H;
+        let mut ch = standing_character();
+        ch.skeleton.bones[1].bind_rotation = [0., 0., H, H];
+        let mut finger = IrBone::new("Bip01 R Finger0", 1);
+        finger.bind_translation = [10., 0., 0.];
+        ch.skeleton.add_bone(finger);
+        // A plate that hangs where the bone would be if its parent turned
+        // the other way.
+        let mut v = IrVertex::new([10., -20., 15.], [0.; 2]);
+        v.influences.push(IrInfluence {
+            bone: 2,
+            weight: 1.,
+        });
+        ch.mesh.add_vertex(v);
+        ch.sync_mesh_skeleton();
+        for mode in [
+            PrecisionPortMode::RebindToTarget,
+            PrecisionPortMode::PreserveSourceRig,
+        ] {
+            let out = port_clone(&ch, mode).unwrap().character;
+            let q = out.skeleton.bones[1].bind_rotation;
+            assert!((q[2] * q[3] - 0.5).abs() < 1e-3, "{mode:?}: {q:?}");
+            let p = out.mesh.vertices[3].position;
+            let near = [10., -20., 15.]
+                .iter()
+                .zip(p)
+                .all(|(a, b)| (a - b).abs() < 0.1);
+            assert!(near, "{mode:?}: {p:?}");
+        }
     }
 
     #[test]

@@ -325,12 +325,18 @@ fn mesh_piece(
                     "mesh",
                 )
             }
-            EngineGeneration::Ue3 => (
-                ue3::read_character_named(pkg, data, object)?.mesh,
-                Vec::new(),
-                None,
-                "mesh",
-            ),
+            // Only the mesh: a map piece does not play the package's animations.
+            EngineGeneration::Ue3 => {
+                let i = named("SkeletalMesh").ok_or_else(|| ParseError::MissingExport {
+                    name: object.unwrap_or("SkeletalMesh").into(),
+                })?;
+                (
+                    ue3::read_skeletal_mesh_export(pkg, &pkg.exports[i], data)?,
+                    Vec::new(),
+                    None,
+                    "mesh",
+                )
+            }
             other => return Err(unsupported(format!("{other} meshes cannot be read yet"))),
         };
     let slot_count = mesh

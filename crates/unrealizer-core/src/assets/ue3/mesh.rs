@@ -619,14 +619,18 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
     // same global space.
     let mut chunk_for_vertex: Vec<i32> = vec![-1; lod.vertices.len()];
     for (i, chunk) in lod.chunks.iter().enumerate() {
-        let start = chunk.first_vertex.max(0) as usize;
-        let end =
-            (chunk.first_vertex + chunk.num_rigid_verts + chunk.num_soft_verts).max(0) as usize;
-        for v in start..end {
-            if v < chunk_for_vertex.len() {
-                chunk_for_vertex[v] = i as i32;
-            }
-        }
+        let start = chunk.first_vertex as usize;
+        let end = start
+            .saturating_add(chunk.num_rigid_verts as usize)
+            .saturating_add(chunk.num_soft_verts as usize);
+        let range =
+            chunk_for_vertex
+                .get_mut(start..end)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: 0,
+                    message: format!("chunk {i} vertex range outside GPU buffer"),
+                })?;
+        range.fill(i as i32);
     }
 
     for (vi, vertex) in lod.vertices.iter().enumerate() {
@@ -640,14 +644,18 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
             None
         };
         for &(local_bone, weight) in &vertex.influences {
-            let skeleton_bone = match bone_map {
-                Some(chunk) => chunk
-                    .bones
-                    .get(local_bone as usize)
-                    .copied()
-                    .map(|b| b as i32)
-                    .unwrap_or(local_bone as i32),
-                None => local_bone as i32,
+            let mapped = bone_map.and_then(|chunk| chunk.bones.get(local_bone as usize));
+            let skeleton_bone = match mapped {
+                Some(&b) => b as i32,
+                None if weight == 0 || bone_map.is_none() => local_bone as i32,
+                None => {
+                    return Err(ParseError::InvalidData {
+                        offset: 0,
+                        message: format!(
+                            "vertex {vi} bone {local_bone} missing from chunk {chunk_index}"
+                        ),
+                    });
+                }
             };
             if skeleton_bone >= 0 {
                 out.influences.push(IrInfluence {
@@ -662,6 +670,7 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
     // Sections become index runs grouped by material slot.
     let mut by_material: HashMap<i32, Vec<u32>> = HashMap::new();
     let mut order: Vec<i32> = Vec::new();
+    let mut remaining = lod.indices.len().saturating_mul(4);
     for section in &lod.sections {
         let start = section.first_index.max(0) as usize;
         let count = section.num_triangles.saturating_mul(3).max(0) as usize;
@@ -676,12 +685,21 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
         // truncated runs are rounded down to complete triangles.
         let lo = start.min(end);
         let tri_len = ((end - lo) / 3) * 3;
+        remaining = remaining
+            .checked_sub(tri_len)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: 0,
+                message: "excessive skeletal mesh section overlap".into(),
+            })?;
         slot.extend_from_slice(&lod.indices[lo..lo + tri_len]);
     }
 
     let mut indices = Vec::new();
     for mat in order {
         let run = by_material.remove(&mat).unwrap_or_default();
+        if run.is_empty() {
+            continue;
+        }
         let first = indices.len() as u32;
         let count = run.len() as u32;
         indices.extend(run);
@@ -689,6 +707,12 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
             material_index: mat,
             first_index: first,
             index_count: count,
+        });
+    }
+    if indices.iter().any(|&i| i as usize >= mesh.vertices.len()) {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "skeletal mesh index out of range".into(),
         });
     }
     mesh.indices = indices;
@@ -730,6 +754,90 @@ fn checked_count(offset: u64, count: i32) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::package::{EngineGeneration, PackageHeader, PACKAGE_FILE_TAG};
+
+    fn triangle_lod(sections: usize) -> LodModel {
+        LodModel {
+            vertices: (0..3)
+                .map(|_| LodVertex {
+                    position: [0.0; 3],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0; 2],
+                    influences: vec![(0, 255), (1, 0)],
+                })
+                .collect(),
+            chunks: vec![RawChunk {
+                first_vertex: 0,
+                num_rigid_verts: 3,
+                num_soft_verts: 0,
+                bones: vec![2],
+            }],
+            indices: vec![0, 1, 2],
+            sections: (0..sections)
+                .map(|i| RawSection {
+                    material_index: i as i16,
+                    first_index: 0,
+                    num_triangles: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn empty_material_runs_keep_only_the_slot() {
+        let mut lod = triangle_lod(2);
+        lod.sections[1].first_index = 9;
+        let mut mesh = IrSkeletalMesh::new("Test");
+        mesh.materials = vec![IrMeshMaterial::default(); 2];
+        build_geometry(&mut mesh, &lod).unwrap();
+        assert_eq!(mesh.materials.len(), 2);
+        assert_eq!(mesh.sections.len(), 1);
+        assert_eq!(mesh.sections[0].index_count, 3);
+    }
+
+    #[test]
+    fn overlapping_sections_have_a_copy_limit() {
+        let build = |n| build_geometry(&mut IrSkeletalMesh::new("Test"), &triangle_lod(n));
+        build(4).unwrap();
+        assert!(matches!(build(5), Err(ParseError::InvalidData { .. })));
+    }
+
+    #[test]
+    fn skeletal_indices_must_address_vertices() {
+        let mut lod = triangle_lod(1);
+        lod.indices[2] = 3;
+        assert!(matches!(
+            build_geometry(&mut IrSkeletalMesh::new("Test"), &lod),
+            Err(ParseError::InvalidData { .. })
+        ));
+        lod.indices[2] = 2;
+        build_geometry(&mut IrSkeletalMesh::new("Test"), &lod).unwrap();
+    }
+
+    #[test]
+    fn weighted_bones_must_exist_in_the_chunk_map() {
+        let mut lod = triangle_lod(1);
+        let mut mesh = IrSkeletalMesh::new("Test");
+        build_geometry(&mut mesh, &lod).unwrap();
+        assert_eq!(mesh.vertices[0].influences[0].bone, 2);
+        lod.vertices[0].influences = vec![(1, 255)];
+        assert!(matches!(
+            build_geometry(&mut IrSkeletalMesh::new("Test"), &lod),
+            Err(ParseError::InvalidData { .. })
+        ));
+        lod.chunks.clear();
+        build_geometry(&mut IrSkeletalMesh::new("Test"), &lod).unwrap();
+    }
+
+    #[test]
+    fn overflowing_chunk_range_is_invalid() {
+        let mut lod = triangle_lod(1);
+        lod.chunks[0].first_vertex = 1;
+        lod.chunks[0].num_rigid_verts = i32::MAX;
+        assert!(matches!(
+            build_geometry(&mut IrSkeletalMesh::new("Test"), &lod),
+            Err(ParseError::InvalidData { .. })
+        ));
+    }
 
     fn test_pkg(version: i32, reverse_bytes: bool) -> Package {
         Package {

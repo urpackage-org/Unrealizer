@@ -301,17 +301,11 @@ pub fn read_material_info_single(
                     info.emissive_ref = input_expression(pkg, payload)
                         .and_then(|e| channel_sample(pkg, data, e, Channel::Emissive, 1));
                 }
-                "OpacityMask" | "Opacity" => {
-                    if info.opacity_ref.is_none() {
-                        info.opacity_ref = input_expression(pkg, payload)
-                            .and_then(|e| channel_sample(pkg, data, e, Channel::Opacity, 1))
-                            .filter(|&t| !is_placeholder_texture(pkg, t));
-                    }
-                }
                 "ReferencedTextures" => referenced = obj_array(pkg, payload),
                 _ => {}
             }
         }
+        info.opacity_ref = opacity_inputs(pkg, data, &tags, info.blend_mode).0;
         if info.diffuse_ref.is_none() {
             info.diffuse_ref = referenced
                 .iter()
@@ -353,24 +347,13 @@ pub fn read_material_info(pkg: &Package, data: &[u8], reference: i32) -> Option<
     // material's graph wires them.
     if chain.len() > 1 && !chain[chain.len() - 1].is_instance {
         let base = reference_of_base(&chain, reference);
-        for channel in [
-            Channel::Diffuse,
-            Channel::Normal,
-            Channel::Emissive,
-            Channel::Opacity,
-        ] {
-            let wired = channel_param_names(pkg, data, base, channel);
-            for info in chain.iter_mut().filter(|i| i.is_instance) {
-                let slot = match channel {
-                    Channel::Diffuse => &mut info.diffuse_ref,
-                    Channel::Normal => &mut info.normal_ref,
-                    Channel::Emissive => &mut info.emissive_ref,
-                    Channel::Opacity => &mut info.opacity_ref,
-                };
-                if slot.is_none() {
-                    *slot = pick_wired_param(&info.texture_params, &wired);
-                }
-            }
+        let blend = chain
+            .iter()
+            .find(|i| i.has_blend_override)
+            .map_or(BlendMode::Opaque, |i| i.blend_mode);
+        let apply = wired_params(pkg, data, base, blend);
+        for info in &mut chain {
+            apply(pkg, info);
         }
     }
     let mut merged = chain.pop().expect("non-empty chain");
@@ -378,6 +361,84 @@ pub fn read_material_info(pkg: &Package, data: &[u8], reference: i32) -> Option<
         merged = child.with_parent(&merged);
     }
     Some(merged)
+}
+
+/// Read the base graph once. Apply it to each hop with that hop's own package.
+pub(crate) fn wired_params(
+    pkg: &Package,
+    data: &[u8],
+    base: i32,
+    blend: BlendMode,
+) -> impl Fn(&Package, &mut Ue3MaterialInfo) {
+    let [diffuse, normal, emissive] = [Channel::Diffuse, Channel::Normal, Channel::Emissive]
+        .map(|ch| channel_param_names(pkg, data, base, ch));
+    let (opacity, names) = export_bytes(pkg, data, base)
+        .and_then(|b| b.get(net_index_len(pkg)..))
+        .and_then(|b| tagged(pkg, b))
+        .map(|tags| opacity_inputs(pkg, data, &tags, blend))
+        .unwrap_or_default();
+    move |owner, info| {
+        if !info.is_instance {
+            info.opacity_ref = opacity;
+            return;
+        }
+        for (slot, wired) in [
+            (&mut info.diffuse_ref, &diffuse),
+            (&mut info.normal_ref, &normal),
+            (&mut info.emissive_ref, &emissive),
+        ] {
+            if slot.is_none() {
+                *slot = pick_wired_param(&info.texture_params, wired);
+            }
+        }
+        if info.opacity_ref.is_none() {
+            info.opacity_ref = names.iter().find_map(|name| {
+                info.texture_params
+                    .iter()
+                    .find(|(n, tex)| {
+                        n.eq_ignore_ascii_case(name) && !is_placeholder_texture(owner, *tex)
+                    })
+                    .map(|(_, tex)| *tex)
+            });
+        }
+    }
+}
+
+/// An instance can override the blend mode after the base inputs were read.
+fn opacity_inputs(
+    pkg: &Package,
+    data: &[u8],
+    tags: &Tagged<'_>,
+    blend: BlendMode,
+) -> (Option<i32>, Vec<String>) {
+    let inputs = if blend == BlendMode::Masked {
+        ["OpacityMask", "Opacity"]
+    } else {
+        ["Opacity", "OpacityMask"]
+    };
+    let mut names = Vec::new();
+    for input in inputs {
+        let Some(expr) = tags
+            .iter()
+            .find(|(tag, _)| tag.name == input)
+            .and_then(|(_, payload)| input_expression(pkg, payload))
+        else {
+            continue;
+        };
+        let mut samples = Vec::new();
+        samples_in_expression(pkg, data, expr, 1, &mut Vec::new(), &mut samples);
+        if let Some((name, tex)) = pick_channel_sample(&samples, Channel::Opacity, |t| {
+            Channel::Opacity.looks_like(pkg, t)
+        }) {
+            if !name.is_empty() {
+                names.push(name.clone());
+            }
+            if !is_placeholder_texture(pkg, *tex) {
+                return (Some(*tex), names);
+            }
+        }
+    }
+    (None, names)
 }
 
 /// The base material's reference: the last `parent_ref` of the chain.
@@ -406,7 +467,7 @@ fn channel_param_names(
     };
     let (mut seen, mut samples) = (Vec::new(), Vec::new());
     for (tag, payload) in &tags {
-        if tag.name == channel.input() || (channel == Channel::Opacity && tag.name == "Opacity") {
+        if tag.name == channel.input() {
             if let Some(e) = input_expression(pkg, payload) {
                 samples_in_expression(pkg, data, e, 1, &mut seen, &mut samples);
             }
@@ -415,11 +476,8 @@ fn channel_param_names(
     // Only the sample the base material itself takes for the channel: an
     // instance that overrides another parameter of the input (a colour mask)
     // keeps the parent's skin.
-    let chosen = pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t));
-    samples
-        .into_iter()
-        .find(|(_, tex)| Some(*tex) == chosen)
-        .map(|(name, _)| name)
+    pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t))
+        .map(|(name, _)| name.clone())
         .filter(|n| !n.is_empty())
         .into_iter()
         .collect()
@@ -524,11 +582,12 @@ fn pick_instance_param(pkg: &Package, params: &[(String, i32)], channel: Channel
         }),
         Channel::Opacity => params.iter().find(|(n, tex)| {
             let nl = n.to_ascii_lowercase();
-            nl.contains("opacity")
+            (nl.contains("opacity")
                 || nl.contains("alphamask")
                 || nl == "alpha"
                 || nl == "alpha_mask"
-                || channel.looks_like(pkg, *tex)
+                || channel.looks_like(pkg, *tex))
+                && !is_placeholder_texture(pkg, *tex)
         }),
     };
     matched.map(|(_, tex)| *tex)
@@ -698,20 +757,19 @@ fn channel_sample(
 ) -> Option<i32> {
     let (mut seen, mut samples) = (Vec::new(), Vec::new());
     samples_in_expression(pkg, data, reference, depth, &mut seen, &mut samples);
-    pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t))
+    pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t)).map(|(_, tex)| *tex)
 }
 
 fn pick_channel_sample(
     samples: &[(String, i32)],
     channel: Channel,
     looks_like: impl Fn(i32) -> bool,
-) -> Option<i32> {
+) -> Option<&(String, i32)> {
     samples
         .iter()
         .find(|(_, tex)| looks_like(*tex))
         .or_else(|| samples.iter().find(|(name, _)| channel.is_param_name(name)))
         .or_else(|| samples.first())
-        .map(|(_, tex)| *tex)
 }
 
 /// The engine's stand-in textures, the default of a parameter nobody set
@@ -1042,22 +1100,205 @@ mod tests {
     }
 
     #[test]
+    fn opacity_uses_the_effective_blend_in_either_tag_order() {
+        for mask_first in [false, true] {
+            for (blend, expected) in [(1, 5), (2, 4)] {
+                let (mut pkg, mut data) = graph(blend, mask_first);
+                assert_eq!(
+                    read_material_info(&pkg, &data, 1).unwrap().opacity_ref,
+                    Some(expected)
+                );
+                let child = add_instance(&mut pkg, &mut data, &[], Some(3 - blend));
+                assert_eq!(
+                    read_material_info(&pkg, &data, child).unwrap().opacity_ref,
+                    Some(9 - expected)
+                );
+                let child = add_instance(&mut pkg, &mut data, &[(12, 9), (13, 7)], None);
+                assert_eq!(
+                    read_material_info(&pkg, &data, child).unwrap().opacity_ref,
+                    Some(if blend == 1 { 7 } else { 9 })
+                );
+            }
+        }
+    }
+
+    fn graph(blend: u8, mask_first: bool) -> (Package, Vec<u8>) {
+        let names = [
+            "None",
+            "ObjectProperty",
+            "NameProperty",
+            "ByteProperty",
+            "StructProperty",
+            "Expression",
+            "Texture",
+            "ParameterName",
+            "Opacity",
+            "OpacityMask",
+            "BlendMode",
+            "DiffuseColor",
+            "O",
+            "M",
+            "D",
+            "Parent",
+            "TextureParameterValues",
+            "ArrayProperty",
+            "ParameterValue",
+            "C",
+            "A",
+            "B",
+        ];
+        let mut pkg = test_pkg(names.into_iter().map(String::from).collect(), vec![]);
+        pkg.imports.push(ImportEntry {
+            object_name: "MaterialExpressionTextureSampleParameter2D".into(),
+            ..pkg.imports[0].clone()
+        });
+        let mut data = Vec::new();
+        let mut add = |class, name: &str, mut bytes: Vec<u8>| {
+            bytes.extend([0; 8]);
+            pkg.exports.push(ExportEntry {
+                class: ObjectRef::Import(class),
+                object_name: name.into(),
+                outer: ObjectRef::Null,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                flags: 0,
+                serial_offset: data.len() as i64,
+                serial_size: bytes.len() as i64,
+            });
+            data.extend(bytes);
+        };
+        let mut mat = vec![0; 4];
+        let mut inputs = [(8, 2i32), (9, 3), (11, 10)];
+        if mask_first {
+            inputs.swap(0, 1);
+        }
+        let connect = |bytes: &mut Vec<u8>, input, expr: i32| {
+            let mut payload = Vec::new();
+            push_tag(&mut payload, 5, 1, 4, &expr.to_le_bytes());
+            payload.extend([0; 8]);
+            push_tag(bytes, input, 4, payload.len() as i32, &[0; 8]);
+            bytes.extend(payload);
+        };
+        for (input, expr) in inputs {
+            connect(&mut mat, input, expr);
+        }
+        push_tag(&mut mat, 10, 3, 1, &[blend]);
+        add(0, "Base", mat);
+        let sample = |texture: i32, param: i32| {
+            let mut bytes = vec![0; 4];
+            push_tag(&mut bytes, 6, 1, 4, &texture.to_le_bytes());
+            push_tag(&mut bytes, 7, 2, 8, &param.to_le_bytes());
+            bytes.extend([0; 4]);
+            bytes
+        };
+        add(3, "AlphaSample", sample(4, 12));
+        add(3, "MaskSample", sample(5, 13));
+        add(0, "Black", vec![]);
+        add(0, "White", vec![]);
+        add(3, "ColorSample", sample(7, 14));
+        add(0, "Base_D", vec![]);
+        add(0, "WireframeTexture", vec![]);
+        add(0, "Skin", vec![]);
+        let mut multiply = vec![0; 4];
+        connect(&mut multiply, 20, 11);
+        connect(&mut multiply, 21, 6);
+        add(0, "Multiply", multiply);
+        add(3, "TintSample", sample(7, 19));
+        (pkg, data)
+    }
+
+    fn add_instance(
+        pkg: &mut Package,
+        data: &mut Vec<u8>,
+        params: &[(i32, i32)],
+        blend: Option<u8>,
+    ) -> i32 {
+        let mut bytes = vec![0; 4];
+        push_tag(&mut bytes, 15, 1, 4, &1i32.to_le_bytes());
+        if let Some(mode) = blend {
+            push_tag(&mut bytes, 10, 3, 1, &[mode]);
+        }
+        let mut values = (params.len() as i32).to_le_bytes().to_vec();
+        for (name, texture) in params {
+            push_tag(&mut values, 7, 2, 8, &name.to_le_bytes());
+            values.extend([0; 4]);
+            push_tag(&mut values, 18, 1, 4, &texture.to_le_bytes());
+            values.extend([0; 8]);
+        }
+        push_tag(&mut bytes, 16, 17, values.len() as i32, &values);
+        bytes.extend([0; 8]);
+        pkg.exports.push(ExportEntry {
+            class: ObjectRef::Import(1),
+            object_name: "Child".into(),
+            serial_offset: data.len() as i64,
+            serial_size: bytes.len() as i64,
+            ..pkg.exports[0].clone()
+        });
+        data.extend(bytes);
+        pkg.exports.len() as i32
+    }
+
+    #[test]
+    fn wired_parameters_use_the_instance_package() {
+        let (mut base, base_data) = graph(2, false);
+        base.exports[6].object_name = "DefaultTexture".into();
+        let (mut owner, mut data) = graph(2, false);
+        owner.exports[7].object_name = "ActualMask".into();
+        let child = add_instance(&mut owner, &mut data, &[(14, 9), (12, 8)], None);
+        let mut info = read_material_info_single(&owner, &data, child).unwrap();
+        assert_eq!((info.diffuse_ref, info.opacity_ref), (None, None));
+        let apply = wired_params(&base, &base_data, 1, BlendMode::Translucent);
+        apply(&owner, &mut info);
+        assert_eq!((info.diffuse_ref, info.opacity_ref), (Some(9), Some(8)));
+    }
+
+    #[test]
+    fn shared_default_texture_keeps_the_chosen_parameter() {
+        let (mut pkg, mut data) = graph(1, false);
+        pkg.exports[6].object_name = "DefaultTexture".into();
+        let child = add_instance(&mut pkg, &mut data, &[(19, 4), (14, 9)], None);
+        assert_eq!(
+            read_material_info(&pkg, &data, child).unwrap().diffuse_ref,
+            Some(9)
+        );
+        assert_eq!(diffuse_texture(&pkg, &data, child), Some(9));
+    }
+
+    #[test]
+    fn opacity_placeholder_is_skipped_before_inheriting() {
+        let (mut pkg, mut data) = graph(2, false);
+        for param in [8, 12] {
+            // Opacity, O
+            let child = add_instance(&mut pkg, &mut data, &[(param, 8)], None);
+            assert_eq!(
+                read_material_info(&pkg, &data, child).unwrap().opacity_ref,
+                Some(4)
+            );
+            let child = add_instance(&mut pkg, &mut data, &[(param, 8), (param, 9)], None);
+            assert_eq!(
+                read_material_info(&pkg, &data, child).unwrap().opacity_ref,
+                Some(9)
+            );
+        }
+    }
+
+    #[test]
     fn channel_sample_prefers_the_one_named_for_the_channel() {
         let samples = vec![("C".to_string(), 7), ("D".to_string(), 8)];
         // Neither texture is named like a diffuse map: the parameter name decides.
         assert_eq!(
             pick_channel_sample(&samples, Channel::Diffuse, |_| false),
-            Some(8)
+            Some(&samples[1])
         );
         // A texture named for the channel wins over parameter names.
         assert_eq!(
             pick_channel_sample(&samples, Channel::Diffuse, |t| t == 7),
-            Some(7)
+            Some(&samples[0])
         );
         // Nothing to go by: graph order.
         assert_eq!(
             pick_channel_sample(&samples, Channel::Normal, |_| false),
-            Some(7)
+            Some(&samples[0])
         );
         assert_eq!(pick_channel_sample(&[], Channel::Normal, |_| true), None);
     }

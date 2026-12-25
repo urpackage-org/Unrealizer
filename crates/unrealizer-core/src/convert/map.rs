@@ -606,6 +606,7 @@ pub(crate) fn resolve_ue3_material_in(
     // Walk MaterialInstance* -> Parent chain across packages.
     let mut hops: Vec<(Option<String>, Ue3MaterialInfo)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut base = None;
     for _ in 0..8 {
         if !seen.insert((cur_owner.as_deref().map(str::to_ascii_lowercase), cur_index)) {
             break;
@@ -646,6 +647,9 @@ pub(crate) fn resolve_ue3_material_in(
             break;
         };
         let parent_ref = info.parent_ref;
+        if !info.is_instance {
+            base = Some((cur_owner.clone(), cur_index as i32 + 1));
+        }
         hops.push((cur_owner.clone(), info));
         let Some(pr) = parent_ref else {
             break;
@@ -670,6 +674,26 @@ pub(crate) fn resolve_ue3_material_in(
             tex_label: None,
             summary: name,
         };
+    }
+
+    // Instance parameters the names did not place go where the base
+    // material's graph wires them, each read in its own hop's package.
+    if let Some((base_owner, base_ref)) = base.filter(|_| hops.len() > 1) {
+        let blend = hops
+            .iter()
+            .find(|(_, h)| h.has_blend_override)
+            .map_or(crate::ir::material::BlendMode::Opaque, |(_, h)| {
+                h.blend_mode
+            });
+        let apply = package_in(base_owner.as_deref(), map, search)
+            .map(|(p, d)| crate::assets::ue3::material::wired_params(p, d, base_ref, blend));
+        if let Some(apply) = apply {
+            for (owner, info) in &mut hops {
+                if let Some((p, _)) = package_in(owner.as_deref(), map, search) {
+                    apply(p, info);
+                }
+            }
+        }
     }
 
     // Resolve each texture reference inside the exact hop package that owns it,

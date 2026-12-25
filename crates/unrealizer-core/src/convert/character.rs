@@ -2649,12 +2649,12 @@ mod tests {
             data.push(2); // BGRA8
             data.extend([0; 24]); // None and empty source art
             data.extend([1, 0, 4, 4, -1].into_iter().flat_map(i32::to_le_bytes));
-            data.extend([255, 128, red, 255]);
+            data.extend([212, 128, red, 255]);
             data.extend(1_i32.to_le_bytes().repeat(2));
             export.serial_size = data.len() as i64 - export.serial_offset;
         }
         let normal = ue3_normal_map(&pkg, &data, 2).unwrap();
-        assert_eq!(normal.base().unwrap().pixels, [32, 127, 255, 255]);
+        assert_eq!(normal.base().unwrap().pixels, [32, 127, 212, 255]);
     }
 
     #[test]

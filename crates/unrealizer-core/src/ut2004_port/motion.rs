@@ -307,6 +307,7 @@ pub fn synthesize_vehicle_driving(
     // 2. Solve both legs symmetrically toward comfortable seated pedal targets
     //    (knees cleanly bent ~95-110 deg AND clearly below chest/hand height so
     //    hunched rigs like UT3 Krall never deep-squat into their own elbows).
+    let mut solved = false;
     let mut max_knee_z = s_pelv_pos[2];
     for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
         if let Some((u, m, e)) = limb_chain(subject_rig, knee_role, foot_role) {
@@ -349,6 +350,7 @@ pub fn synthesize_vehicle_driving(
                 ),
             };
             solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, foot_target, pole);
+            solved = true;
             let sg_after = fk(&subject_rig.parents, &locals);
             max_knee_z = max_knee_z.max(subject_rig.bone_pawn(&sg_after, m)[2]);
         }
@@ -419,7 +421,11 @@ pub fn synthesize_vehicle_driving(
             // Keep bind wrist alignment along forearm (preserve_end_orient = false)
             // so hands don't droop sharply downward when arms swing forward!
             solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, hand_target, pole, false);
+            solved = true;
         }
+    }
+    if !solved {
+        return None;
     }
 
     let bone_count = subject_rig.mesh.skeleton.bones.len();
@@ -441,6 +447,24 @@ pub fn synthesize_vehicle_driving(
         notifies: Vec::new(),
         curves: Vec::new(),
     })
+}
+
+// Poses span the first through last key. The final frame holds the last pose.
+fn resampled_notifies(
+    seq: &IrAnimSequence,
+    s_last: f32,
+    r_last: f32,
+    stock_rate: f32,
+) -> Vec<IrAnimNotify> {
+    let mut notifies = seq.notifies.clone();
+    if s_last > 0.0 && r_last > 0.0 {
+        let length = (r_last + 1.0) / stock_rate;
+        let factor = (seq.rate.max(0.001) / stock_rate) * (r_last / s_last);
+        for n in &mut notifies {
+            n.time = (n.time * factor).clamp(0.0, length);
+        }
+    }
+    notifies
 }
 
 /// Put the hands, knees and feet of a seated clip (`Vehicle_Driving`) where
@@ -712,7 +736,7 @@ pub fn align_vehicle_seat(
         rate,
         num_frames: frames,
         tracks,
-        notifies: seq.notifies.clone(),
+        notifies: resampled_notifies(seq, s_last, r_last, rate),
         curves: Vec::new(),
     })
 }
@@ -1048,7 +1072,7 @@ pub(super) fn reach_with_clavicle(
         return;
     }
     let clav = clav as usize;
-    for _ in 0..4 {
+    for pass in 0..4 {
         let g = fk(&rig.parents, locals);
         let sh = rig.bone_pawn(&g, upper);
         let reach = len(sub(rig.bone_pawn(&g, mid), sh))
@@ -1057,6 +1081,15 @@ pub(super) fn reach_with_clavicle(
         let short = d - reach * 0.995;
         if short <= 0.01 {
             return;
+        }
+        if pass == 0 {
+            // On rigs without clavicles the arm can hang directly from the torso.
+            let head_chain = std::iter::successors(find_joint(rig, "head"), |&i| {
+                usize::try_from(*rig.parents.get(i)?).ok()
+            });
+            if head_chain.take(rig.parents.len()).any(|i| i == clav) {
+                return;
+            }
         }
         let Some(dir) = normalize(sub(target, sh)) else {
             return;
@@ -1142,8 +1175,8 @@ pub fn align_weapon_hold(
 ) -> Option<IrAnimSequence> {
     let s_pelvis = find_joint(subject_rig, "pelvis")?;
     let r_pelvis = find_joint(stock_rig, "pelvis")?;
-    let (gun_u, gun_m, gun_e) = limb_chain(subject_rig, "relbow", "rhand")?;
-    let (sup_u, sup_m, sup_e) = limb_chain(subject_rig, "lelbow", "lhand")?;
+    let gun @ (gun_u, _, gun_e) = limb_chain(subject_rig, "relbow", "rhand")?;
+    let support @ (sup_u, _, sup_e) = limb_chain(subject_rig, "lelbow", "lhand")?;
     let r_gun = find_joint(stock_rig, "rhand")?;
     let r_sup = find_joint(stock_rig, "lhand")?;
     let r_gun_el = find_joint(stock_rig, "relbow")?;
@@ -1163,11 +1196,12 @@ pub fn align_weapon_hold(
     // Same length in seconds; keys past stock's last frame hold its pose.
     let r_frames = stock_seq.num_frames.max(1);
     let frames = r_frames * HOLD_KEYS_PER_FRAME;
-    let rate = if stock_seq.rate > 0.0 {
+    let stock_rate = if stock_seq.rate > 0.0 {
         stock_seq.rate
     } else {
         seq.rate.max(0.001)
-    } * HOLD_KEYS_PER_FRAME as f32;
+    };
+    let rate = stock_rate * HOLD_KEYS_PER_FRAME as f32;
     let r_last = (r_frames - 1) as f32;
     let s_last = (seq.num_frames.max(1) - 1) as f32;
     let last = r_last.max(1.0);
@@ -1229,30 +1263,40 @@ pub fn align_weapon_hold(
                 gun_target = add(gun_target, elbow_shift);
             }
         }
-        let sup_target = add(gun_target, scale(sub(r_sh, r_gh), k));
         // Elbows bend the way stock's do: pole toward the stock elbow.
         let gun_elbow = add(
             add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_gun_el), r_pc), k)),
             elbow_shift,
         );
-        let sup_elbow = add(
+        let mut sup_elbow = add(
             add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_sup_el), r_pc), k)),
             elbow_shift,
         );
-        for (arm_i, (u, m, e, target, elbow)) in [
-            (gun_u, gun_m, gun_e, gun_target, gun_elbow),
-            (sup_u, sup_m, sup_e, sup_target, sup_elbow),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            reach_with_clavicle(subject_rig, &mut locals, u, m, e, target);
+        let solve_arm =
+            |locals: &mut [(Q, V3)], (u, m, e), target, elbow, prev: &mut Option<V3>| {
+                reach_with_clavicle(subject_rig, locals, u, m, e, target);
+                let g = fk(&subject_rig.parents, locals);
+                let sh = subject_rig.bone_pawn(&g, u);
+                let pole = sub(elbow, scale(add(sh, target), 0.5));
+                let pole = hold_pole_side(pole, sub(target, sh), prev);
+                solve_two_bone_ik_opts(subject_rig, locals, u, m, e, target, pole, true)
+            };
+        let miss = solve_arm(&mut locals, gun, gun_target, gun_elbow, &mut prev_poles[0]);
+        // Move the support grip with the gun when the gun arm falls short.
+        if miss > 0.5 {
             let g = fk(&subject_rig.parents, &locals);
-            let sh = subject_rig.bone_pawn(&g, u);
-            let pole = sub(elbow, scale(add(sh, target), 0.5));
-            let pole = hold_pole_side(pole, sub(target, sh), &mut prev_poles[arm_i]);
-            solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, target, pole, true);
+            let actual = subject_rig.bone_pawn(&g, gun_e);
+            sup_elbow = add(sup_elbow, sub(actual, gun_target));
+            gun_target = actual;
         }
+        let sup_target = add(gun_target, scale(sub(r_sh, r_gh), k));
+        solve_arm(
+            &mut locals,
+            support,
+            sup_target,
+            sup_elbow,
+            &mut prev_poles[1],
+        );
         // For Unreal II, point the support hand along stock's (wrist to
         // fingers), so it cups the gun instead of hanging limp (Aida).
         if anchor_to_shoulders {
@@ -1326,18 +1370,7 @@ pub fn align_weapon_hold(
         num_frames: frames,
         tracks,
         curves: Vec::new(),
-        notifies: {
-            // Same moment of the clip after resampling (times are seconds).
-            let old = seq.num_frames.max(1) as f32 / seq.rate.max(0.001);
-            let new = frames as f32 / rate;
-            seq.notifies
-                .iter()
-                .map(|n| IrAnimNotify {
-                    time: n.time * new / old.max(1e-6),
-                    ..n.clone()
-                })
-                .collect()
-        },
+        notifies: resampled_notifies(seq, s_last, r_last, stock_rate),
     })
 }
 
@@ -3121,6 +3154,51 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_synthesis_requires_a_limb_chain() {
+        let mut stock = make_two_bone_arm_mesh();
+        stock.add_vertex(crate::ir::IrVertex::new([0.0; 3], [0.0; 2]));
+        let rig = Rig::new(&stock);
+        let seat = IrAnimSequence::new("Vehicle_Driving");
+        let synth = |mesh: &IrSkeletalMesh| {
+            synthesize_vehicle_driving(&Rig::new(mesh), None, 90.0, &rig, &seat, 90.0)
+        };
+        assert!(synth(&stock).is_some());
+        let mut unknown = stock.clone();
+        unknown.skeleton.bones[2].name = "Joint2".into();
+        assert!(synth(&unknown).is_none());
+    }
+
+    fn marked_clip(name: &str, frames: i32, rate: f32) -> IrAnimSequence {
+        let mut seq = IrAnimSequence::new(name);
+        seq.num_frames = frames;
+        seq.rate = rate;
+        let mid = (frames - 1) as f32 / (2.0 * rate);
+        let mut track = IrBoneTrack::new(0);
+        track.times = vec![0.0, mid, 2.0 * mid];
+        track.translations = vec![[0.0; 3], [5.0, 0.0, 0.0], [0.0; 3]];
+        seq.tracks.push(track);
+        seq.notifies.push(IrAnimNotify {
+            time: mid,
+            function: "Marker".into(),
+        });
+        seq
+    }
+
+    #[test]
+    fn vehicle_notify_follows_resampled_pose() {
+        let mesh = make_two_bone_arm_mesh();
+        let rig = Rig::new(&mesh);
+        let seq = marked_clip("Vehicle_Driving", 21, 10.0);
+        let stock = marked_clip("Vehicle_Driving", 11, 20.0);
+        let out = align_vehicle_seat(&rig, &seq, 90.0, &rig, &stock, 90.0).unwrap();
+        assert_eq!(out.tracks[0].translations[5][0], 5.0);
+        assert_eq!(out.notifies[0].time, out.tracks[0].times[5]);
+        let single = IrAnimSequence::new("Vehicle_Driving");
+        let out = align_vehicle_seat(&rig, &seq, 90.0, &rig, &single, 90.0).unwrap();
+        assert_eq!(out.notifies, seq.notifies);
+    }
+
+    #[test]
     fn align_vehicle_seat_clamps_hands_below_short_torso_shoulders() {
         let mut stock = make_two_bone_arm_mesh();
         // Tall torso: stock shoulder & hand sit 40 UU above pelvis in seat pose.
@@ -3164,35 +3242,89 @@ mod tests {
         );
     }
 
+    fn make_bilateral_mesh(l_arm_dir: V3, r_arm_dir: V3) -> IrSkeletalMesh {
+        let mut m = IrSkeletalMesh::new("ArmDiverge");
+        let bones = [
+            ("Bip01", -1, [0.0, 0.0, 0.0]),
+            ("Bip01 Pelvis", 0, [0.0, 0.0, 48.0]),
+            ("Bip01 Spine", 1, [0.0, 0.0, 12.0]),
+            ("Bip01 Spine1", 2, [0.0, 0.0, 8.0]),
+            ("Bip01 Neck", 3, [0.0, 0.0, 6.0]),
+            ("Bip01 Head", 4, [0.0, 0.0, 6.0]),
+            ("Bip01 L UpperArm", 3, [0.0, 12.0, 4.0]),
+            ("Bip01 L Forearm", 6, l_arm_dir),
+            ("Bip01 L Hand", 7, l_arm_dir),
+            ("Bip01 R UpperArm", 3, [0.0, -12.0, 4.0]),
+            ("Bip01 R Forearm", 9, r_arm_dir),
+            ("Bip01 R Hand", 10, r_arm_dir),
+        ];
+        for (name, parent, t) in bones {
+            m.skeleton.bones.push(IrBone {
+                name: name.into(),
+                parent,
+                bind_translation: t,
+                bind_rotation: Q_IDENTITY,
+                bind_scale: [1.0; 3],
+            });
+        }
+        m
+    }
+
+    #[test]
+    fn weapon_notify_follows_resampled_pose() {
+        let mesh = make_bilateral_mesh([15.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+        let rig = Rig::new(&mesh);
+        let mut seq = marked_clip("Idle_Rifle", 3, 10.0);
+        seq.notifies.push(IrAnimNotify {
+            time: 0.29,
+            function: "End".into(),
+        });
+        let stock = marked_clip("Idle_Rifle", 9, 10.0);
+        let out = align_weapon_hold(&rig, &seq, 90.0, &rig, &stock, 90.0, None, false).unwrap();
+        assert_eq!(out.tracks[0].translations[16][0], 5.0);
+        assert_eq!(out.notifies[0].time, out.tracks[0].times[16]);
+        assert_eq!(out.notifies[1].time, 0.9);
+        let same = align_weapon_hold(&rig, &seq, 90.0, &rig, &seq, 90.0, None, false).unwrap();
+        assert_eq!(same.notifies, seq.notifies);
+    }
+
+    #[test]
+    fn support_reach_keeps_spine_and_gun_hand_fixed() {
+        let mesh = make_bilateral_mesh([10.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+        let stock = make_bilateral_mesh([20.0, 0.0, 0.0], [12.0, 0.0, 0.0]);
+        let rig = Rig::new(&mesh);
+        let reference = Rig::new(&stock);
+        let seq = IrAnimSequence::new("Idle_Rifle");
+        let out = align_weapon_hold(&rig, &seq, 90.0, &reference, &seq, 90.0, None, false).unwrap();
+        let g = rig.globals_at(Some(&out), 0.0);
+        assert_eq!(g[3], rig.bind_global[3]);
+        assert_eq!(g[5], rig.bind_global[5]);
+        assert!(len(sub(g[11].t, reference.bind_global[11].t)) < 0.01);
+    }
+
+    #[test]
+    fn support_grip_follows_unreachable_gun_hand() {
+        let mesh = make_bilateral_mesh([15.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        let stock = make_bilateral_mesh([12.0, 0.0, 0.0], [15.0, 0.0, 0.0]);
+        let rig = Rig::new(&mesh);
+        let reference = Rig::new(&stock);
+        let seq = IrAnimSequence::new("Idle_Rifle");
+        let out = align_weapon_hold(&rig, &seq, 90.0, &reference, &seq, 90.0, None, false).unwrap();
+        let g = rig.globals_at(Some(&out), 0.0);
+        let grip = sub(reference.bind_global[8].t, reference.bind_global[11].t);
+        assert!(len(sub(g[11].t, reference.bind_global[11].t)) > 0.5);
+        assert!(len(sub(sub(g[8].t, g[11].t), grip)) < 0.01);
+
+        // A straight gun arm misses by only the IK clamp. Keep the original support target.
+        let stock = make_bilateral_mesh([12.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        let reference = Rig::new(&stock);
+        let out = align_weapon_hold(&rig, &seq, 90.0, &reference, &seq, 90.0, None, false).unwrap();
+        let g = rig.globals_at(Some(&out), 0.0);
+        assert!(len(sub(g[8].t, reference.bind_global[8].t)) < 0.01);
+    }
+
     #[test]
     fn delta_retarget_swings_arms_when_idle_rest_arms_diverge() {
-        let make_bilateral_mesh = |l_arm_dir: V3, r_arm_dir: V3| {
-            let mut m = IrSkeletalMesh::new("ArmDiverge");
-            let bones = [
-                ("Bip01", -1, [0.0, 0.0, 0.0]),
-                ("Bip01 Pelvis", 0, [0.0, 0.0, 48.0]),
-                ("Bip01 Spine", 1, [0.0, 0.0, 12.0]),
-                ("Bip01 Spine1", 2, [0.0, 0.0, 8.0]),
-                ("Bip01 Neck", 3, [0.0, 0.0, 6.0]),
-                ("Bip01 Head", 4, [0.0, 0.0, 6.0]),
-                ("Bip01 L UpperArm", 3, [0.0, 12.0, 4.0]),
-                ("Bip01 L Forearm", 6, l_arm_dir),
-                ("Bip01 L Hand", 7, l_arm_dir),
-                ("Bip01 R UpperArm", 3, [0.0, -12.0, 4.0]),
-                ("Bip01 R Forearm", 9, r_arm_dir),
-                ("Bip01 R Hand", 10, r_arm_dir),
-            ];
-            for (name, parent, t) in bones {
-                m.skeleton.bones.push(IrBone {
-                    name: name.into(),
-                    parent,
-                    bind_translation: t,
-                    bind_rotation: Q_IDENTITY,
-                    bind_scale: [1.0; 3],
-                });
-            }
-            m
-        };
         let empty_seq = |name: &str| IrAnimSequence {
             name: name.into(),
             rate: 30.0,

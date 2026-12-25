@@ -254,19 +254,25 @@ pub(crate) fn load_gltf_morphs(
 ) -> Option<()> {
     use gltf::animation::{util::ReadOutputs, Interpolation};
     let skin = std::sync::Arc::get_mut(out.skin.as_mut()?)?;
-    let node = doc.nodes().find(|n| n.mesh().is_some())?;
+    let node = doc.nodes().find(|n| {
+        n.mesh().is_some_and(|m| {
+            m.primitives().next().is_some_and(|p| {
+                p.morph_targets().count() > 0
+                    && p.get(&gltf::Semantic::Positions)
+                        .is_some_and(|a| a.count() == out.positions.len())
+            })
+        })
+    })?;
     let prim = node.mesh()?.primitives().next()?;
     let count = prim.morph_targets().count();
-    if count == 0 || prim.get(&gltf::Semantic::Positions)?.count() != out.positions.len() {
-        return None;
-    }
     let buffer = |b: gltf::Buffer| buffers.get(b.index()).map(|d| d.0.as_slice());
     let read_run = |anim: gltf::Animation| {
-        let ch = anim.channels().next()?;
-        if anim.channels().nth(1).is_some()
-            || ch.target().node().index() != node.index()
-            || ch.sampler().interpolation() != Interpolation::Linear
-        {
+        let mut weights_ch = anim.channels().filter(|ch| {
+            ch.target().node().index() == node.index()
+                && ch.target().property() == gltf::animation::Property::MorphTargetWeights
+        });
+        let ch = weights_ch.next()?;
+        if weights_ch.next().is_some() || ch.sampler().interpolation() != Interpolation::Linear {
             return None;
         }
         let reader = ch.reader(buffer);
@@ -329,8 +335,18 @@ pub(crate) fn load_gltf_morphs(
     });
     out.morph_target_count = count;
     for run in runs {
-        out.animation_names.push(run.name.clone());
-        skin.animations.push(run);
+        if let Some(existing) = skin
+            .animations
+            .iter_mut()
+            .find(|a| a.name == run.name && a.morph.is_none())
+        {
+            existing.morph = run.morph;
+            existing.duration = existing.duration.max(run.duration);
+            existing.frame_count = existing.frame_count.max(run.frame_count);
+        } else {
+            out.animation_names.push(run.name.clone());
+            skin.animations.push(run);
+        }
     }
     Some(())
 }
@@ -436,6 +452,21 @@ impl Skin {
     pub fn with_base(mut self, base: Mat4) -> Self {
         self.base = base;
         self
+    }
+
+    /// Minimal identity skin for unskinned glTF meshes that only animate morph targets.
+    pub(crate) fn for_gltf_morph(base: Mat4) -> Self {
+        Skin {
+            parents: vec![None],
+            bind_local: vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)],
+            inverse_bind: vec![Mat4::IDENTITY],
+            influences: Vec::new(),
+            animations: Vec::new(),
+            morph: None,
+            gltf_space: true,
+            base,
+            game_scale: 1.0,
+        }
     }
 
     pub fn from_gltf(
@@ -574,10 +605,13 @@ impl Skin {
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
     ) -> (Pose, Vec<Mat4>) {
-        // Vertex animation replaces the bind frame; the one root bone then
-        // skins it unchanged. The topmost such layer wins (frames do not mix).
+        // Vertex animation replaces the bind frame; the topmost layer carrying
+        // morph frames wins (frames do not mix), even under a bone-only layer.
         let morphed = self.morph.as_ref().and_then(|frames| {
-            let layer = layers.iter().rev().find(|l| l.weight > 0.0)?;
+            let layer = layers
+                .iter()
+                .rev()
+                .find(|l| l.weight > 0.0 && l.anim.morph.is_some())?;
             Some(frames.pose(layer.anim.morph?, layer.time, positions, normals))
         });
         let (positions, normals) = match &morphed {
@@ -587,7 +621,7 @@ impl Skin {
         let mut locals: Vec<(Vec3, Quat, Vec3)> = self.bind_local.clone();
         for layer in layers {
             let w = layer.weight.clamp(0.0, 1.0);
-            if w <= 0.0 {
+            if w <= 0.0 || layer.anim.tracks.is_empty() {
                 continue;
             }
             for (i, (bind, cur)) in self.bind_local.iter().zip(locals.iter_mut()).enumerate() {
@@ -1330,6 +1364,72 @@ mod tests {
         let skin = view.skin.unwrap();
         let half = skin.pose(&skin.animations[0], 0.05, &view.positions, &view.normals);
         assert!((half.positions[0][2] - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pose_layers_keeps_morph_and_skeletal_in_both_orders() {
+        let (mesh, sk) = rig();
+        let mut seq = IrAnimSequence::new("Lift");
+        let mut t = IrBoneTrack::new(1);
+        t.times = vec![0.0, 1.0];
+        t.rotations = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+        t.translations = vec![[0.0, 0.0, 30.0]; 2];
+        seq.tracks.push(t);
+        let mut skin = Skin::from_ir(&mesh, &sk, &[seq]).unwrap();
+        skin.morph = Some(MorphFrames {
+            deltas: vec![vec![[0.0, 0.0, 4.0]]],
+            indices: vec![0, 0, 0],
+            weld: vec![0],
+            flipped: false,
+        });
+        let bone_only = skin.animations[0].clone();
+        let morph_only = ViewAnimation {
+            name: "Blink".into(),
+            duration: 1.0,
+            frame_count: 1,
+            tracks: vec![],
+            morph: Some(MorphRun {
+                start_frame: 1,
+                num_frames: 1,
+                rate: 1.0,
+            }),
+        };
+        let pos = [[5.0, 0.0, 10.0]];
+        let norm = [[0.0, 0.0, 1.0]];
+        // Base is 10; bone lift moves root from 10 to 30 (+20); morph adds +4 => 34.
+        for layers in [
+            [
+                AnimLayer {
+                    anim: &morph_only,
+                    time: 0.0,
+                    weight: 1.0,
+                    mask: None,
+                },
+                AnimLayer {
+                    anim: &bone_only,
+                    time: 0.0,
+                    weight: 1.0,
+                    mask: None,
+                },
+            ],
+            [
+                AnimLayer {
+                    anim: &bone_only,
+                    time: 0.0,
+                    weight: 1.0,
+                    mask: None,
+                },
+                AnimLayer {
+                    anim: &morph_only,
+                    time: 0.0,
+                    weight: 1.0,
+                    mask: None,
+                },
+            ],
+        ] {
+            let posed = skin.pose_layers(&layers, &pos, &norm).0;
+            assert!((posed.positions[0][2] - 34.0).abs() < 1e-4, "{posed:?}");
+        }
     }
 
     #[test]

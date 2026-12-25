@@ -303,6 +303,7 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
             &Source {
                 path: a.input.clone(),
                 asset: a.asset.clone(),
+                export_index: None,
                 skins: a.skins.clone(),
             },
             work,

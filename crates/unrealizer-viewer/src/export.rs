@@ -557,6 +557,7 @@ mod tests {
             format: "WAV".into(),
             extension: "wav".into(),
             bytes: vec![1, 2],
+            playback_wav: None,
             sample_rate: None,
             channels: None,
             duration_secs: None,

@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use unrealizer_core::assets::{ue1, ue45};
 use unrealizer_core::convert::character::{
-    load_ue1_skeletal_closure, load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
-    load_ue45_closure,
+    load_ue1_skeletal_closure, load_ue1_vertex_closure, load_ue2_closure_at, load_ue3_closure_at,
+    load_ue45_closure_at,
 };
 use unrealizer_core::convert::map::{
-    default_search_dirs, load_static_mesh, load_ue3_static_mesh, PackageSearch,
+    default_search_dirs, load_static_mesh_at, load_ue3_static_mesh_at, PackageSearch,
 };
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{
@@ -31,6 +31,8 @@ pub struct Source {
     pub path: PathBuf,
     /// Object inside a package (mesh name); first readable one when `None`.
     pub asset: Option<String>,
+    /// Export index inside the package, distinguishing duplicate names across groups.
+    pub export_index: Option<usize>,
     /// Extra texture packages for skins (found automatically when empty).
     pub skins: Vec<PathBuf>,
 }
@@ -40,6 +42,21 @@ fn ext(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
+}
+
+fn find_static_mesh_index(
+    pkg: &Package,
+    asset: Option<&str>,
+    export_index: Option<usize>,
+) -> Option<usize> {
+    let fits = |e: &unrealizer_core::package::ExportEntry| {
+        unrealizer_core::assets::common::export_class_name(pkg, e)
+            .eq_ignore_ascii_case("StaticMesh")
+            && asset.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+    };
+    export_index
+        .filter(|&i| pkg.exports.get(i).is_some_and(fits))
+        .or_else(|| pkg.exports.iter().position(fits))
 }
 
 /// Return a glTF path for `source`, converting into `work_dir` if needed.
@@ -92,7 +109,7 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
                 &package_search_dirs(path),
             )
         }
-        EngineGeneration::Ue2 => load_ue2_closure(
+        EngineGeneration::Ue2 => load_ue2_closure_at(
             CharacterSource::Ue2Package {
                 path: path.display().to_string(),
                 package_name: package_name.clone(),
@@ -101,9 +118,10 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
             &pkg,
             &data,
             asset,
+            source.export_index,
             &skin_refs,
         ),
-        EngineGeneration::Ue3 => load_ue3_closure(
+        EngineGeneration::Ue3 => load_ue3_closure_at(
             CharacterSource::Ue3Package {
                 path: path.display().to_string(),
                 package_name: package_name.clone(),
@@ -112,8 +130,9 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
             &pkg,
             &data,
             asset,
+            source.export_index,
         ),
-        EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45_closure(
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45_closure_at(
             CharacterSource::Ue45Package {
                 path: path.display().to_string(),
                 package_name: package_name.clone(),
@@ -121,6 +140,7 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
             },
             path,
             asset,
+            source.export_index,
         ),
     };
     match closure {
@@ -134,17 +154,17 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
                 EngineGeneration::Ue2 | EngineGeneration::Ue3
             ) =>
         {
-            let Some(sm) = unrealizer_core::assets::common::find_static_mesh_export(&pkg, asset)
-            else {
+            let Some(idx) = find_static_mesh_index(&pkg, asset, source.export_index) else {
                 return Err(no_mesh(char_err, path));
             };
+            let sm = &pkg.exports[idx];
             let mut search = PackageSearch::new(package_search_dirs(path));
             let load = if pkg.header.generation == EngineGeneration::Ue2 {
-                load_static_mesh
+                load_static_mesh_at
             } else {
-                load_ue3_static_mesh
+                load_ue3_static_mesh_at
             };
-            let c = load(&pkg, &data, &sm.object_name, &mut search)
+            let c = load(&pkg, &data, idx, &mut search)
                 .with_context(|| format!("failed to load StaticMesh {}", sm.object_name))?;
             write_static_mesh(&c.mesh, &c.materials, &c.textures, asset, work_dir)
         }
@@ -157,11 +177,10 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
             let Ok(lp) = unrealizer_core::archive::LoadedPackage::open(path) else {
                 return Err(no_mesh(char_err, path));
             };
-            let Some(export) =
-                unrealizer_core::assets::common::find_static_mesh_export(&lp.package, asset)
-            else {
+            let Some(idx) = find_static_mesh_index(&lp.package, asset, source.export_index) else {
                 return Err(no_mesh(char_err, path));
             };
+            let export = &lp.package.exports[idx];
             let mesh = ue45::static_mesh::read_static_mesh(
                 &lp.package,
                 export,
@@ -751,5 +770,16 @@ mod tests {
             root.join("Animations/Human.ukx")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_static_mesh_index_prefers_export_index() {
+        let bytes =
+            unrealizer_core::package::fixtures::minimal_ue3_package(575, "StaticMesh", "Dup");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let second = pkg.exports[0].clone();
+        pkg.exports.push(second);
+        assert_eq!(find_static_mesh_index(&pkg, Some("Dup"), None), Some(0));
+        assert_eq!(find_static_mesh_index(&pkg, Some("Dup"), Some(1)), Some(1));
     }
 }

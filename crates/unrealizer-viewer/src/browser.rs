@@ -1353,6 +1353,13 @@ pub(crate) fn is_sound_class(class: &str) -> bool {
     class_kind(class) == ClassKind::Sound
 }
 
+pub(crate) fn is_audio_file(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "wav" | "ogg" | "mp3" | "flac" | "opus"
+    )
+}
+
 fn class_kind(class: &str) -> ClassKind {
     match class_icon(class) {
         "🗺" => ClassKind::Map,

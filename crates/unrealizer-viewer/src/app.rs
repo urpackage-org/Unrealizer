@@ -303,15 +303,16 @@ impl AudioViewState {
         !done
     }
 
-    /// The sound as WAV bytes Windows can play, if it can be decoded here.
+    /// Pre-prepared PCM WAV bytes Windows can play without decoding on the UI thread.
     #[cfg(windows)]
-    fn wav_bytes(&self) -> Option<Vec<u8>> {
-        let sound = unrealizer_core::ir::sound::IrSound::new(
-            self.audio.name.clone(),
-            "Sound",
-            self.audio.bytes.clone(),
-        );
-        unrealizer_core::codecs::audio::to_wav(&sound).ok()
+    fn wav_bytes(&self) -> Option<&[u8]> {
+        if let Some(wav) = self.audio.playback_wav.as_deref() {
+            return Some(wav);
+        }
+        (self.audio.extension.eq_ignore_ascii_case("wav")
+            && unrealizer_core::codecs::audio::parse_wav(&self.audio.bytes)
+                .is_ok_and(|i| i.format_tag == 1))
+        .then_some(self.audio.bytes.as_slice())
     }
 
     /// Play through Windows' built-in `PlaySound`; no external player needed.
@@ -320,10 +321,10 @@ impl AudioViewState {
         let Some(wav) = self.wav_bytes() else {
             return Ok(false);
         };
-        let secs = unrealizer_core::codecs::audio::parse_wav(&wav)
+        let secs = unrealizer_core::codecs::audio::parse_wav(wav)
             .map(|i| i.duration_secs())
             .unwrap_or(0.0);
-        let path = write_temp_audio(&wav, "wav")?;
+        let path = write_temp_audio(wav, "wav")?;
         let wide: Vec<u16> = path
             .as_os_str()
             .to_string_lossy()
@@ -356,12 +357,18 @@ impl AudioViewState {
         if self.play_system()? {
             return Ok(());
         }
-        let ext = if self.audio.extension.is_empty() {
-            "bin"
-        } else {
-            self.audio.extension.as_str()
+        let (bytes, ext) = match self.audio.playback_wav.as_deref() {
+            Some(wav) => (wav, "wav"),
+            None => (
+                self.audio.bytes.as_slice(),
+                if self.audio.extension.is_empty() {
+                    "bin"
+                } else {
+                    self.audio.extension.as_str()
+                },
+            ),
         };
-        let path = write_temp_audio(&self.audio.bytes, ext)?;
+        let path = write_temp_audio(bytes, ext)?;
 
         let mut candidates: Vec<(&str, Vec<&str>)> = vec![
             ("pw-play", vec![]),
@@ -1183,7 +1190,10 @@ impl ViewerApp {
             return;
         }
         self.pending_load = None;
+        self.open_with = None;
+        self.autoplay = None;
         self.invalidate_loads();
+        self.print.invalidate_preview();
         self.stashed_scene = None;
         self.active_view.stop_audio();
         self.active_view = ActiveView::Mesh;
@@ -1205,6 +1215,9 @@ impl ViewerApp {
             return;
         }
         self.invalidate_loads();
+        if self.autoplay.as_ref() != Some(&request) {
+            self.autoplay = None;
+        }
         let load_gen = self.load_gen;
         self.selected = Some(request.clone());
         self.loading = Some(request.clone());
@@ -1247,6 +1260,7 @@ impl ViewerApp {
                 (None, Some(o)) => format!("{} › {}", file_name(&request.path), o.name),
                 (None, None) => file_name(&request.path),
             };
+            let autoplay = self.autoplay.take_if(|req| req == &request).is_some();
             match result {
                 Ok(LoadedAsset::Mesh(mesh)) => {
                     self.active_view.stop_audio();
@@ -1274,6 +1288,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Texture(tex)) => {
                     self.active_view.stop_audio();
+                    self.print.invalidate_preview();
                     self.stashed_scene = None;
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
@@ -1292,6 +1307,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Audio(audio)) => {
                     self.active_view.stop_audio();
+                    self.print.invalidate_preview();
                     self.stashed_scene = None;
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
@@ -1305,7 +1321,7 @@ impl ViewerApp {
                         ),
                     );
                     let mut view = AudioViewState::new(audio);
-                    if self.autoplay.take().as_ref() == Some(&request) {
+                    if autoplay {
                         if let Err(e) = view.play() {
                             self.log(LogLevel::Warn, e);
                         }
@@ -1314,6 +1330,7 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Text(text)) => {
                     self.active_view.stop_audio();
+                    self.print.invalidate_preview();
                     self.stashed_scene = None;
                     self.workspace = Workspace::Viewer;
                     self.record_recent(&request.path);
@@ -1330,6 +1347,8 @@ impl ViewerApp {
                 }
                 Ok(LoadedAsset::Script { path, class }) => {
                     self.active_view.stop_audio();
+                    self.print.invalidate_preview();
+                    self.stashed_scene = None;
                     self.workspace = Workspace::Script;
                     self.script.open_package_class(ctx, &path, class);
                     self.log(
@@ -1468,13 +1487,14 @@ impl ViewerApp {
                 return Err(msg);
             }
         };
+        let target = crate::builder::path_target_key(path);
         let mut events = Vec::new();
         let free = match parsed.kind {
             unrealizer_core::recipe_file::RecipeKind::Character => {
-                self.builder.may_replace(&mut events)
+                self.builder.may_replace(&target, &mut events)
             }
             unrealizer_core::recipe_file::RecipeKind::Weapon => {
-                self.weapon_builder.may_replace(&mut events)
+                self.weapon_builder.may_replace(&target, &mut events)
             }
         };
         if !free {
@@ -1483,7 +1503,10 @@ impl ViewerApp {
         }
         // Only now: a recipe that cannot be read leaves a running load alone.
         self.invalidate_loads();
+        self.open_with = None;
+        self.autoplay = None;
         self.active_view.stop_audio();
+        self.print.invalidate_preview();
         self.stashed_scene = None;
         self.workspace = Workspace::Viewer;
         self.active_view = ActiveView::Mesh;
@@ -2383,10 +2406,11 @@ impl ViewerApp {
         if let Some(mix) = &self.shown_mix {
             self.print.open_for_mix(ctx, mix);
         } else if let Some(model) = &self.model_source {
-            self.print.open_for(
+            self.print.open_for_entry(
                 ctx,
                 &model.path,
                 model.object.as_ref().map(|o| o.name.clone()),
+                model.object.as_ref().and_then(|o| o.export_index),
             );
         }
     }
@@ -2434,6 +2458,24 @@ impl ViewerApp {
                 PrintAction::Saved(saved) => self.log_saved(saved),
             }
         }
+    }
+
+    fn arm_browser_autoplay(
+        &mut self,
+        path: &Path,
+        obj: Option<&PackageEntry>,
+        archive_entry: Option<&str>,
+    ) {
+        let should_arm = archive_entry.is_some()
+            || obj.map_or_else(
+                || crate::browser::is_audio_file(path),
+                |o| crate::browser::is_sound_class(&o.class),
+            );
+        self.autoplay = should_arm.then(|| LoadRequest {
+            path: path.to_path_buf(),
+            object: obj.cloned(),
+            archive_entry: archive_entry.map(str::to_owned),
+        });
     }
 
     fn content_browser(&mut self, ui: &mut egui::Ui) {
@@ -2549,14 +2591,7 @@ impl ViewerApp {
                     match event {
                         TreeEvent::Load(path, obj) => {
                             self.open_with = None;
-                            self.autoplay = obj
-                                .as_ref()
-                                .is_some_and(|o| crate::browser::is_sound_class(&o.class))
-                                .then(|| LoadRequest {
-                                    path: path.clone(),
-                                    object: obj.clone(),
-                                    archive_entry: None,
-                                });
+                            self.arm_browser_autoplay(&path, obj.as_ref(), None);
                             self.request_load(&ctx, path, obj)
                         }
                         TreeEvent::LoadWith(path, obj, with) => {
@@ -2580,6 +2615,7 @@ impl ViewerApp {
                         }
                         TreeEvent::LoadArchive(archive, entry) => {
                             self.open_with = None;
+                            self.arm_browser_autoplay(&archive, None, Some(&entry));
                             self.request_load_archive(&ctx, archive, entry)
                         }
                         TreeEvent::OpenRecipe(path) => {
@@ -2904,6 +2940,8 @@ impl ViewerApp {
 
     /// Show one asset; the camera frames it.
     fn show_loaded_model(&mut self, mesh: ViewMesh, request: &LoadRequest) {
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
         self.model_source = request.archive_entry.is_none().then(|| request.clone());
         self.shown_mix = None;
         self.show_single_with_camera(mesh, false);
@@ -2986,12 +3024,20 @@ impl ViewerApp {
     }
 
     fn show_builder_viewport(&mut self, mix: Option<ShownMix>) {
+        self.invalidate_loads();
+        self.pending_load = None;
+        self.open_with = None;
+        self.autoplay = None;
+        self.print.invalidate_preview();
+        self.stashed_scene = None;
         self.shown_mix = mix;
-        self.model_source = self
+        let recipe = self
             .selected
             .as_ref()
             .filter(|s| loaders::is_recipe_file(&s.path))
             .cloned();
+        self.selected = recipe.clone();
+        self.model_source = recipe;
         self.show_viewport();
     }
 
@@ -4489,13 +4535,7 @@ impl ViewerApp {
             });
         match action {
             Some(QuitAction::SaveAndQuit) => {
-                let text_ok = self.save_dirty_text();
-                let script_ok = self.script.save_all_dirty();
-                if text_ok && script_ok {
-                    self.confirm_quit = false;
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                self.try_save_and_quit(ctx);
             }
             Some(QuitAction::DiscardAndQuit) => {
                 self.confirm_quit = false;
@@ -4506,6 +4546,21 @@ impl ViewerApp {
                 self.confirm_quit = false;
             }
             None => {}
+        }
+    }
+
+    fn try_save_and_quit(&mut self, ctx: &egui::Context) {
+        let text_ok = self.save_dirty_text();
+        let script_ok = self.script.save_all_dirty();
+        if text_ok && script_ok {
+            self.confirm_quit = false;
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.script.has_pending_file_conflict() {
+            // Leave the quit modal and bring the user straight to the script
+            // editor so the file-conflict dialog is visible and actionable.
+            self.confirm_quit = false;
+            self.workspace = Workspace::Script;
         }
     }
 }
@@ -4552,6 +4607,7 @@ impl eframe::App for ViewerApp {
             && !self.palette.open
             && !self.material_picker.open
             && !self.confirm_quit
+            && !self.script.has_pending_file_conflict()
             && self.workspace == Workspace::Viewer;
         if esc {
             match &self.active_view {
@@ -4609,6 +4665,9 @@ impl eframe::App for ViewerApp {
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
             return;
+        }
+        if self.script.has_pending_file_conflict() {
+            self.script.draw_pending_file_conflict(&ctx);
         }
         self.status_bar(ui);
         self.content_browser(ui);
@@ -5613,6 +5672,97 @@ mod tests {
     }
 
     #[test]
+    fn builder_viewport_clears_stashed_print_preview_and_drops_inflight_load() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+        assert!(app.stashed_scene.is_some());
+
+        let req = request("stale.ukx");
+        app.selected = Some(req.clone());
+        app.loading = Some(req.clone());
+        app.open_with = Some((req.clone(), OpenWith::Photo));
+        app.autoplay = Some(req.clone());
+        let old_gen = app.load_gen;
+        let mix = ShownMix::new(
+            "Mix",
+            unrealizer_core::recipe_file::RecipeFile::parse(
+                r#"{"format":"unrealizer-recipe","version":1,"kind":"character","meta":{},"recipe":{"name":"Mix","base":"a","parts":[],"sources":{}}}"#,
+            ),
+        );
+        app.show_builder_viewport(mix.clone());
+        app.scene.set_single(mesh("builder"));
+
+        assert!(app.stashed_scene.is_none());
+        assert!(app.loading.is_none());
+        assert!(app.open_with.is_none());
+        assert!(app.autoplay.is_none());
+        assert!(app.selected.is_none());
+        assert_eq!(app.shown_mix, mix);
+
+        app.handle_print_actions(vec![PrintAction::RestoreAsset]);
+        assert_eq!(app.scene.models()[0].mesh.name, "builder");
+
+        app.tx
+            .send((old_gen, req, Ok(LoadedAsset::Mesh(mesh("stale"))), 0.0))
+            .unwrap();
+        app.poll_loads(&egui::Context::default());
+        assert_eq!(app.scene.models()[0].mesh.name, "builder");
+        assert_eq!(app.shown_mix, mix);
+    }
+
+    #[test]
+    fn browser_autoplay_arms_loose_and_archive_audio_and_clears_on_non_audio() {
+        let mut app = app();
+        let wav = PathBuf::from("boom.wav");
+        app.arm_browser_autoplay(&wav, None, None);
+        assert_eq!(
+            app.autoplay.as_ref().map(|r| r.path.as_path()),
+            Some(wav.as_path())
+        );
+
+        let pak = PathBuf::from("Game.pak");
+        app.arm_browser_autoplay(&pak, None, Some("Sounds/Hit.uasset"));
+        assert_eq!(
+            app.autoplay
+                .as_ref()
+                .and_then(|r| r.archive_entry.as_deref()),
+            Some("Sounds/Hit.uasset")
+        );
+
+        let hero = PathBuf::from("hero.ukx");
+        app.arm_browser_autoplay(&hero, None, None);
+        assert!(app.autoplay.is_none());
+
+        let req = request("mesh.uasset");
+        app.selected = Some(req.clone());
+        app.arm_browser_autoplay(&req.path, None, Some("Mesh.uasset"));
+        app.selected = Some(LoadRequest {
+            path: req.path.clone(),
+            object: None,
+            archive_entry: Some("Mesh.uasset".into()),
+        });
+        let selected = app.selected.clone().unwrap();
+        app.tx
+            .send((
+                app.load_gen,
+                selected,
+                Ok(LoadedAsset::Text(ViewText {
+                    name: "note".into(),
+                    source: "test".into(),
+                    path: None,
+                    text: "hi".into(),
+                    saved: "hi".into(),
+                    language: "TXT".into(),
+                })),
+                0.0,
+            ))
+            .unwrap();
+        app.poll_loads(&egui::Context::default());
+        assert!(app.autoplay.is_none());
+    }
+
+    #[test]
     fn clear_allows_immediate_reopen() {
         let mut app = app();
         let ctx = egui::Context::default();
@@ -5817,5 +5967,39 @@ mod tests {
         app.selected = Some(request("blue.png"));
         app.restore_after_map();
         assert!(app.active_view.texture_source() == Some(&red));
+    }
+
+    #[test]
+    fn save_and_quit_conflict_surfaces_script_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-save-quit-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Hero.uc");
+        std::fs::write(&path, "class Hero extends Actor;\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.script.open_path(&ctx, &path);
+        // Edit the buffer in memory while another program modifies the file on disk.
+        app.script
+            .set_active_text_for_test("class Hero extends Pawn;\n");
+        std::fs::write(&path, "class Hero extends Bot;\n").unwrap();
+
+        app.workspace = Workspace::Viewer;
+        app.confirm_quit = true;
+        app.try_save_and_quit(&ctx);
+
+        assert!(!app.allow_close);
+        assert!(app.script.has_pending_file_conflict());
+        assert!(!app.confirm_quit);
+        assert!(app.workspace == Workspace::Script);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "class Hero extends Bot;\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

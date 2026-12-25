@@ -1083,9 +1083,11 @@ pub fn place_on_map(scene: &mut Scene, map: Arc<ViewMesh>, backdrop: &MapBackdro
         }
     };
     let floor = floor_below(&map, spot + Vec3::Z * 10.0).unwrap_or(spot.z - 40.0);
+    let game_scale = subject.mesh.skin.as_ref().map_or(1.0, |s| s.game_scale);
     let feet = Vec3::new((slo.x + shi.x) * 0.5, (slo.y + shi.y) * 0.5, slo.z);
     let xf = Mat4::from_translation(Vec3::new(spot.x, spot.y, floor) + Vec3::from(backdrop.offset))
         * Mat4::from_rotation_z(yaw - MESH_FORWARD_YAW + backdrop.turn.to_radians())
+        * Mat4::from_scale(Vec3::splat(game_scale))
         * Mat4::from_translation(-feet);
     scene.set_transform(0, xf);
     let starts = map.spawns.len();
@@ -1537,6 +1539,82 @@ mod tests {
         map.normals = vec![[0.0, 0.0, 1.0]; 6];
         assert_eq!(floor_below(&map, Vec3::new(0.0, 0.0, 100.0)), Some(5.0));
         assert_eq!(floor_below(&map, Vec3::new(500.0, 0.0, 100.0)), None);
+    }
+
+    #[test]
+    fn place_on_map_applies_game_scale_and_keeps_feet_on_floor() {
+        let mut ir = unrealizer_core::ir::IrSkeletalMesh::new("tiny");
+        ir.vertices.push(unrealizer_core::ir::IrVertex::new(
+            [0.0, 0.0, 20.0],
+            [0.0, 0.0],
+        ));
+        ir.vertices.push(unrealizer_core::ir::IrVertex::new(
+            [0.0, 0.0, 180.0],
+            [0.0, 0.0],
+        ));
+        ir.indices = vec![0, 0, 1];
+        ir.sections.push(unrealizer_core::ir::IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let mut sk = unrealizer_core::ir::IrSkeleton::new();
+        sk.bones.push(unrealizer_core::ir::IrBone::new("root", -1));
+        ir.vertices[0]
+            .influences
+            .push(unrealizer_core::ir::IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+        ir.vertices[1]
+            .influences
+            .push(unrealizer_core::ir::IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+        let mut subject = ViewMesh::from_ir(&ir, crate::scene::AssetKind::Character, "t", &[]);
+        let mut skin = crate::anim::Skin::from_ir(&ir, &sk, &[]).unwrap();
+        skin.game_scale = 0.3125;
+        subject.skin = Some(Arc::new(skin));
+
+        let map = Arc::new(crate::scene::ViewMesh {
+            name: "floor".into(),
+            kind: crate::scene::AssetKind::Map,
+            game: None,
+            source: String::new(),
+            meters_per_unit: 0.01,
+            positions: vec![
+                [-100.0, -100.0, 10.0],
+                [100.0, -100.0, 10.0],
+                [0.0, 100.0, 10.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![],
+            indices: vec![0, 1, 2],
+            sections: vec![],
+            materials: vec![],
+            bones: vec![],
+            animation_names: vec![],
+            morph_target_count: 0,
+            skin: None,
+            spawns: vec![crate::scene::Spawn {
+                position: Vec3::new(0.0, 0.0, 50.0),
+                yaw: 0.0,
+            }],
+        });
+
+        let mut scene = Scene::default();
+        scene.set_single(subject);
+        place_on_map(&mut scene, map, &MapBackdrop::default());
+        let model = &scene.models()[0];
+        let foot = model.transform.transform_point3(Vec3::new(0.0, 0.0, 20.0));
+        let head = model.transform.transform_point3(Vec3::new(0.0, 0.0, 180.0));
+        assert!((foot.z - 10.0).abs() < 1e-4, "foot.z = {}", foot.z);
+        assert!(
+            ((head.z - foot.z) - 160.0 * 0.3125).abs() < 1e-4,
+            "height = {}",
+            head.z - foot.z
+        );
     }
 
     #[test]

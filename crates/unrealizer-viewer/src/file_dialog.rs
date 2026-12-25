@@ -210,6 +210,13 @@ impl InlinePicker {
         self.take_ready(slot, ctx.cumulative_frame_nr())
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_test_result(&mut self, slot: u64, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(Ok(Some(path)));
+        self.pending = Some((slot, rx));
+    }
+
     /// Draw a compact `📂` button that picks a folder and writes it into `target`.
     /// Returns `true` on the frame `target` was updated.
     pub fn pick_folder_button(

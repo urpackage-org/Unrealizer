@@ -504,8 +504,8 @@ impl WeaponBuilder {
         ShownMix::new(&self.name, file)
     }
 
-    pub(crate) fn may_replace(&mut self, events: &mut Vec<BuilderEvent>) -> bool {
-        let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state());
+    pub(crate) fn may_replace(&mut self, target: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state(), target);
         if !ok {
             events.push(BuilderEvent::Error(
                 "There are unsaved changes. Load again to drop them.".into(),
@@ -831,7 +831,9 @@ impl WeaponBuilder {
     }
 
     fn export(&mut self) -> anyhow::Result<PathBuf> {
-        let dir = PathBuf::from(self.export_dir.trim()).join(sanitize_name(&self.name));
+        let stem =
+            unrealizer_core::export::gltf::sanitize_file_stem(&sanitize_name(&self.name), "weapon");
+        let dir = crate::export::reserve_export_folder(Path::new(self.export_dir.trim()), &stem)?;
         crate::builder::write_payloads(&dir, self.payloads()?)?;
         Ok(dir)
     }
@@ -908,13 +910,15 @@ impl WeaponBuilder {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        if self.may_replace(&mut events) {
+                        if self.may_replace(&format!("preset:{i}"), &mut events) {
                             self.load_preset(p.json, &mut events);
                         }
                     }
                 }
                 RecipeBarAction::LoadFile(path) => {
-                    if self.may_replace(&mut events) && !self.open_recipe_file(&path, &mut events) {
+                    if self.may_replace(&crate::builder::path_target_key(&path), &mut events)
+                        && !self.open_recipe_file(&path, &mut events)
+                    {
                         self.recipe_input = self.recipe_path().to_owned();
                     }
                 }
@@ -1683,6 +1687,69 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn weapon_export_reserves_fresh_folder_without_overwriting() {
+        use unrealizer_core::ir::{
+            closure::{CharacterClosure, CharacterSource},
+            IrCharacter, IrMeshSection, IrVertex,
+        };
+        let dir = std::env::temp_dir().join(format!("weapon-export-{}", getrandom::u64().unwrap()));
+        let mut ch = IrCharacter::new("Bolt");
+        ch.mesh.vertices = vec![
+            IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+            IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let closure = CharacterClosure::new(
+            CharacterSource::ActorXPsk {
+                path: "Bolt.psk".into(),
+            },
+            ch,
+        );
+        let reference = WeaponSourceRef {
+            package: "Bolt.psk".into(),
+            ..Default::default()
+        };
+        let mut b = WeaponBuilder {
+            name: "Bolt".into(),
+            export_dir: dir.display().to_string(),
+            installs: Some(Vec::new()),
+            result: Some(MixedWeapon {
+                name: "Bolt".into(),
+                closure: closure.clone(),
+                parts: BTreeMap::new(),
+                sockets: vec![],
+                fire_modes: vec![],
+            }),
+            ..Default::default()
+        };
+        b.sources.push(Arc::new(Source {
+            id: "base".into(),
+            label: "Bolt".into(),
+            analysis: analyze(&closure, &reference),
+            reference,
+            weapon: LoadedWeapon {
+                id: "base".into(),
+                closure,
+                class_info: None,
+            },
+        }));
+        let first = b.export().unwrap();
+        std::fs::write(first.join("Bolt.gltf"), b"edited").unwrap();
+        let second = b.export().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, dir.join("Bolt_1"));
+        assert_eq!(std::fs::read(first.join("Bolt.gltf")).unwrap(), b"edited");
+        assert!(second.join("Bolt.gltf").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn upak() -> Option<PathBuf> {
         unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
     }
@@ -1835,10 +1902,11 @@ mod tests {
             b2.ui(ui, None);
         });
         out.textures_delta.clear();
-        assert!(b2.may_replace(&mut Vec::new()));
+        assert!(b2.may_replace("file:/a.recipe.json", &mut Vec::new()));
         b2.name = "Edited".into();
-        assert!(!b2.may_replace(&mut Vec::new()));
-        assert!(b2.may_replace(&mut Vec::new()));
+        assert!(!b2.may_replace("file:/a.recipe.json", &mut Vec::new()));
+        assert!(!b2.may_replace("file:/b.recipe.json", &mut Vec::new()));
+        assert!(b2.may_replace("file:/b.recipe.json", &mut Vec::new()));
         b2.name = "Rocket Carbine".into();
 
         let saved = b2.portable_recipe_file().unwrap();

@@ -219,6 +219,7 @@ impl ViewerApp {
             }
             LoadedAsset::Texture(tex) => {
                 self.active_view.stop_audio();
+                self.print.invalidate_preview();
                 self.stashed_scene = None;
                 self.workspace = Workspace::Viewer;
                 self.log(
@@ -235,6 +236,7 @@ impl ViewerApp {
             }
             LoadedAsset::Audio(audio) => {
                 self.active_view.stop_audio();
+                self.print.invalidate_preview();
                 self.stashed_scene = None;
                 self.workspace = Workspace::Viewer;
                 self.log(
@@ -250,6 +252,7 @@ impl ViewerApp {
             }
             LoadedAsset::Text(text) => {
                 self.active_view.stop_audio();
+                self.print.invalidate_preview();
                 self.stashed_scene = None;
                 self.workspace = Workspace::Viewer;
                 self.log(
@@ -265,6 +268,8 @@ impl ViewerApp {
             }
             LoadedAsset::Script { path, class } => {
                 self.active_view.stop_audio();
+                self.print.invalidate_preview();
+                self.stashed_scene = None;
                 self.workspace = Workspace::Script;
                 self.script.open_package_class(ctx, &path, class);
                 self.log(

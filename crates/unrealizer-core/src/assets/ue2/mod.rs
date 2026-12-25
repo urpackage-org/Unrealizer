@@ -74,19 +74,42 @@ pub(crate) fn read_character_mesh<'a>(
     data: &[u8],
     mesh_name: Option<&str>,
 ) -> Result<(IrCharacter, Option<&'a ExportEntry>)> {
-    let mesh_export = if let Some(name) = mesh_name {
-        pkg.exports
-            .iter()
-            .find(|e| {
-                e.object_name.eq_ignore_ascii_case(name)
-                    && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
-            })
-            .ok_or_else(|| ParseError::InvalidData {
+    read_character_mesh_at(pkg, data, mesh_name, None)
+}
+
+/// Like [`read_character_mesh`], preferring `export_index` when it matches.
+pub(crate) fn read_character_mesh_at<'a>(
+    pkg: &'a Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+    export_index: Option<usize>,
+) -> Result<(IrCharacter, Option<&'a ExportEntry>)> {
+    let is_mesh = |e: &ExportEntry| {
+        export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+            && mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+    };
+    let mesh_export = export_index
+        .and_then(|i| pkg.exports.get(i))
+        .filter(|e| is_mesh(e))
+        .or_else(|| {
+            if mesh_name.is_some() {
+                pkg.exports.iter().find(|e| is_mesh(e))
+            } else {
+                None
+            }
+        });
+    let mesh_export = match mesh_export {
+        Some(export) => export,
+        None if mesh_name.is_some() => {
+            return Err(ParseError::InvalidData {
                 offset: 0,
-                message: format!("no SkeletalMesh export named {name}"),
-            })?
-    } else {
-        find_export(pkg, "SkeletalMesh")?
+                message: format!(
+                    "no SkeletalMesh export named {}",
+                    mesh_name.unwrap_or_default()
+                ),
+            })
+        }
+        None => find_export(pkg, "SkeletalMesh")?,
     };
     let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data)?;
 

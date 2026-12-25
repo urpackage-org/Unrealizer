@@ -158,6 +158,21 @@ impl PrintPanel {
         self.busy = None;
     }
 
+    /// Drop any active or pending preview when a different model or mix takes over.
+    pub fn invalidate_preview(&mut self) {
+        self.invalidate_request();
+        self.previewing = false;
+        self.source = None;
+        self.mix = None;
+        self.modified = None;
+        self.gltf = None;
+        self.anims.clear();
+        self.anim = None;
+        self.frame = 0;
+        self.report = None;
+        self.error = None;
+    }
+
     fn back_to_asset(&mut self, actions: &mut Vec<PrintAction>) {
         self.invalidate_request();
         if self.previewing {
@@ -167,17 +182,31 @@ impl PrintPanel {
     }
 
     fn same_source(&self, source: &Source) -> bool {
-        self.source
-            .as_ref()
-            .is_some_and(|s| s.path == source.path && s.asset == source.asset)
+        self.source.as_ref().is_some_and(|s| {
+            s.path == source.path
+                && s.asset == source.asset
+                && s.export_index == source.export_index
+        })
     }
 
     /// Open the window for `path` (and an object inside a package).
     pub fn open_for(&mut self, ctx: &egui::Context, path: &Path, object: Option<String>) {
+        self.open_for_entry(ctx, path, object, None);
+    }
+
+    /// Open the window for `path` and an optional package export index.
+    pub fn open_for_entry(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        object: Option<String>,
+        export_index: Option<usize>,
+    ) {
         self.open = true;
         let source = Source {
             path: path.to_path_buf(),
             asset: object,
+            export_index,
             skins: Vec::new(),
         };
         if self.begin_stage(&source) {
@@ -1132,6 +1161,25 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_preview_drops_pending_preview_and_restore() {
+        let mut panel = PrintPanel::default();
+        panel.open = true;
+        panel.previewing = true;
+        panel.source = Some(source("Hero.ukx"));
+        panel.gltf = Some("Hero.gltf".into());
+        panel.busy = Some("Preview");
+        let old = panel.request;
+        panel.tx.send((old, late_preview())).unwrap();
+        panel.invalidate_preview();
+        let actions = frame(&mut panel);
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, PrintAction::ShowPreview(_) | PrintAction::RestoreAsset)));
+        assert!(!panel.previewing);
+        assert!(panel.source.is_none() && panel.gltf.is_none());
+    }
+
+    #[test]
     fn a_changed_mix_is_made_again() {
         let mut panel = PrintPanel::default();
         let ctx = egui::Context::default();
@@ -1245,6 +1293,7 @@ mod tests {
         let source = |asset: &str| Source {
             path: "Models.ukx".into(),
             asset: Some(asset.into()),
+            export_index: None,
             skins: Vec::new(),
         };
         let mut panel = PrintPanel::default();

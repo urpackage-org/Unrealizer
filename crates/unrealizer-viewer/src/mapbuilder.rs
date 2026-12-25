@@ -412,8 +412,8 @@ impl MapBuilder {
         self.save_project_file(path)
     }
 
-    fn may_replace(&mut self, events: &mut Vec<MapEvent>) -> bool {
-        let ok = self.unsaved.may_replace(self.project.clone());
+    fn may_replace(&mut self, target: &str, events: &mut Vec<MapEvent>) -> bool {
+        let ok = self.unsaved.may_replace(self.project.clone(), target);
         if !ok {
             events.push(MapEvent::Error(
                 "There are unsaved changes. Open again to drop them.".into(),
@@ -547,11 +547,15 @@ impl MapBuilder {
                 );
                 crate::viewport::name_widget(&r, egui::Role::TextInput, "Project file");
                 ui.horizontal(|ui| {
-                    if ui.button("📂 Open").clicked() && self.may_replace(events) {
+                    if ui.button("📂 Open").clicked() {
                         let path = PathBuf::from(self.project_file.trim());
-                        match self.open_project_file(&path) {
-                            Ok(note) => events.push(MapEvent::Info(note)),
-                            Err(e) => events.push(MapEvent::Error(format!("Open failed: {e:#}"))),
+                        if self.may_replace(&crate::builder::path_target_key(&path), events) {
+                            match self.open_project_file(&path) {
+                                Ok(note) => events.push(MapEvent::Info(note)),
+                                Err(e) => {
+                                    events.push(MapEvent::Error(format!("Open failed: {e:#}")))
+                                }
+                            }
                         }
                     }
                     if ui.button("💾 Save").clicked() {
@@ -1671,12 +1675,14 @@ mod tests {
         assert_eq!(b.project.name, "DM-Loaded");
         assert!(!b.can_undo());
         assert!(!b.can_redo());
-        // Loaded or saved projects open at once; edited ones ask first.
-        assert!(b.may_replace(&mut Vec::new()));
+        // Loaded or saved projects open at once; edited ones ask first per target.
+        assert!(b.may_replace("file:/a.map.json", &mut Vec::new()));
         b.project.name = "Edited".into();
-        assert!(!b.may_replace(&mut Vec::new()));
+        assert!(!b.may_replace("file:/a.map.json", &mut Vec::new()));
+        assert!(!b.may_replace("file:/b.map.json", &mut Vec::new()));
+        assert!(b.may_replace("file:/b.map.json", &mut Vec::new()));
         b.save_project_file(&file).unwrap();
-        assert!(b.may_replace(&mut Vec::new()));
+        assert!(b.may_replace("file:/c.map.json", &mut Vec::new()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

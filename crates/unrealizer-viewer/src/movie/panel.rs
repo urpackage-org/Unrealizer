@@ -1248,9 +1248,16 @@ mod tests {
             pending_save: true,
             ..Default::default()
         };
+        panel.picker.queue_test_result(SAVE_AS_SLOT, path.clone());
         let mut events = Vec::new();
         panel.set_movie(Movie::default(), &mut events, "Duel", true);
-        panel.finish_save_as(path.clone(), &mut events);
+        let polled = panel
+            .picker
+            .poll_slot(&egui::Context::default(), SAVE_AS_SLOT);
+        assert!(polled.is_none());
+        if let Some(late) = polled {
+            panel.finish_save_as(late, &mut events);
+        }
         assert!(!path.exists() && panel.file.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

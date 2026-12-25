@@ -125,7 +125,7 @@ pub(crate) fn try_install_lock(
 /// Remembers what was saved, so Open and Load ask twice before dropping edits.
 pub(crate) struct Unsaved<T> {
     saved: Option<T>,
-    warned: Option<T>,
+    warned: Option<(T, String)>,
 }
 
 impl<T> Default for Unsaved<T> {
@@ -143,12 +143,21 @@ impl<T: PartialEq> Unsaved<T> {
         self.warned = None;
     }
 
-    /// False on the first try to replace `now` while it has unsaved edits.
-    pub(crate) fn may_replace(&mut self, now: T) -> bool {
-        let ok = self.saved.as_ref() == Some(&now) || self.warned.as_ref() == Some(&now);
-        self.warned = (!ok).then_some(now);
+    /// False on the first try to replace `now` with `target` while it has unsaved edits.
+    pub(crate) fn may_replace(&mut self, now: T, target: &str) -> bool {
+        let ok = self.saved.as_ref() == Some(&now)
+            || self
+                .warned
+                .as_ref()
+                .is_some_and(|(state, prev)| *state == now && prev == target);
+        self.warned = (!ok).then(|| (now, target.to_owned()));
         ok
     }
+}
+
+pub(crate) fn path_target_key(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("file:{}", abs.display())
 }
 
 /// Asks once before Save replaces a file whose content this panel has not seen.
@@ -165,8 +174,10 @@ impl KnownFile {
 
     /// Fails on the first try to replace content this panel has not seen.
     pub(crate) fn check(&mut self, path: &Path, new: &[u8]) -> std::io::Result<()> {
-        let Ok(old) = std::fs::read(path) else {
-            return Ok(());
+        let old = match std::fs::read(path) {
+            Ok(old) => old,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
         let same = old == new;
         let seen = Some((path.to_path_buf(), old));
@@ -666,8 +677,8 @@ impl CharacterBuilder {
         ShownMix::new(&self.name, file)
     }
 
-    pub(crate) fn may_replace(&mut self, events: &mut Vec<BuilderEvent>) -> bool {
-        let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state());
+    pub(crate) fn may_replace(&mut self, target: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state(), target);
         if !ok {
             events.push(BuilderEvent::Error(
                 "There are unsaved changes. Load again to drop them.".into(),
@@ -910,7 +921,11 @@ impl CharacterBuilder {
     }
 
     fn export(&mut self) -> anyhow::Result<PathBuf> {
-        let dir = PathBuf::from(self.export_dir.trim()).join(sanitize_name(&self.name));
+        let stem = unrealizer_core::export::gltf::sanitize_file_stem(
+            &sanitize_name(&self.name),
+            "character",
+        );
+        let dir = crate::export::reserve_export_folder(Path::new(self.export_dir.trim()), &stem)?;
         write_payloads(&dir, self.payloads()?)?;
         Ok(dir)
     }
@@ -1022,13 +1037,15 @@ impl CharacterBuilder {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        if self.may_replace(&mut events) {
+                        if self.may_replace(&format!("preset:{i}"), &mut events) {
                             self.load_preset(p.json, &mut events);
                         }
                     }
                 }
                 RecipeBarAction::LoadFile(path) => {
-                    if self.may_replace(&mut events) && !self.open_recipe_file(&path, &mut events) {
+                    if self.may_replace(&path_target_key(&path), &mut events)
+                        && !self.open_recipe_file(&path, &mut events)
+                    {
                         self.recipe_input = self.recipe_path().to_owned();
                     }
                 }
@@ -1629,12 +1646,69 @@ mod tests {
     fn unsaved_edits_need_a_second_load() {
         let mut u = Unsaved::default();
         u.saved(1);
-        assert!(u.may_replace(1));
-        assert!(!u.may_replace(2));
-        assert!(u.may_replace(2));
-        assert!(!u.may_replace(2));
+        assert!(u.may_replace(1, "preset:0"));
+        assert!(!u.may_replace(2, "file:/a.json"));
+        // Warning for recipe A must not authorize opening recipe B.
+        assert!(!u.may_replace(2, "file:/b.json"));
+        assert!(u.may_replace(2, "file:/b.json"));
+        assert!(!u.may_replace(2, "file:/b.json"));
         // Another edit after the warning asks again.
-        assert!(!u.may_replace(3));
+        assert!(!u.may_replace(3, "file:/b.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_file_check_returns_read_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("known-file-perm-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.recipe.json");
+        std::fs::write(&path, b"keep-me").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let res = KnownFile::default().check(&path, b"overwrite");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(res.is_err(), "unreadable existing file must not pass check");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep-me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn character_export_reserves_fresh_folder_without_overwriting() {
+        use unrealizer_core::ir::{closure::CharacterSource, IrCharacter, IrMeshSection, IrVertex};
+        let dir = std::env::temp_dir().join(format!("char-export-{}", getrandom::u64().unwrap()));
+        let mut ch = IrCharacter::new("Hero");
+        ch.mesh.vertices = vec![
+            IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            IrVertex::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+            IrVertex::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let closure = CharacterClosure::new(
+            CharacterSource::ActorXPsk {
+                path: "Hero.psk".into(),
+            },
+            ch,
+        );
+        let mut b = CharacterBuilder {
+            name: "Hero".into(),
+            export_dir: dir.display().to_string(),
+            result: Some(closure),
+            ..Default::default()
+        };
+        let first = b.export().unwrap();
+        std::fs::write(first.join("Hero.gltf"), b"edited").unwrap();
+        let second = b.export().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, dir.join("Hero_1"));
+        assert_eq!(std::fs::read(first.join("Hero.gltf")).unwrap(), b"edited");
+        assert!(second.join("Hero.gltf").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

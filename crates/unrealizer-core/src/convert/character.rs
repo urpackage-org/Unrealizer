@@ -21,11 +21,23 @@ pub fn load_ue2_closure(
     mesh_name: Option<&str>,
     skin_packages: &[(&Package, &[u8])],
 ) -> Result<CharacterClosure> {
+    load_ue2_closure_at(source, pkg, data, mesh_name, None, skin_packages)
+}
+
+/// Like [`load_ue2_closure`], preferring `export_index` when duplicate names exist.
+pub fn load_ue2_closure_at(
+    source: CharacterSource,
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+    export_index: Option<usize>,
+    skin_packages: &[(&Package, &[u8])],
+) -> Result<CharacterClosure> {
     // Early UE3 (v180..=194) has UE2 package tables but UE3 objects.
     if pkg.header.is_early_ue3_proto() {
-        return load_ue3_closure(source, pkg, data, mesh_name);
+        return load_ue3_closure_at(source, pkg, data, mesh_name, export_index);
     }
-    let (character, animation) = ue2::read_character_mesh(pkg, data, mesh_name)?;
+    let (character, animation) = ue2::read_character_mesh_at(pkg, data, mesh_name, export_index)?;
     let mut closure = CharacterClosure::new(source, character);
 
     closure.manifest.entries.push(ClosureManifestEntry {
@@ -167,11 +179,25 @@ pub fn load_ue3_closure(
     data: &[u8],
     mesh_name: Option<&str>,
 ) -> Result<CharacterClosure> {
-    let export = pkg
-        .exports
-        .iter()
-        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
-        .find(|e| mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n)))
+    load_ue3_closure_at(source, pkg, data, mesh_name, None)
+}
+
+/// Like [`load_ue3_closure`], preferring `export_index` when duplicate names exist.
+pub fn load_ue3_closure_at(
+    source: CharacterSource,
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+    export_index: Option<usize>,
+) -> Result<CharacterClosure> {
+    let fits = |e: &crate::package::ExportEntry| {
+        export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+            && mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+    };
+    let export = export_index
+        .and_then(|i| pkg.exports.get(i))
+        .filter(|e| fits(e))
+        .or_else(|| pkg.exports.iter().find(|e| fits(e)))
         .ok_or_else(|| crate::error::ParseError::MissingExport {
             name: mesh_name.unwrap_or("SkeletalMesh").into(),
         })?;
@@ -514,17 +540,33 @@ pub fn load_ue45_closure_from_loaded<F>(
     source: CharacterSource,
     lp: &crate::archive::LoadedPackage,
     mesh_name: Option<&str>,
+    load_pkg: F,
+) -> Result<CharacterClosure>
+where
+    F: FnMut(&str) -> Result<crate::archive::LoadedPackage>,
+{
+    load_ue45_closure_from_loaded_at(source, lp, mesh_name, None, load_pkg)
+}
+
+/// Like [`load_ue45_closure_from_loaded`], preferring `export_index` when duplicate names exist.
+pub fn load_ue45_closure_from_loaded_at<F>(
+    source: CharacterSource,
+    lp: &crate::archive::LoadedPackage,
+    mesh_name: Option<&str>,
+    export_index: Option<usize>,
     mut load_pkg: F,
 ) -> Result<CharacterClosure>
 where
     F: FnMut(&str) -> Result<crate::archive::LoadedPackage>,
 {
-    let export = lp
-        .package
-        .exports
-        .iter()
-        .filter(|e| export_class_name(&lp.package, e).eq_ignore_ascii_case("SkeletalMesh"))
-        .find(|e| mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n)))
+    let fits = |e: &crate::package::ExportEntry| {
+        export_class_name(&lp.package, e).eq_ignore_ascii_case("SkeletalMesh")
+            && mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+    };
+    let export = export_index
+        .and_then(|i| lp.package.exports.get(i))
+        .filter(|e| fits(e))
+        .or_else(|| lp.package.exports.iter().find(|e| fits(e)))
         .ok_or_else(|| crate::error::ParseError::MissingExport {
             name: mesh_name.unwrap_or("SkeletalMesh").into(),
         })?;
@@ -817,15 +859,26 @@ pub fn load_ue45_closure(
     package_path: &std::path::Path,
     mesh_name: Option<&str>,
 ) -> Result<CharacterClosure> {
+    load_ue45_closure_at(source, package_path, mesh_name, None)
+}
+
+/// Like [`load_ue45_closure`], preferring `export_index` when duplicate names exist.
+pub fn load_ue45_closure_at(
+    source: CharacterSource,
+    package_path: &std::path::Path,
+    mesh_name: Option<&str>,
+    export_index: Option<usize>,
+) -> Result<CharacterClosure> {
     let lp = crate::archive::LoadedPackage::open(package_path)?;
     let content_root = package_path.ancestors().find(|a| {
         a.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("content"))
     });
-    let mut closure = load_ue45_closure_from_loaded(source, &lp, mesh_name, |pkg_path| {
-        open_relative_content_package(content_root, pkg_path)
-    })?;
+    let mut closure =
+        load_ue45_closure_from_loaded_at(source, &lp, mesh_name, export_index, |pkg_path| {
+            open_relative_content_package(content_root, pkg_path)
+        })?;
     if let Some(root) = content_root {
         let (animations, _) = load_ue45_content_animations(
             &lp,
@@ -2763,6 +2816,46 @@ mod tests {
     #[test]
     fn numbered_skin_without_digits_matches_nothing() {
         assert_eq!(match_numbered_skin(&["Priest", "WarCow"], &[0]), vec![None]);
+    }
+
+    #[test]
+    fn closure_at_prefers_export_index_on_duplicate_names() {
+        let bytes = crate::package::fixtures::minimal_ue3_package(575, "SkeletalMesh", "Dup");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let mut second = pkg.exports[0].clone();
+        second.outer = ObjectRef::Export(99);
+        pkg.exports[0].serial_offset = 99999;
+        pkg.exports[0].serial_size = 8;
+        second.serial_offset = 88888;
+        second.serial_size = 8;
+        pkg.exports.push(second);
+        let src = CharacterSource::Ue3Package {
+            path: "Dups.upk".into(),
+            package_name: "Dups".into(),
+            object_name: Some("Dup".into()),
+        };
+        let err_ue3 = load_ue3_closure_at(src.clone(), &pkg, &bytes, Some("Dup"), Some(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err_ue3.contains("88888"), "ue3 err: {err_ue3}");
+
+        // UE2 path (non-early-UE3 version) also honors export_index.
+        pkg.header.version = 128;
+        let err_ue2 = load_ue2_closure_at(
+            CharacterSource::Ue2Package {
+                path: "Dups.ukx".into(),
+                package_name: "Dups".into(),
+                object_name: Some("Dup".into()),
+            },
+            &pkg,
+            &bytes,
+            Some("Dup"),
+            Some(1),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_ue2.contains("88888"), "ue2 err: {err_ue2}");
     }
 
     #[test]

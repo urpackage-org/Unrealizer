@@ -842,13 +842,44 @@ pub fn resolve_package_entry(
         return Ok(found.clone());
     }
 
-    let short = needle.rsplit('.').next().unwrap_or(needle);
-    if let Some(found) = listing
-        .viewable
-        .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(short) && matches_class(e))
-    {
-        return Ok(found.clone());
+    if needle.contains('.') {
+        if let Ok((pkg, _)) = unrealizer_core::package::Package::open(path) {
+            let qualified = |idx: usize| -> String {
+                let mut parts = Vec::new();
+                let mut cur = Some(idx);
+                let mut guard = 0;
+                while let Some(i) = cur {
+                    let Some(exp) = pkg.exports.get(i) else { break };
+                    parts.push(exp.object_name.as_str());
+                    cur = match exp.outer {
+                        unrealizer_core::package::ObjectRef::Export(p) => Some(p as usize),
+                        _ => None,
+                    };
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                }
+                parts.reverse();
+                parts.join(".")
+            };
+            if let Some(found) = listing.viewable.iter().find(|e| {
+                matches_class(e)
+                    && e.export_index
+                        .is_some_and(|idx| qualified(idx).eq_ignore_ascii_case(needle))
+            }) {
+                return Ok(found.clone());
+            }
+        }
+    } else {
+        let short = needle.rsplit('.').next().unwrap_or(needle);
+        if let Some(found) = listing
+            .viewable
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(short) && matches_class(e))
+        {
+            return Ok(found.clone());
+        }
     }
 
     let sample: Vec<String> = listing
@@ -1007,6 +1038,100 @@ mod tests {
 
         drop(server);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_package_entry_respects_group_prefix_and_rejects_wrong_group() {
+        use unrealizer_core::binary::BinaryWriter;
+        use unrealizer_core::package::fixtures::write_ue3_export_tail;
+        use unrealizer_core::package::PACKAGE_FILE_TAG;
+
+        let write_fstr = |w: &mut BinaryWriter, s: &str| {
+            w.write_i32((s.len() + 1) as i32);
+            w.write_bytes(s.as_bytes());
+            w.write_u8(0);
+        };
+        let names = [
+            "None",
+            "Core",
+            "Class",
+            "Package",
+            "StaticMesh",
+            "GroupA",
+            "GroupB",
+            "Dup",
+        ];
+        let version = 575u16;
+        let mut w = BinaryWriter::new();
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_u16(version);
+        w.write_u16(0);
+        w.write_i32(0);
+        write_fstr(&mut w, "None");
+        w.write_u32(0);
+        w.write_i32(names.len() as i32);
+        let name_off_pos = w.position();
+        w.write_i32(0);
+        w.write_i32(4); // GroupA, GroupB, Dup, Dup
+        let exp_off_pos = w.position();
+        w.write_i32(0);
+        w.write_i32(2); // Package, StaticMesh
+        let imp_off_pos = w.position();
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_u32(0);
+        w.write_i32(0);
+
+        let imp_off = w.position();
+        for cls_idx in [3i32, 4i32] {
+            w.write_i32(1);
+            w.write_i32(0);
+            w.write_i32(2);
+            w.write_i32(0);
+            w.write_i32(0);
+            w.write_i32(cls_idx);
+            w.write_i32(0);
+        }
+        let name_off = w.position();
+        for name in names {
+            write_fstr(&mut w, name);
+            w.write_u64(0);
+        }
+        let exp_off = w.position();
+        // Exports (1-based): 1=GroupA, 2=GroupB, 3=GroupA.Dup, 4=GroupB.Dup
+        for (class_ref, outer_ref, name_idx) in
+            [(-1i32, 0i32, 5i32), (-1, 0, 6), (-2, 1, 7), (-2, 2, 7)]
+        {
+            w.write_i32(class_ref);
+            w.write_i32(0);
+            w.write_i32(outer_ref);
+            w.write_i32(name_idx);
+            w.write_i32(0);
+            w.write_i32(0);
+            w.write_u64(0);
+            w.write_i32(0);
+            w.write_i32(0);
+            write_ue3_export_tail(&mut w, version as i32);
+        }
+        w.patch_bytes(name_off_pos, &(name_off as i32).to_le_bytes());
+        w.patch_bytes(exp_off_pos, &(exp_off as i32).to_le_bytes());
+        w.patch_bytes(imp_off_pos, &(imp_off as i32).to_le_bytes());
+
+        let dir = test_temp_dir("dup-group");
+        let pkg_path = dir.join("Dups.upk");
+        std::fs::write(&pkg_path, w.into_bytes()).unwrap();
+
+        let b = resolve_package_entry(&pkg_path, "GroupB.Dup", Some("StaticMesh"), false).unwrap();
+        assert_eq!(b.export_index, Some(3));
+        assert!(resolve_package_entry(&pkg_path, "GroupC.Dup", Some("StaticMesh"), false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

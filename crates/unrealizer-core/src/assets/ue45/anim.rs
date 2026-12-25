@@ -95,6 +95,14 @@ enum KeyFormat {
 }
 
 impl KeyFormat {
+    fn offsets_per_track(self) -> usize {
+        if self == Self::PerTrackCompression {
+            2
+        } else {
+            4
+        }
+    }
+
     fn from_u8(v: u8, offset: u64) -> Result<Self> {
         match v {
             0 => Ok(KeyFormat::ConstantKeyLerp),
@@ -228,6 +236,19 @@ pub fn find_anim_packages(
         hay.windows(needle.len() + 1)
             .any(|w| w[needle.len()] == 0 && w[..needle.len()].eq_ignore_ascii_case(needle))
     };
+    // A name with other than ASCII characters is stored as UTF-16.
+    let wide: Vec<_> = skeleton_path
+        .encode_utf16()
+        .chain([0])
+        .map(u16::to_le_bytes)
+        .collect();
+    let has_wide = |hay: &[u8]| {
+        hay.windows(wide.len() * 2).any(|w| {
+            w.as_chunks::<2>().0.iter().zip(&wide).all(|(pair, unit)| {
+                pair == unit || (unit[1] == 0 && pair.eq_ignore_ascii_case(unit))
+            })
+        })
+    };
     let mut hits = Vec::new();
     let mut dirs = vec![content_root.to_path_buf()];
     let mut seen = 0usize;
@@ -258,7 +279,11 @@ pub fn find_anim_packages(
             let mut head = Vec::new();
             let read = std::fs::File::open(&path)
                 .and_then(|f| f.take(ANIM_PROBE_BYTES).read_to_end(&mut head));
-            if read.is_ok() && has(&head, b"AnimSequence") && has(&head, skeleton_path.as_bytes()) {
+            if read.is_ok()
+                && has(&head, b"AnimSequence")
+                && (has(&head, skeleton_path.as_bytes())
+                    || (!skeleton_path.is_ascii() && has_wide(&head)))
+            {
                 hits.push(path);
             }
         }
@@ -517,13 +542,7 @@ where
             seq.num_frames = frames;
             let mut seen_bones = vec![false; target_skeleton.bone_count()];
             for (track_idx, (trans_opt, rot_opt, scales)) in clip.tracks.into_iter().enumerate() {
-                let skel_bone = if c.track_to_skeleton.is_empty() {
-                    track_idx as i32
-                } else if let Some(&sb) = c.track_to_skeleton.get(track_idx) {
-                    sb
-                } else {
-                    continue;
-                };
+                let skel_bone = track_bone_index(&c.track_to_skeleton, track_idx);
                 let Some(target_bone) = resolve_target_bone(
                     skel_bone,
                     source_skeleton,
@@ -576,6 +595,12 @@ where
     }
 
     if !raw_tracks.is_empty() {
+        if prop_num_frames <= 0 {
+            let keys = |t: &RawTrack| [t.pos.len(), t.rot.len(), t.scale.len()];
+            let n = raw_tracks.iter().flat_map(keys).max().unwrap_or(1);
+            seq.num_frames = n.clamp(1, MAX_KEYS_PER_TRACK) as i32;
+            seq.rate = (seq.num_frames - 1).max(1) as f32 / seq_length;
+        }
         let raw_bone_map = read_track_map_from_props(&props, "TrackToSkeletonMapTable");
         let map = match &compressed {
             Some(c) if raw_bone_map.is_empty() => &c.track_to_skeleton,
@@ -584,8 +609,8 @@ where
         decode_raw_tracks(
             &raw_tracks,
             map,
-            num_frames,
-            rate,
+            seq.num_frames,
+            seq.rate,
             source_skeleton,
             &bone_lookup,
             target_skeleton,
@@ -1408,12 +1433,23 @@ fn read_compressed(
     };
     // Only versioned UE4 files infer the newest minor from a shared number.
     // Unversioned packages already use the explicitly selected release.
-    result.or_else(|original| {
-        let minors: &[u8] = match (ctx.pkg.header.unversioned, ctx.ue5, ctx.ue4) {
-            (false, 0, 517) => &[22, 21],
-            (false, 0, 518) => &[24],
-            _ => return Err(original),
-        };
+    let minors: &[u8] = match (ctx.pkg.header.unversioned, ctx.ue5, ctx.ue4) {
+        (false, 0, 517) => &[22, 21],
+        (false, 0, 518) => &[24],
+        _ => return result,
+    };
+    // A wrong layout can still parse if offsets look like a bone map.
+    let validate = |data: CompressedAnimData| {
+        let expected = data.track_to_skeleton.len() * data.key_format.offsets_per_track();
+        if !data.track_offsets.is_empty() && data.track_offsets.len() != expected {
+            return Err(ParseError::InvalidData {
+                offset: start,
+                message: "animation track offsets do not match the bone map".into(),
+            });
+        }
+        Ok(data)
+    };
+    result.and_then(validate).or_else(|original| {
         let mut older = ctx.clone();
         for &minor in minors {
             older.ver = ue(4, minor);
@@ -1423,7 +1459,7 @@ fn read_compressed(
             } else {
                 read_compressed_v1(r, &older, frames, duration)
             };
-            if let Ok(data) = retry {
+            if let Ok(data) = retry.and_then(validate) {
                 return Ok(data);
             }
         }
@@ -1957,6 +1993,14 @@ fn build_target_bone_lookup(target: &IrSkeleton) -> HashMap<String, usize> {
     map
 }
 
+pub(super) fn track_bone_index(map: &[i32], track: usize) -> i32 {
+    if map.is_empty() {
+        track as i32
+    } else {
+        map.get(track).copied().unwrap_or(-1)
+    }
+}
+
 fn resolve_target_bone(
     bone_tree_idx: i32,
     source_skeleton: Option<&IrSkeleton>,
@@ -1985,22 +2029,13 @@ fn decode_compressed_tracks(
     target_skeleton: &IrSkeleton,
     seq: &mut IrAnimSequence,
 ) -> Result<()> {
-    let per_bone = if c.key_format == KeyFormat::PerTrackCompression {
-        2
-    } else {
-        4
-    };
-    let num_tracks = c.track_offsets.len() / per_bone;
+    let num_tracks = c.track_offsets.len() / c.key_format.offsets_per_track();
     let mut r = BinaryReader::new(&c.byte_stream);
     let target_bone_count = target_skeleton.bone_count();
     let mut seen_bones = vec![false; target_bone_count];
 
     for track_idx in 0..num_tracks {
-        let skel_bone = c
-            .track_to_skeleton
-            .get(track_idx)
-            .copied()
-            .unwrap_or(track_idx as i32);
+        let skel_bone = track_bone_index(&c.track_to_skeleton, track_idx);
         let Some(target_bone) =
             resolve_target_bone(skel_bone, source_skeleton, target_lookup, target_bone_count)
         else {
@@ -2110,10 +2145,7 @@ fn decode_raw_tracks(
     let target_bone_count = target_skeleton.bone_count();
     let mut seen_bones = vec![false; target_bone_count];
     for (track_idx, rt) in raw.iter().enumerate() {
-        let skel_bone = track_to_skeleton
-            .get(track_idx)
-            .copied()
-            .unwrap_or(track_idx as i32);
+        let skel_bone = track_bone_index(track_to_skeleton, track_idx);
         let Some(target_bone) =
             resolve_target_bone(skel_bone, source_skeleton, target_lookup, target_bone_count)
         else {
@@ -2410,11 +2442,18 @@ fn read_time_array(r: &mut BinaryReader, num_keys: usize, num_frames: i32) -> Re
         return Ok(out);
     }
     for _ in 0..num_keys {
+        let offset = r.position();
         let frame = if num_frames < 256 {
             r.read_u8()? as f32
         } else {
             r.read_u16()? as f32
         };
+        if num_frames > 1 && frame >= num_frames as f32 {
+            return Err(ParseError::InvalidData {
+                offset,
+                message: format!("animation key frame {frame} outside {num_frames} frames"),
+            });
+        }
         out.push(frame);
     }
     align4(r)?;
@@ -2790,6 +2829,36 @@ mod tests {
     }
 
     #[test]
+    fn shared_517_retries_when_v2_offsets_do_not_match_the_map() {
+        let mut names = ["Unused"; 17];
+        names[16] = "None";
+        let pkg = dummy_anim_pkg(&names, 517);
+        let ctx = Ctx::new(&pkg).unwrap();
+        let mut data = vec![0, 1, 1, 6];
+        write_i32_array(&mut data, &[0, 1, -1, 0, 12, 1, -1, 0, 24, 1, -1, 0]);
+        write_i32_array(&mut data, &[]); // scale offsets
+        data.extend(1i32.to_le_bytes());
+        write_i32_array(&mut data, &[]); // segments
+        write_i32_array(&mut data, &[0, 1, 2]);
+        write_fname(&mut data, 16); // also a plausible v2 buffer size
+        data.extend(36i32.to_le_bytes());
+        data.extend(36i32.to_le_bytes());
+        for f in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0] {
+            data.extend(f.to_le_bytes());
+        }
+        data.extend([0; 4]); // bUseRawDataOnly
+        let mut r = BinaryReader::new(&data);
+        let c = read_compressed(&mut r, &ctx, 3, 1.0, |_| unreachable!()).unwrap();
+        assert_eq!(c.track_to_skeleton, [0, 1, 2]);
+        assert_eq!(r.remaining(), 4);
+        let target = test_skeleton(&["Root", "Arm", "Hand"]);
+        let mut seq = IrAnimSequence::new("Test");
+        decode_compressed_tracks(&c, 3, 2.0, None, &HashMap::new(), &target, &mut seq).unwrap();
+        assert_eq!(seq.tracks.len(), 3);
+        assert_eq!(seq.tracks[2].translations, [[0.0, 1.0, 0.0]]);
+    }
+
+    #[test]
     fn shared_517_retries_both_v1_curve_layouts() {
         let pkg = dummy_anim_pkg(&["None"], 517);
         let ctx = Ctx::new(&pkg).unwrap();
@@ -2847,6 +2916,35 @@ mod tests {
             assert!(
                 matches!(read_anim_sequence(&pkg, &pkg.exports[0], &data, &target, None),
                 Err(ParseError::Unsupported(msg)) if msg.contains("additive"))
+            );
+        }
+    }
+
+    #[test]
+    fn short_bone_maps_skip_unmapped_raw_and_compressed_tracks() {
+        let target = test_skeleton(&["Root", "Arm", "Hand"]);
+        let lookup = build_target_bone_lookup(&target);
+        let raw = [1.0, 2.0].map(|x| RawTrack {
+            pos: vec![[x, 0.0, 0.0]],
+            ..Default::default()
+        });
+        let mut c =
+            read_pre412_compressed(&mut BinaryReader::new(&[0; 4]), &Props::default()).unwrap();
+        c.track_offsets = vec![0, 1, -1, 0, 12, 1, -1, 0];
+        for track in &raw {
+            c.byte_stream
+                .extend(track.pos[0].into_iter().flat_map(f32::to_le_bytes));
+        }
+        for (map, bones) in [(&[2][..], vec![2]), (&[][..], vec![0, 1])] {
+            c.track_to_skeleton = map.to_vec();
+            let mut compressed = IrAnimSequence::new("Compressed");
+            let mut plain = IrAnimSequence::new("Raw");
+            decode_compressed_tracks(&c, 1, 1.0, None, &lookup, &target, &mut compressed).unwrap();
+            decode_raw_tracks(&raw, map, 1, 1.0, None, &lookup, &target, &mut plain);
+            assert_eq!(compressed.tracks, plain.tracks);
+            assert_eq!(
+                plain.tracks.iter().map(|t| t.bone).collect::<Vec<_>>(),
+                bones
             );
         }
     }
@@ -3133,6 +3231,16 @@ mod tests {
     }
 
     #[test]
+    fn rejects_variable_keys_past_the_last_frame() {
+        for (frames, times) in [(4, [0, 7, 0, 0]), (256, [0, 0, 0, 1])] {
+            assert!(matches!(
+                read_time_array(&mut BinaryReader::new(&times), 2, frames),
+                Err(ParseError::InvalidData { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn decodes_v2_variable_key_lerp_interval_and_fixed32_codecs() {
         let target = test_skeleton(&["Root", "Spine"]);
         let pkg = dummy_anim_pkg(
@@ -3412,8 +3520,7 @@ mod tests {
         buf.extend_from_slice(payload);
     }
 
-    #[test]
-    fn raw_only_ignores_acl_and_uses_raw_bone_map() {
+    fn raw_only_acl_data(positions: &[[f32; 3]]) -> (Package, Vec<u8>) {
         let mut pkg = dummy_anim_pkg(
             &[
                 "None",
@@ -3434,8 +3541,13 @@ mod tests {
         write_fname(&mut data, 0);
         data.extend([0; 22]); // object GUID flag, skeleton GUID and strip flags
         data.extend(1i32.to_le_bytes()); // one raw track
-        for n in [12i32, 1, 0, 0, 0, 16, 0, 12, 0] {
-            data.extend(n.to_le_bytes()); // one position, no rotations or scales
+        data.extend(12i32.to_le_bytes());
+        data.extend((positions.len() as i32).to_le_bytes());
+        for pos in positions {
+            data.extend(pos.iter().copied().flat_map(f32::to_le_bytes));
+        }
+        for n in [16i32, 0, 12, 0] {
+            data.extend(n.to_le_bytes()); // no rotations or scales
         }
         data.extend([0; 4]); // no source tracks
         data.extend(1i32.to_le_bytes()); // serialize compressed
@@ -3448,10 +3560,26 @@ mod tests {
         data.extend([0; 8]); // empty curve codec and stream
         data.extend(9i32.to_le_bytes());
         data.extend(1i32.to_le_bytes()); // bUseRawDataOnly
+        (pkg, data)
+    }
+
+    #[test]
+    fn raw_only_ignores_acl_and_uses_raw_bone_map() {
+        let (pkg, data) = raw_only_acl_data(&[[0.0; 3]]);
         let target = test_skeleton(&["Root", "Arm"]);
         let seq = read_anim_sequence(&pkg, &pkg.exports[0], &data, &target, None).unwrap();
         assert_eq!(seq.num_frames, 1);
         assert_eq!(seq.tracks[0].bone, 1);
+    }
+
+    #[test]
+    fn raw_only_infers_frames_from_the_longest_channel() {
+        let (pkg, data) = raw_only_acl_data(&[[0.0; 3], [1.0; 3], [2.0; 3]]);
+        let target = test_skeleton(&["Root", "Arm"]);
+        let seq = read_anim_sequence(&pkg, &pkg.exports[0], &data, &target, None).unwrap();
+        assert_eq!(seq.num_frames, 3);
+        assert_eq!(seq.rate, 2.0);
+        assert_eq!(seq.tracks[0].times, [0.0, 0.5, 1.0]);
     }
 
     #[test]
@@ -3754,6 +3882,32 @@ mod tests {
 #[cfg(test)]
 mod find_anim_tests {
     use super::find_anim_packages;
+
+    #[test]
+    fn finds_utf16_skeleton_paths() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("unrealizer-wide-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = "/Game/勇者/Rig";
+        for (file, name) in [
+            ("Walk.uasset", path),
+            ("Other.uasset", "/Game/勇者/Rig_Old"),
+            ("Different.uasset", "/Game/\u{72c7}者/Rig"), // differs from 勇 by 0x2000
+        ] {
+            let mut bytes = b"AnimSequence\0".to_vec();
+            let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+            bytes.extend((-(wide.len() as i32)).to_le_bytes());
+            bytes.extend(wide.into_iter().flat_map(u16::to_le_bytes));
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+        let hits = find_anim_packages(&dir, "/game/勇者/rig");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hits, [dir.join("Walk.uasset")]);
+    }
 
     #[test]
     fn finds_only_animations_of_the_skeleton() {

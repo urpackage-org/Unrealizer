@@ -129,6 +129,9 @@ fn cap(mesh: &mut Mesh, axis: usize, at: f32, facing_positive: bool, material: u
     if next.is_empty() {
         return true;
     }
+    for ends in next.values_mut() {
+        ends.sort_unstable();
+    }
     let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
     let mut loops: Vec<Vec<u32>> = Vec::new();
     let mut closed_all = true;
@@ -340,6 +343,20 @@ mod tests {
             assert!((0..part.triangles.len()).all(|t| part.area(t) > 0.0));
         }
         assert!((low.signed_volume() + high.signed_volume() - prism.signed_volume()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_outline_that_touches_itself_is_always_capped_the_same_way() {
+        // Two boxes sharing one upright edge.
+        let mut m = cube(10.0);
+        let mut other = m.clone();
+        other.transform(|p| p + Vec3::new(10.0, 10.0, 0.0));
+        m.append(&other, 0);
+        weld(&mut m, 1e-4);
+        let (first, _, _) = cut(&m, 2, 4.0, 0);
+        for _ in 0..32 {
+            assert_eq!(cut(&m, 2, 4.0, 0).0.triangles, first.triangles);
+        }
     }
 
     #[test]

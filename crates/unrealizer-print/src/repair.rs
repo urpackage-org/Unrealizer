@@ -398,6 +398,10 @@ pub fn fill_holes(mesh: &mut Mesh) -> usize {
         };
         out_edges.entry(from).or_default().push(to);
     }
+    // Holes that touch are always walked in the same order.
+    for ends in out_edges.values_mut() {
+        ends.sort_unstable();
+    }
     // Per-vertex UV and material to paint the patches with.
     let mut rep: HashMap<u32, (u32, [f32; 2])> = HashMap::new();
     for (t, tri) in mesh.triangles.iter().enumerate() {
@@ -646,6 +650,23 @@ pub(crate) mod tests {
         let s = analyze(&m);
         assert!(s.watertight, "{s:?}");
         assert!((s.volume_mm3 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn holes_that_touch_are_always_filled_the_same_way() {
+        let mut m = split_cube(true);
+        let mut other = m.clone();
+        other.transform(|p| p + Vec3::new(1.0, 1.0, 0.0));
+        m.append(&other, 0);
+        weld(&mut m, 1e-4);
+        let filled = |mut m: Mesh| {
+            assert!(fill_holes(&mut m) > 0);
+            m.triangles
+        };
+        let first = filled(m.clone());
+        for _ in 0..32 {
+            assert_eq!(filled(m.clone()), first);
+        }
     }
 
     #[test]

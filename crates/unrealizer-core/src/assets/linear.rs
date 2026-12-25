@@ -12,7 +12,7 @@
 //! inside `Surfs` for mid-stream `Fire.WetTexture` / dependency loads).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -845,7 +845,8 @@ fn read_uc1_actors(
         return;
     };
     let level_info = ObjectRef::Export(level_info as u32);
-    let mut classes = HashMap::new();
+    // Sorted, so the actors always come out in the same order.
+    let mut classes = BTreeMap::new();
     for export in &pkg.exports {
         if export.flags & RF_HAS_STACK != 0
             && export.outer.is_null()
@@ -853,7 +854,7 @@ fn read_uc1_actors(
             && export_class_name(pkg, export).eq_ignore_ascii_case("StaticMeshActor")
         {
             classes
-                .entry(export.class)
+                .entry(export.class.to_raw())
                 .or_insert_with(HashMap::new)
                 .entry(export.serial_size as usize)
                 .or_insert_with(Vec::new)
@@ -861,8 +862,9 @@ fn read_uc1_actors(
         }
     }
 
-    for (class, exports) in classes {
-        let mut frame = encode_compact_index(class.to_raw());
+    for (raw_class, exports) in classes {
+        let class = ObjectRef::from_raw(raw_class);
+        let mut frame = encode_compact_index(raw_class);
         frame.extend_from_within(..);
         frame.extend([0xff; 8]);
         let offset_pos = frame.len() + 4; // Latent action can be nonzero.

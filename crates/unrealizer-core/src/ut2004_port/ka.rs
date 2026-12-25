@@ -1276,7 +1276,7 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
     // horselink -> foot chain has a non-physics HorseLink bone, omit the foot
     // just like stock UT2004 Alien.ka so Karma never logs
     // `postKarmaStep_skeletal: Bone (Bip01 L Foot) does not have physics parent (Bip01 L HorseLink)`.
-    let horselink_children: Vec<String> = keep
+    let mut horselink_children: Vec<String> = keep
         .iter()
         .filter(|id| {
             let Some(b) = sk.get(id) else {
@@ -1289,6 +1289,7 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
         })
         .cloned()
         .collect();
+    horselink_children.sort_unstable();
     for id in &horselink_children {
         keep.remove(id);
     }
@@ -1725,7 +1726,8 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
     // Extra chains.
     let mut chain_parts = 0;
     let mut in_ragdoll: HashSet<usize> = part_ids.iter().filter_map(|id| sk.get(id)).collect();
-    let core: Vec<usize> = in_ragdoll.iter().copied().collect();
+    let mut core: Vec<usize> = in_ragdoll.iter().copied().collect();
+    core.sort_unstable();
     let mut chain_bodies: Vec<usize> = Vec::new();
     // Move a requested ancestor ahead of its descendants only.
     let mut starts = Vec::new();
@@ -2344,6 +2346,11 @@ mod tests {
         let out = fit(&bones, &req).unwrap();
         assert_eq!(out.parts, 4);
         assert_eq!(out.chain_parts, 2);
+        // The same input always writes the same file.
+        for _ in 0..16 {
+            let again = fit(&bones, &req).unwrap();
+            assert_eq!(format!("{:?}", again.asset), format!("{:?}", out.asset));
+        }
         let a = &out.asset;
         assert_eq!(a.attr("id"), Some("PortX"));
         assert_eq!(a.attr("scale"), Some("0.0100000"));

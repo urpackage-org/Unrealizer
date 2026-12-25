@@ -2,13 +2,16 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 `USkeletalMesh` deserialization (`SerializeSkelMesh1`, UEViewer
 //! `UnMesh1.cpp`): packed int16 vertices, byte UVs, one weight per vertex, and
-//! the embedded reference skeleton. Applies the UE1 X-mirror at the boundary.
+//! the embedded reference skeleton. The file keeps the ActorX axes (right-handed,
+//! front -Y); the reader flips Y, as the `.psk` reader does, so the mesh enters IR
+//! the way UE2 stores it: front +Y, turned to the engine's +X by `RotOrigin`.
 
 use std::collections::HashMap;
 
 use crate::assets::common::{export_reader, safe_vec_capacity, skip_state_frame, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::games::catalog::{Title, UT99_PS2_MARKERS};
+use crate::ir::mesh::LegacyMeshPlacement;
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
@@ -97,6 +100,11 @@ pub(super) fn parse_skeletal_mesh(
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let base = read_mesh_base(&mut r, pkg, true)?;
+    let placement = LegacyMeshPlacement {
+        origin: base.mesh_origin,
+        rotation: base.rot_origin,
+        scale: base.mesh_scale,
+    };
     let textures = base.textures;
     let faces = base.faces;
     let wedges = base.wedges;
@@ -121,9 +129,8 @@ pub(super) fn parse_skeletal_mesh(
     let _weapon_bone_index = r.read_i32()?;
     skip_fixed(&mut r, 1, 48)?; // WeaponAdjust FCoords = 4 * FVector
 
-    // X-mirror points at the reader boundary.
     for p in &mut points {
-        p.x = -p.x;
+        p.y = -p.y;
     }
 
     let skeleton = build_skeleton(bones)?;
@@ -147,6 +154,7 @@ pub(super) fn parse_skeletal_mesh(
         &materials,
         &textures,
     )?;
+    mesh.legacy_placement = Some(placement);
     // UT99 shares its package header with PC. Look for PS2 disc markers
     // beside the package or one directory above it.
     if pkg.source_dir.as_deref().is_some_and(|dir| {
@@ -162,9 +170,11 @@ pub(super) fn parse_skeletal_mesh(
             .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
                 (lo.min(v.position[2]), hi.max(v.position[2]))
             });
-        mesh.meters_per_uu =
-            crate::ir::meters_per_uu_for_title(Some(Title::Ut99Ps2), max_z - min_z)
-                .unwrap_or(crate::ir::METERS_PER_UU_UE1_UE2);
+        // `MeshScale` usually brings the tall body to pawn height already.
+        let drawn_height =
+            (max_z - min_z) * crate::ir::effective_mesh_scale(mesh.legacy_placement.as_ref());
+        mesh.meters_per_uu = crate::ir::meters_per_uu_for_title(Some(Title::Ut99Ps2), drawn_height)
+            .unwrap_or(crate::ir::METERS_PER_UU_UE1_UE2);
     }
     Ok((mesh, animation_ref))
 }
@@ -256,9 +266,9 @@ fn parse_early_ue2_skeletal_mesh(
     let tri2_count = r.read_array_count()?;
     skip_fixed(&mut r, tri2_count, 16)?;
     let textures = read_object_ref_array(&mut r)?;
-    let _mesh_scale = r.read_fvector()?;
-    let _mesh_origin = r.read_fvector()?;
-    skip_fixed(&mut r, 1, 12)?; // RotOrigin
+    let scale = r.read_fvector()?;
+    let origin = r.read_fvector()?;
+    let rotation = r.read_frotator()?;
     let cpt = r.read_array_count()?;
     skip_fixed(&mut r, cpt, 2)?;
     let fl = r.read_array_count()?;
@@ -280,7 +290,7 @@ fn parse_early_ue2_skeletal_mesh(
     let mut points = Vec::with_capacity(safe_vec_capacity(points_count, r.remaining(), 12));
     for _ in 0..points_count {
         let mut p = r.read_fvector()?;
-        p.x = -p.x;
+        p.y = -p.y;
         points.push(p);
     }
     let bones = read_ref_skeleton(&mut r, pkg)?;
@@ -320,7 +330,7 @@ fn parse_early_ue2_skeletal_mesh(
         .map(|(v, u, v_coord)| (v as usize, [u * uv_scale, v_coord * uv_scale]))
         .collect();
 
-    let mesh = assemble_skeletal_mesh(
+    let mut mesh = assemble_skeletal_mesh(
         &export.object_name,
         skeleton,
         &points,
@@ -330,6 +340,11 @@ fn parse_early_ue2_skeletal_mesh(
         &materials,
         &textures,
     )?;
+    mesh.legacy_placement = Some(LegacyMeshPlacement {
+        origin: [origin.x, origin.y, origin.z],
+        rotation: [rotation.pitch, rotation.yaw, rotation.roll],
+        scale: [scale.x, scale.y, scale.z],
+    });
     Ok((mesh, animation_ref))
 }
 
@@ -972,9 +987,9 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>
         let _num_children = r.read_i32()?;
         let parent_index = r.read_i32()?;
 
-        // X-mirror (UEViewer: Position.X, Orientation.X and W are negated).
-        position.x = -position.x;
-        orientation.x = -orientation.x;
+        // The same Y flip as the points.
+        position.y = -position.y;
+        orientation.y = -orientation.y;
         orientation.w = -orientation.w;
 
         // UE1 root bone is index 0 with ParentIndex == 0 (self-reference).
@@ -1552,8 +1567,10 @@ mod tests {
             buf.push(0); // FMeshTri2
             buf.extend(pack_compact_idx(1)); // Textures len = 1
             buf.extend(pack_compact_idx(-1));
-            for _ in 0..3 {
-                write_vec3(&mut buf, [1.0, 1.0, 1.0]); // Scale, Origin, RotOrigin
+            write_vec3(&mut buf, [0.5, 0.5, 0.5]); // Scale
+            write_vec3(&mut buf, [0.0, 0.0, 7.0]); // Origin
+            for angle in [0i32, -16384, 0] {
+                buf.extend_from_slice(&angle.to_le_bytes()); // RotOrigin
             }
             buf.push(0); // CollapsePointThus
             buf.push(0); // FaceLevel
@@ -1633,7 +1650,15 @@ mod tests {
             let (mesh, anim_ref) = parse_skeletal_mesh(&pkg, &exp, &bytes).unwrap();
             assert_eq!(anim_ref, 5);
             assert_eq!(mesh.vertices.len(), 3);
-            assert_eq!(mesh.vertices[0].position, [-1.0, 2.0, 3.0]);
+            assert_eq!(mesh.vertices[0].position, [1.0, -2.0, 3.0]);
+            assert_eq!(
+                mesh.legacy_placement,
+                Some(LegacyMeshPlacement {
+                    origin: [0.0, 0.0, 7.0],
+                    rotation: [0, -16384, 0],
+                    scale: [0.5; 3],
+                })
+            );
             assert!((mesh.vertices[0].uv[0] - 1.0).abs() < 1e-6);
             assert_eq!(mesh.vertices[0].influences[0].bone, 0);
             assert!((mesh.vertices[0].influences[0].weight - 1.0).abs() < 1e-5);

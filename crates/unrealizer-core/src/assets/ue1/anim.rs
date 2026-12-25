@@ -267,8 +267,8 @@ fn build_sequence(
             };
             times.push(t);
             if !track.key_quat.is_empty() {
-                // Apply the UE1 X-mirror before undoing the child conjugation.
-                let q: [f32; 4] = track.key_quat[k.min(track.key_quat.len() - 1)].into();
+                // Flip Y before undoing the child conjugation.
+                let q = flip_rotation(track.key_quat[k.min(track.key_quat.len() - 1)]);
                 rotations.push(if bone > 0 {
                     [-q[0], -q[1], -q[2], q[3]]
                 } else {
@@ -276,7 +276,8 @@ fn build_sequence(
                 });
             }
             if !track.key_pos.is_empty() {
-                translations.push(track.key_pos[k.min(track.key_pos.len() - 1)].into());
+                let p = track.key_pos[k.min(track.key_pos.len() - 1)];
+                translations.push([p.x, -p.y, p.z]);
             }
         }
 
@@ -294,18 +295,9 @@ fn build_sequence(
     out
 }
 
-impl From<FQuat> for [f32; 4] {
-    fn from(q: FQuat) -> Self {
-        // UE1 X-mirror for animation quaternions (UEViewer UMeshAnimation::Upgrade).
-        [-q.x, q.y, q.z, -q.w]
-    }
-}
-
-impl From<FVector> for [f32; 3] {
-    fn from(v: FVector) -> Self {
-        // UE1 X-mirror for animation positions.
-        [-v.x, v.y, v.z]
-    }
+/// The Y flip of the reference skeleton (see `mesh.rs`) for a rotation key.
+fn flip_rotation(q: FQuat) -> [f32; 4] {
+    [q.x, -q.y, q.z, -q.w]
 }
 
 #[cfg(test)]

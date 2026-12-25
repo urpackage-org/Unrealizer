@@ -7,8 +7,9 @@
 //! were stripped fall back to LOD 0's render data (skinning stream + rigid
 //! vertex stream), decoded the way the engine's renderer reads it.
 //!
-//! UE2 stores no X-mirror (that is a UE1-only quirk), and `VTriangle` indices
-//! are used in stored order (no wedge swap), so data enters IR as-is.
+//! UE2 stores the mesh already flipped from ActorX's axes (UE1 does not), and
+//! `VTriangle` indices are used in stored order (no wedge swap), so data enters
+//! IR as-is.
 
 use std::collections::HashMap;
 
@@ -481,7 +482,7 @@ fn legacy_influences(
 // ---------------------------------------------------------------------------
 
 /// `FMeshBone` (UE1-3): name, flags, `VJointPos` (orientation + position +
-/// length + size), then NumChildren and ParentIndex. UE2 does not X-mirror.
+/// length + size), then NumChildren and ParentIndex. UE2 needs no axis flip.
 fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<IrSkeleton> {
     let count = ensure_count(r.read_array_count()?, "ref skeleton")?;
     let mut skeleton = IrSkeleton::new();

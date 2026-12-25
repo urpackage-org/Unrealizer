@@ -2763,6 +2763,7 @@ fn load_placed_mesh(
     let (owner, owner_data) = package_in(mesh_pkg_name.as_deref(), (pkg, data), search)?;
     let export = &owner.exports[index];
     let class = export_class_name(owner, export);
+    let is_ue1 = owner.header.generation == EngineGeneration::Ue1;
     let mut mesh = if let Some(mesh) = mesh_pkg_name
         .is_none()
         .then(|| slots.linear_meshes.get(&mesh_ref))
@@ -2772,8 +2773,12 @@ fn load_placed_mesh(
     } else if class == "StaticMesh" {
         crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
     } else if class == "SkeletalMesh" {
-        let mut m =
-            crate::assets::ue2::read_skeletal_mesh_export(owner, export, owner_data).ok()?;
+        let read = if is_ue1 {
+            ue1::read_skeletal_mesh_export
+        } else {
+            crate::assets::ue2::read_skeletal_mesh_export
+        };
+        let mut m = read(owner, export, owner_data).ok()?;
         bake_legacy_mesh_placement(&mut m);
         m
     } else if ue1::VERTEX_MESH_CLASSES.contains(&class.as_str()) {
@@ -2786,7 +2791,8 @@ fn load_placed_mesh(
     for v in &mut mesh.vertices {
         v.influences.clear();
     }
-    let slot_by_index = class == "StaticMesh" || class == "SkeletalMesh";
+    // UE1 draws every mesh with the skin number its material names.
+    let slot_by_index = class == "StaticMesh" || (class == "SkeletalMesh" && !is_ue1);
     let slot_map: Vec<usize> = mesh
         .materials
         .iter()
@@ -3712,6 +3718,71 @@ mod tests {
         assert!(p[0].abs() < 1e-4 && (p[1] - 10.0).abs() < 1e-3, "{p:?}");
         let n = mesh.vertices[0].normal;
         assert!(n[0].abs() < 1e-4 && (n[1] - 1.0).abs() < 1e-4, "{n:?}");
+    }
+
+    #[test]
+    fn ue1_skeletal_actors_stand_like_the_game_draws_them() {
+        let bytes =
+            crate::package::fixtures::minimal_compact_package(69, false, "SkeletalMesh", "Body");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        // Properties, two box + sphere pairs, empty arrays and counters.
+        let mut data = vec![0u8; 1 + 41 + 5 + 5 + 1 + 5 + 41 + 5 + 3 + 16];
+        let floats = |out: &mut Vec<u8>, v: &[f32]| {
+            out.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+        };
+        floats(&mut data, &[0.5; 3]); // MeshScale
+        floats(&mut data, &[0.0, 0.0, 10.0]); // MeshOrigin
+        for angle in [0i32, -16384, 0] {
+            data.extend(angle.to_le_bytes()); // RotOrigin
+        }
+        data.extend([0; 8 + 1]); // CurPoly, CurVertex, TextureLOD
+        data.extend([0, 0]); // CollapsePointThus, FaceLevel
+        data.extend([1, 0, 0, 1, 0, 2, 0, 0, 0]); // one face
+        data.push(0); // CollapseWedgeThus
+        data.extend([3, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]); // three wedges
+        data.extend([1, 0, 0, 0, 0, 1, 0, 0, 0]); // one material: skin 1
+        data.push(0); // SpecialFaces
+        data.extend([0; 8 + 24 + 1 + 4]); // ModelVerts .. OldFrameVerts
+        data.push(0); // float-UV wedges
+        data.push(3); // Points: front, left hand, head
+        floats(&mut data, &[0.0, -8.0, 10.0]);
+        floats(&mut data, &[6.0, 0.0, 10.0]);
+        floats(&mut data, &[0.0, 0.0, 90.0]);
+        data.push(1); // RefSkeleton: one bone
+        data.extend([0; 1 + 4 + 12]);
+        floats(&mut data, &[1.0]); // orientation W
+        data.extend([0; 12 + 4 + 12 + 4 + 4]);
+        data.extend([0; 3 + 4 + 1 + 4 + 48]); // weights .. WeaponAdjust
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        let mut skin = pkg.exports[0].clone();
+        skin.object_name = "Skin".into();
+        pkg.exports.push(skin);
+
+        let mut slots = SlotTable::default();
+        let mesh = load_placed_mesh(
+            &pkg,
+            &data,
+            None,
+            ObjectRef::Export(0),
+            &ActorSkins {
+                skin: None,
+                slots: vec![(1, None, ObjectRef::Export(1).to_raw())],
+            },
+            &mut PackageSearch::new(vec![]),
+            &mut slots,
+        )
+        .expect("the UE1 reader reads it");
+        let at = |i: usize| {
+            mesh.vertices[i]
+                .position
+                .map(|c| (c * 100.0).round() / 100.0)
+        };
+        assert_eq!(at(0), [4.0, 0.0, 0.0], "the front points along +X");
+        assert_eq!(at(1), [0.0, -3.0, 0.0], "the left hand is on the left");
+        assert_eq!(at(2), [0.0, 0.0, 40.0]);
+        // `MultiSkins(1)` covers the material that names skin 1.
+        assert!(slots.index.contains_key(&(None, ObjectRef::Export(1), 0)));
     }
 
     #[test]

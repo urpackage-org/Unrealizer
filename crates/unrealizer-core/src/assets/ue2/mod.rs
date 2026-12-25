@@ -4,9 +4,10 @@
 //!
 //! Reads the `USkeletalMesh` (float positions/UVs, `FVertInfluence` skinning,
 //! soft+rigid `FStaticLODModel` sections) and `UMeshAnimation` (raw keyframes)
-//! objects that together form a UE2 character. UE2 stores no X-mirror (that is
-//! a UE1-only quirk), so coordinates enter IR as-is. Field order follows
-//! UEViewer `UnMesh2.h` / `UnMesh2.cpp` / `UnAnim2.cpp`.
+//! objects that together form a UE2 character. UE2 packages store the mesh
+//! already flipped from ActorX's axes (UE1 packages do not), so coordinates
+//! enter IR as-is. Field order follows UEViewer `UnMesh2.h` / `UnMesh2.cpp` /
+//! `UnAnim2.cpp`.
 
 mod anim;
 pub mod material;

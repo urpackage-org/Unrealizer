@@ -4,7 +4,7 @@
 //! `UnMesh2.h`): raw per-bone keyframe tracks (`AnalogTrack`), grouped by
 //! `MotionChunk` and sliced into sequences by `FMeshAnimSeq`.
 //!
-//! Unlike UE1, UE2 applies no X-mirror (that happens in UE1's `Upgrade()`),
+//! Unlike UE1, UE2 needs no axis flip (its keys are stored already flipped),
 //! stores a leading `Version` field, serializes `FMeshAnimSeq` with an `f28`
 //! prefix (version >= 115), a `Groups` array, and a per-notify object
 //! reference (version >= 112).

@@ -1891,9 +1891,8 @@ fn stand_up_turn(skeleton: &unrealizer_core::ir::IrSkeleton) -> Mat4 {
     face * stand
 }
 
-/// `turn` spins the model for display after its own placement: rigged meshes
-/// in UE1-era packages (Unreal II 2000-2001 builds) are stored facing -Y,
-/// away from the viewer's front, and take a [`half_turn`].
+/// `turn` spins the model for display after its own placement (a loose model
+/// that needs a [`stand_up_turn`]).
 fn from_character_turned(
     character: &IrCharacter,
     kind: AssetKind,
@@ -2001,18 +2000,11 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 // baked in), facing +X.
                 turn_vertex_mesh(&mut closure.character.mesh, quarter_turn);
             }
-            // A mesh that kept its placement (`ecaMesh`) already faces front.
-            let turn = if skeletal && closure.character.mesh.legacy_placement.is_none() {
-                half_turn()
-            } else {
-                Mat4::IDENTITY
-            };
-            let mut view = from_character_turned(
+            let mut view = from_character(
                 &closure.character,
                 AssetKind::Character,
                 source,
                 &closure.textures,
-                turn,
             );
             view.apply_ir_materials(&closure.materials, &closure.textures);
             // UE1 packages have no separate normal/emissive slot maps (`apply_slot_maps` skipped).

@@ -4,7 +4,7 @@
 //!
 //! Reads the `USkeletalMesh` (packed-int16 vertices, one weight per vertex) and
 //! `UMeshAnimation` (raw keyframes) objects that together form a UE1 character,
-//! applying the UE1 X-mirror at the reader boundary so IR is handedness-clean.
+//! flipping ActorX's right-handed Y at the reader boundary so IR is handedness-clean.
 //! Field order follows UEViewer `UnMesh1.cpp` / `UnAnim2.cpp`.
 
 mod anim;

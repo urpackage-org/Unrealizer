@@ -3159,6 +3159,9 @@ impl ViewerApp {
     }
 
     fn movie_source(&self) -> Option<&LoadRequest> {
+        if self.shown_mix.is_some() {
+            return self.model_source.as_ref().filter(|_| !self.map_shown);
+        }
         self.model_source
             .as_ref()
             .filter(|_| !self.map_shown)
@@ -5869,6 +5872,7 @@ mod tests {
     #[test]
     fn print_makes_the_mix_that_is_shown() {
         let mut app = app();
+        app.selected = Some(request("old.ukx"));
         app.show_loaded_model(mesh("Old"), &request("old.ukx"));
         let mix = ShownMix {
             name: "Hero".into(),
@@ -5889,6 +5893,7 @@ mod tests {
         app.handle_builder_events(None, vec![show]);
         assert_eq!(app.shown_mix, Some(mix));
         assert!(app.model_source.is_none());
+        assert!(app.movie_source().is_none());
         assert!(app.action_state(Action::Print3d).is_ok());
         app.show_loaded_model(mesh("New"), &request("new.ukx"));
         assert_eq!(app.shown_mix, None);

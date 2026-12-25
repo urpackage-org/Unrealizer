@@ -96,9 +96,9 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
     let selected_is_static = selected_class
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case("StaticMesh"));
-    let selected_is_skeletal = selected_class
-        .as_deref()
-        .is_some_and(|c| c.eq_ignore_ascii_case("SkeletalMesh"));
+    let selected_is_skeletal = selected_class.as_deref().is_some_and(|c| {
+        c.eq_ignore_ascii_case("SkeletalMesh") || c.eq_ignore_ascii_case(ue1::eca::MESH_CLASS)
+    });
     let load_ue23_static = |idx: usize| -> anyhow::Result<PathBuf> {
         let sm = &pkg.exports[idx];
         let mut search = PackageSearch::new(package_search_dirs(path));

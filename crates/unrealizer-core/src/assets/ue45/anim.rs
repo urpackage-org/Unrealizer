@@ -3865,6 +3865,7 @@ mod tests {
                     package: db_pkg.clone(),
                     data: db_data.clone(),
                     bulk: Some(m_bulk.clone()),
+                    optional: None,
                     legacy_offset_delta: 0,
                     zen: false,
                     slot_materials: Vec::new(),

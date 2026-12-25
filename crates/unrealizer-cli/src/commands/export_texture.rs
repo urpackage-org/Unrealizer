@@ -228,7 +228,7 @@ pub fn run(
             }
         }
         (None, EngineGeneration::Ue3) => {
-            select_texture(&package, &raw, None, None)?
+            select_texture(&package, &raw, None, None, None)?
                 .context("no Texture2D, cube or array exports in this package")?
                 .1
         }
@@ -249,6 +249,7 @@ pub(super) fn select_texture(
     package: &Package,
     raw: &[u8],
     bulk: Option<&[u8]>,
+    optional: Option<&[u8]>,
     name: Option<&str>,
 ) -> anyhow::Result<Option<(usize, IrTexture)>> {
     let mut last_error = None;
@@ -267,7 +268,9 @@ pub(super) fn select_texture(
         }
         let decoded = match package.header.generation {
             EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-                assets::ue45::texture::read_texture(package, export, raw, bulk)
+                assets::ue45::texture::read_texture_with_optional(
+                    package, export, raw, bulk, optional,
+                )
             }
             _ => assets::read_texture(raw, package, i),
         };
@@ -404,13 +407,8 @@ fn export_all_ue45(
     mip: usize,
 ) -> anyhow::Result<()> {
     export_all_texture2d(&lp.package, dir, mip, "", |idx| {
-        assets::ue45::texture::read_texture(
-            &lp.package,
-            &lp.package.exports[idx],
-            &lp.data,
-            lp.bulk.as_deref(),
-        )
-        .map_err(anyhow::Error::from)
+        lp.read_texture(&lp.package.exports[idx])
+            .map_err(anyhow::Error::from)
     })
 }
 
@@ -656,7 +654,7 @@ mod tests {
             Package::parse(&minimal_compact_package(68, false, "Texture", "Skin")).unwrap();
         pkg.exports[0].serial_offset = 0;
         for name in [None, Some("Skin")] {
-            let err = super::select_texture(&pkg, &[], None, name).unwrap_err();
+            let err = super::select_texture(&pkg, &[], None, None, name).unwrap_err();
             assert!(
                 err.to_string()
                     .starts_with("failed to decode texture Skin: "),
@@ -707,7 +705,7 @@ mod tests {
             let mut pkg = Package::parse(&minimal_ue3_package(500, class, "Anim")).unwrap();
             pkg.exports[0].serial_offset = 0;
             // No data: it fails to decode instead of counting as "not a texture".
-            assert!(super::select_texture(&pkg, &[], None, Some("Anim")).is_err());
+            assert!(super::select_texture(&pkg, &[], None, None, Some("Anim")).is_err());
         }
     }
 
@@ -731,7 +729,7 @@ mod tests {
         valid.object_name = "Second".into();
         valid.serial_offset = 0;
         pkg.exports.push(valid);
-        let (index, tex) = super::select_texture(&pkg, &data, None, None)
+        let (index, tex) = super::select_texture(&pkg, &data, None, None, None)
             .unwrap()
             .unwrap();
         assert_eq!((index, tex.width, tex.height), (1, 4, 4));

@@ -489,7 +489,7 @@ fn run_archives_inner(
                     };
                     match class.as_str() {
                         "Texture2D" => {
-                            let t = ue45::texture::read_texture(pkg, export, data, bulk)?;
+                            let t = loaded.read_texture(export)?;
                             let png = unique_output(&mut used, output, &base, ".png");
                             write(&png, &unrealizer_core::export::encode_texture_png(&t)?)
                         }
@@ -1234,13 +1234,12 @@ fn convert_items(
             | EngineGeneration::Ue4
             | EngineGeneration::Ue5
     );
-    let bulk = if is_ue45 {
-        std::fs::read(src.with_extension("ubulk"))
-            .or_else(|_| std::fs::read(src.with_extension("uptnl")))
-            .ok()
-    } else {
-        None
+    let payload = |ext: &str| {
+        is_ue45
+            .then(|| std::fs::read(src.with_extension(ext)).ok())
+            .flatten()
     };
+    let (bulk, optional) = (payload("ubulk"), payload("uptnl"));
     let mut used = HashSet::new();
     let mut mesh_names = HashSet::new();
     let mut procedural = 0usize;
@@ -1333,11 +1332,12 @@ fn convert_items(
             }
             ExportKind::Texture => item(result, &format!("texture {name}"), || {
                 let texture = if is_ue45 {
-                    unrealizer_core::assets::ue45::texture::read_texture(
+                    unrealizer_core::assets::ue45::texture::read_texture_with_optional(
                         pkg,
                         export,
                         raw,
                         bulk.as_deref(),
+                        optional.as_deref(),
                     )?
                 } else {
                     unrealizer_core::assets::read_texture(raw, pkg, index)?

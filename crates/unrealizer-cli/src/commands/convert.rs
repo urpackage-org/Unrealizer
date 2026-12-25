@@ -323,20 +323,25 @@ pub fn run(
             let mut errors: Vec<String> = Vec::new();
             let mut resolved: Option<ConvertedPackage> = None;
 
-            let (pkg, raw, bulk) = if super::ue45::using_game()
+            let (pkg, raw, bulk, optional) = if super::ue45::using_game()
                 || source
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
                 || super::ue45::is_ue45_umap(source)
             {
                 let loaded = super::ue45::load(source)?;
-                (loaded.package, loaded.data, loaded.bulk)
+                (loaded.package, loaded.data, loaded.bulk, loaded.optional)
             } else {
                 let (pkg, raw) = super::open_package(source)?;
-                (pkg, raw, None)
+                (pkg, raw, None, None)
             };
-            let selected =
-                super::export_texture::select_texture(&pkg, &raw, bulk.as_deref(), asset)?;
+            let selected = super::export_texture::select_texture(
+                &pkg,
+                &raw,
+                bulk.as_deref(),
+                optional.as_deref(),
+                asset,
+            )?;
             let routed = asset.or_else(|| {
                 selected
                     .as_ref()

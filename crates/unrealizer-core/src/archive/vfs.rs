@@ -11,10 +11,11 @@ use super::aes_key::AesKey;
 use super::iostore::{ChunkId, IoStore};
 use super::pak::PakFile;
 use crate::error::{ParseError, Result};
+use crate::ir::IrTexture;
 use crate::package::zen::{
     is_zen_package, parse_zen, parse_zen_with_resolver, ScriptObjects, ZenImportResolver,
 };
-use crate::package::Package;
+use crate::package::{ExportEntry, Package};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -39,6 +40,8 @@ pub struct LoadedPackage {
     pub data: Vec<u8>,
     /// `.ubulk` bytes when the package has a companion bulk file.
     pub bulk: Option<Vec<u8>>,
+    /// `.uptnl` bytes: optional payloads, such as a texture's top mips.
+    pub optional: Option<Vec<u8>>,
     /// Zen packages only: see [`crate::package::zen::ZenPackage`].
     pub legacy_offset_delta: i64,
     pub zen: bool,
@@ -52,9 +55,8 @@ impl LoadedPackage {
     /// beside it), or a zen package extracted from an IoStore container
     /// (class names then need the game's `global.utoc`: use [`GameFiles`]).
     pub fn open(path: &Path) -> Result<Self> {
-        let bulk = std::fs::read(path.with_extension("ubulk"))
-            .or_else(|_| std::fs::read(path.with_extension("uptnl")))
-            .ok();
+        let bulk = std::fs::read(path.with_extension("ubulk")).ok();
+        let optional = std::fs::read(path.with_extension("uptnl")).ok();
         let head = std::fs::read(path)?;
         if is_zen_package(&head) {
             let z = parse_zen(&head, None)?;
@@ -63,6 +65,7 @@ impl LoadedPackage {
                 package: z.package,
                 data: head,
                 bulk,
+                optional,
                 legacy_offset_delta: z.legacy_offset_delta,
                 zen: true,
                 slot_materials: Vec::new(),
@@ -74,10 +77,22 @@ impl LoadedPackage {
             package,
             data,
             bulk,
+            optional,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),
         })
+    }
+
+    /// Reads a texture export with every payload file the package has.
+    pub fn read_texture(&self, export: &ExportEntry) -> Result<IrTexture> {
+        crate::assets::ue45::texture::read_texture_with_optional(
+            &self.package,
+            export,
+            &self.data,
+            self.bulk.as_deref(),
+            self.optional.as_deref(),
+        )
     }
 }
 
@@ -427,9 +442,8 @@ impl GameFiles {
                 })
             })
         };
-        let bulk = companion("ubulk")
-            .and_then(Result::ok)
-            .or_else(|| companion("uptnl").and_then(Result::ok));
+        let bulk = companion("ubulk").and_then(Result::ok);
+        let optional = companion("uptnl").and_then(Result::ok);
         let mut data = self.read(&entry.path)?;
         if is_zen_package(&data) {
             let pkg_id = match &self.archives[entry.archive].1 {
@@ -453,6 +467,7 @@ impl GameFiles {
                 package: z.package,
                 data,
                 bulk,
+                optional,
                 legacy_offset_delta: z.legacy_offset_delta,
                 zen: true,
                 slot_materials: Vec::new(),
@@ -467,6 +482,7 @@ impl GameFiles {
             package,
             data,
             bulk,
+            optional,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),

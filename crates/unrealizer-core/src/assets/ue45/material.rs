@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 
 use super::props::{skip_class_serialization_control, Ctx, Prop, Props};
-use super::texture::read_texture;
 use crate::archive::LoadedPackage;
 use crate::assets::common::export_class_name;
 use crate::binary::BinaryReader;
@@ -611,12 +610,7 @@ where
         cache.insert(key, None);
         return None;
     };
-    match read_texture(
-        &loaded.package,
-        export,
-        &loaded.data,
-        loaded.bulk.as_deref(),
-    ) {
+    match loaded.read_texture(export) {
         Ok(tex) => {
             let final_tex = if as_gltf_normal {
                 tex.to_gltf_normal().unwrap_or(tex)
@@ -1575,6 +1569,7 @@ mod tests {
             package: child_pkg.clone(),
             data: prop_bytes.clone(),
             bulk: None,
+            optional: None,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),
@@ -1588,6 +1583,7 @@ mod tests {
                     package: parent_pkg.clone(),
                     data: prop_bytes.clone(),
                     bulk: None,
+                    optional: None,
                     legacy_offset_delta: 0,
                     zen: false,
                     slot_materials: Vec::new(),
@@ -1756,6 +1752,7 @@ mod tests {
             package: mat_pkg,
             data: Vec::new(),
             bulk: None,
+            optional: None,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: Vec::new(),

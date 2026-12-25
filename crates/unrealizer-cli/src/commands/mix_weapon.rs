@@ -406,6 +406,7 @@ fn archive_only_mix_sources_reach_the_named_export() {
             package: Package::parse(&data)?,
             data,
             bulk: None,
+            optional: None,
             legacy_offset_delta: 0,
             zen: false,
             slot_materials: vec![],

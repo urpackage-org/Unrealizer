@@ -925,12 +925,7 @@ where
                                 })?
                             });
                         if let Some(exp) = found {
-                            if let Ok(tex) = ue45::texture::read_texture(
-                                &tp.package,
-                                exp,
-                                &tp.data,
-                                tp.bulk.as_deref(),
-                            ) {
+                            if let Ok(tex) = tp.read_texture(exp) {
                                 diffuse = Some(tex);
                             } else {
                                 tex_note = Some("diffuse texture failed to decode".into());
@@ -971,7 +966,7 @@ where
                 "Texture",
             ])
             .with_context(|| format!("texture {} not found", obj.name))?;
-            let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            let tex = lp.read_texture(exp)?;
             let image = ViewImage::from_ir(&tex)
                 .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
             return Ok(ResolvedSlotMaterial {
@@ -1004,7 +999,7 @@ where
         "Cubemap",
         "Texture",
     ]) {
-        let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        let tex = lp.read_texture(exp)?;
         let image = ViewImage::from_ir(&tex)
             .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
         return Ok(ResolvedSlotMaterial {
@@ -1340,9 +1335,7 @@ where
                         .as_deref()
                         .is_none_or(|o| e.object_name.eq_ignore_ascii_case(o))
             }) {
-                if let Ok(tex) =
-                    ue45::texture::read_texture(&tp.package, exp, &tp.data, tp.bulk.as_deref())
-                {
+                if let Ok(tex) = tp.read_texture(exp) {
                     let mut vt = view_texture_from_ir(
                         &tex,
                         format!("{source} › {}", res.material.name),
@@ -1430,7 +1423,7 @@ where
                 "Texture",
             ])
             .with_context(|| format!("texture {} not found in {source}", obj.name))?;
-            let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            let tex = lp.read_texture(exp)?;
             return Ok(LoadedAsset::Texture(view_texture_from_ir(
                 &tex,
                 source,
@@ -1473,7 +1466,7 @@ where
         "Cubemap",
         "Texture",
     ]) {
-        let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        let tex = lp.read_texture(exp)?;
         return Ok(LoadedAsset::Texture(view_texture_from_ir(
             &tex,
             source,
@@ -2442,9 +2435,10 @@ where
 
     for tile in &level.landscapes {
         let hm = if let Some(exp_idx) = tile.heightmap_export {
-            lp.package.exports.get(exp_idx).and_then(|e| {
-                ue45::texture::read_texture(&lp.package, e, &lp.data, lp.bulk.as_deref()).ok()
-            })
+            lp.package
+                .exports
+                .get(exp_idx)
+                .and_then(|e| lp.read_texture(e).ok())
         } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
             let loaded = if from_disk && Path::new(pkg_path).is_file() {
                 unrealizer_core::archive::LoadedPackage::open(Path::new(pkg_path)).ok()
@@ -2456,7 +2450,7 @@ where
                     export_class_name(&hp.package, e).eq_ignore_ascii_case("Texture2D")
                         && e.object_name.eq_ignore_ascii_case(obj_name)
                 })?;
-                ue45::texture::read_texture(&hp.package, exp, &hp.data, hp.bulk.as_deref()).ok()
+                hp.read_texture(exp).ok()
             })
         } else {
             None

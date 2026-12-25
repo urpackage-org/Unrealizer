@@ -694,6 +694,7 @@ mod tests {
             package: Package::parse(&data).unwrap(),
             data,
             bulk: None,
+            optional: None,
             zen: false,
             legacy_offset_delta: 0,
             slot_materials: vec![],

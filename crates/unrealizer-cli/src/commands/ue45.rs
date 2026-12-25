@@ -699,7 +699,7 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
             .0
         }
     };
-    ue45::texture::read_texture(&p.package, export, &p.data, p.bulk.as_deref()).with_context(|| {
+    p.read_texture(export).with_context(|| {
         format!(
             "failed to decode texture {} from {}",
             export.object_name, p.path
@@ -733,7 +733,7 @@ fn landscape_mesh(
             .exports
             .get(i)
             .context("missing heightmap export")?;
-        ue45::texture::read_texture(&map.package, export, &map.data, map.bulk.as_deref())
+        map.read_texture(export)
             .context("could not decode heightmap")?
     } else if let Some((path, name)) = &tile.heightmap_package {
         let loaded =

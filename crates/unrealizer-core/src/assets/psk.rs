@@ -281,6 +281,7 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
 
     let mut matt_tex_indices: Vec<u8> = Vec::new();
     let mut matt_poly_flags: Vec<u32> = Vec::new();
+    let mut slot_flags = [None; 256];
     if let Some(matt) = find_chunk(&chunks, "MATT0000") {
         if matt.elem_size >= 88 {
             for i in 0..matt.elem_count {
@@ -290,6 +291,7 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
                 let poly_flags = r.read_u32()?;
                 matt_tex_indices.push(tex_idx);
                 matt_poly_flags.push(poly_flags);
+                slot_flags[tex_idx as usize].get_or_insert(poly_flags);
             }
         }
     }
@@ -354,22 +356,28 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
     // Legacy 2000-era ActorX PSKs (e.g. Epic's PS2 UT99 drop) write `0` on
     // every face and store the real material index on each wedge.
     let use_wedge_mats = !any_nonzero_face_mat && wedges.iter().any(|w| w.mat_index != 0);
-    let mut tris_by_mat: HashMap<u8, Vec<[u32; 3]>> = HashMap::new();
+    let mut tris_by_mat: HashMap<(u8, u32), Vec<[u32; 3]>> = HashMap::new();
     let mut max_mat_index = 0usize;
     for (tri, face_mat) in raw_faces {
-        let mat_index = if use_wedge_mats {
+        let (mat_index, flags) = if use_wedge_mats {
             tri.iter()
                 .map(|&wi| {
                     let wm = wedges[wi as usize].mat_index;
-                    matt_tex_indices.get(wm as usize).copied().unwrap_or(wm)
+                    let slot = matt_tex_indices.get(wm as usize).copied().unwrap_or(wm);
+                    let flags = matt_poly_flags
+                        .get(wm as usize)
+                        .copied()
+                        .or(slot_flags[slot as usize])
+                        .unwrap_or(0);
+                    (slot, flags)
                 })
-                .min()
-                .unwrap_or(0)
+                .min_by_key(|&(slot, _)| slot)
+                .unwrap_or_default()
         } else {
-            face_mat
+            (face_mat, 0)
         };
         max_mat_index = max_mat_index.max(mat_index as usize + 1);
-        tris_by_mat.entry(mat_index).or_default().push(tri);
+        tris_by_mat.entry((mat_index, flags)).or_default().push(tri);
     }
 
     let skeleton = match find_chunk(&chunks, "REFSKELT") {
@@ -425,11 +433,21 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
         mesh.add_vertex(v);
     }
 
-    let mut mat_keys: Vec<u8> = tris_by_mat.keys().copied().collect();
+    let mut extra_materials = Vec::new();
+    let mut mat_keys: Vec<_> = tris_by_mat.keys().copied().collect();
     mat_keys.sort_unstable();
-    for mat_idx in mat_keys {
+    for (slot, flags) in mat_keys {
+        let mut mat_idx = slot as usize;
+        if use_wedge_mats && slot_flags[mat_idx].unwrap_or(0) != flags {
+            mat_idx = max_mat_index + extra_materials.len();
+            extra_materials.push(IrMeshMaterial {
+                skin_index: i32::from(slot),
+                poly_flags: flags,
+                ..Default::default()
+            });
+        }
         let first_index = mesh.indices.len() as u32;
-        let tris = &tris_by_mat[&mat_idx];
+        let tris = &tris_by_mat[&(slot, flags)];
         for &[a, b, c] in tris {
             mesh.indices.extend_from_slice(&[a, b, c]);
         }
@@ -444,20 +462,15 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
     mesh.ensure_smooth_normals();
 
     if use_wedge_mats {
-        // Deduplicate material slots in remapped `texture_index` order `0..max_mat_index`
-        // so `mesh.materials[slot]` matches `tris_by_mat[slot]` 1-for-1.
-        for slot in 0..max_mat_index.max(1) {
-            let poly_flags = matt_tex_indices
-                .iter()
-                .position(|&ti| ti as usize == slot)
-                .and_then(|idx| matt_poly_flags.get(idx).copied())
-                .unwrap_or(0);
+        // Keep the first material at its texture slot, then append flag variants.
+        for (slot, flags) in slot_flags.iter().take(max_mat_index.max(1)).enumerate() {
             mesh.materials.push(IrMeshMaterial {
                 skin_index: slot as i32,
-                poly_flags,
+                poly_flags: flags.unwrap_or(0),
                 ..Default::default()
             });
         }
+        mesh.materials.extend(extra_materials);
     } else if let Some(matt) = find_chunk(&chunks, "MATT0000") {
         if matt.elem_size < 88 {
             return Err(ParseError::InvalidData {
@@ -592,7 +605,14 @@ pub fn read_psa(
         Some(target) => psa_skel
             .bones
             .iter()
-            .map(|b| target.bone_index(&b.name))
+            .enumerate()
+            .map(|(i, b)| {
+                if target.bones.get(i).is_some_and(|t| t.name == b.name) {
+                    Some(i)
+                } else {
+                    target.bone_index(&b.name)
+                }
+            })
             .collect(),
         None => (0..psa_skel.bones.len()).map(Some).collect(),
     };
@@ -670,7 +690,7 @@ pub fn read_psa(
         sequences.push(IrAnimSequence {
             name,
             rate,
-            num_frames: num_raw_frames as i32,
+            num_frames: frame_count as i32,
             tracks,
             curves: Vec::new(),
             notifies: Vec::new(),
@@ -824,20 +844,100 @@ mod tests {
         assert!(outward(&back), "{:?}", back.vertices);
     }
 
+    fn push_chunk(buf: &mut Vec<u8>, id: &str, elem_size: usize, data: &[u8]) {
+        let mut hdr_id = [0u8; 20];
+        let n = id.len().min(20);
+        hdr_id[..n].copy_from_slice(&id.as_bytes()[..n]);
+        buf.extend_from_slice(&hdr_id);
+        buf.extend_from_slice(&1999801u32.to_le_bytes());
+        buf.extend_from_slice(&(elem_size as u32).to_le_bytes());
+        let count = data.len().checked_div(elem_size).unwrap_or(0);
+        buf.extend_from_slice(&(count as u32).to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+
+    #[test]
+    fn legacy_wedges_preserve_flags_on_shared_texture_slots() {
+        use crate::ir::material::PF_MASKED;
+        let mut psk = Vec::new();
+        push_chunk(&mut psk, "ACTRHEAD", 0, &[]);
+        push_chunk(&mut psk, "PNTS0000", 12, &[0; 36]);
+        let mut wedges = [0; 6 * 16];
+        for i in 0..6 {
+            wedges[i * 16] = (i % 3) as u8;
+            wedges[i * 16 + 12] = (i / 3) as u8;
+        }
+        push_chunk(&mut psk, "VTXW0000", 16, &wedges);
+        let mut faces = [0; 24];
+        faces[..6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+        faces[12..18].copy_from_slice(&[3, 0, 4, 0, 5, 0]);
+        push_chunk(&mut psk, "FACE0000", 12, &faces);
+        push_chunk(&mut psk, "MATT0000", 88, &[0; 176]);
+        let merged = read_psk("Same", &psk).unwrap();
+        assert_eq!(merged.materials.len(), 1);
+        assert_eq!(merged.sections[0].index_count, 6);
+        let flags = psk.len() - 88 + 68;
+        psk[flags..flags + 4].copy_from_slice(&PF_MASKED.to_le_bytes());
+        let mesh = read_psk("Mixed", &psk).unwrap();
+        assert_eq!(mesh.sections.len(), 2);
+        for (section, flags) in mesh.sections.iter().zip([0, PF_MASKED]) {
+            let mat = &mesh.materials[section.material_index as usize];
+            assert_eq!((mat.skin_index, mat.poly_flags), (0, flags));
+            assert_eq!(section.index_count, 3);
+        }
+    }
+
+    fn two_frame_psa(names: &[&str], first: i32, frames: i32) -> Vec<u8> {
+        let mut psa = Vec::new();
+        push_chunk(&mut psa, "ANIMHEAD", 0, &[]);
+        let mut bones = vec![0; 120 * names.len()];
+        for (bone, name) in bones.as_chunks_mut::<120>().0.iter_mut().zip(names) {
+            bone[..name.len()].copy_from_slice(name.as_bytes());
+        }
+        push_chunk(&mut psa, "BONENAMES", 120, &bones);
+        let mut info = [0; 168];
+        info[128..132].copy_from_slice(&(names.len() as i32).to_le_bytes());
+        info[152..156].copy_from_slice(&10f32.to_le_bytes());
+        info[160..164].copy_from_slice(&first.to_le_bytes());
+        info[164..168].copy_from_slice(&frames.to_le_bytes());
+        push_chunk(&mut psa, "ANIMINFO", 168, &info);
+        let mut keys = vec![0; 2 * 32 * names.len()];
+        for (i, key) in keys.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            key[..4].copy_from_slice(&(i as f32).to_le_bytes());
+        }
+        push_chunk(&mut psa, "ANIMKEYS", 32, &keys);
+        psa
+    }
+
+    #[test]
+    fn duplicate_psa_bone_names_keep_separate_tracks() {
+        let psa = two_frame_psa(&["Root", "Spine", "Spine"], 0, 2);
+        let (target, _) = read_psa(&psa, None).unwrap();
+        let (_, seqs) = read_psa(&psa, Some(&target)).unwrap();
+        assert_eq!(seqs[0].tracks.len(), 3);
+        for i in [1, 2] {
+            let tr = &seqs[0].tracks[i];
+            assert_eq!(tr.bone, i);
+            assert_eq!(tr.times, [0.0, 0.1]);
+            assert_eq!(tr.translations[1][0], (i + 3) as f32);
+        }
+    }
+
+    #[test]
+    fn truncated_psa_reports_only_complete_frames() {
+        for (first, expected) in [(0, 2), (3, 0)] {
+            let psa = two_frame_psa(&["Root"], first, 3);
+            let (_, seqs) = read_psa(&psa, None).unwrap();
+            assert_eq!(seqs[0].num_frames, expected);
+            assert_eq!(
+                seqs[0].tracks.first().map_or(0, |t| t.times.len()),
+                expected as usize
+            );
+        }
+    }
+
     #[test]
     fn malformed_psa_giant_frame_counts_and_cycles_do_not_hang() {
-        fn push_chunk(buf: &mut Vec<u8>, id: &str, elem_size: usize, data: &[u8]) {
-            let mut hdr_id = [0u8; 20];
-            let n = id.len().min(20);
-            hdr_id[..n].copy_from_slice(&id.as_bytes()[..n]);
-            buf.extend_from_slice(&hdr_id);
-            buf.extend_from_slice(&1999801u32.to_le_bytes());
-            buf.extend_from_slice(&(elem_size as u32).to_le_bytes());
-            let count = data.len().checked_div(elem_size).unwrap_or(0);
-            buf.extend_from_slice(&(count as u32).to_le_bytes());
-            buf.extend_from_slice(data);
-        }
-
         let mut psa = Vec::new();
         push_chunk(&mut psa, "ANIMHEAD", 0, &[]);
         let mut bone = vec![0u8; 120];

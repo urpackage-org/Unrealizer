@@ -189,7 +189,7 @@ pub fn inspect_linear(data: &[u8]) -> Result<LinearSummary> {
     let prefix = decompress_linear_limit(data, INSPECT_DECOMPRESS_PREFIX, true)?;
     let (pkg, _) = match parse_linear_package0(&prefix) {
         Ok(res) => res,
-        Err(_) if compressed && prefix.len() >= INSPECT_DECOMPRESS_PREFIX => {
+        Err(_) if compressed => {
             let full = decompress_linear(data)?;
             return summarize_pkg(&parse_linear_package0(&full)?.0, compressed);
         }
@@ -258,8 +258,14 @@ pub fn read_ps2_linear_textures(path: &Path, data: &[u8]) -> Result<Vec<Ps2Linea
     {
         None
     } else {
-        std::fs::read(path.with_file_name("common.lin"))
-            .ok()
+        let exact = path.with_file_name("common.lin");
+        let common = if exact.is_file() {
+            Some(exact)
+        } else {
+            super::ue1::loose_model::find_ci(path.parent().unwrap_or(Path::new(".")), "common.lin")
+        };
+        common
+            .and_then(|p| std::fs::read(p).ok())
             .filter(|bytes| is_ps2_linear(bytes))
     };
     Ok(decode_ps2_linear_textures(data, common.as_deref()))
@@ -1437,6 +1443,18 @@ mod tests {
     }
 
     #[test]
+    fn ps2_linear_finds_uppercase_common() {
+        let dir = crate::assets::test_dir("ps2");
+        let mut stream = ps2_test_stream(true, true);
+        let mut common = stream[..4].to_vec();
+        common.extend(stream.split_off(stream.len() - 1027));
+        std::fs::write(dir.join("COMMON.LIN"), common).unwrap();
+        let textures = read_ps2_linear_textures(&dir.join("MAP.LIN"), &stream).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(textures[0].texture.mips[0].pixels[..4], [255, 0, 0, 255]);
+    }
+
+    #[test]
     fn ps2_linear_uses_resident_palette_and_rejects_truncated_body() {
         let mut stream = ps2_test_stream(true, true);
         let common = stream.split_off(stream.len() - 1027);
@@ -1733,6 +1751,19 @@ mod tests {
             out.extend_from_slice(&comp);
         }
         out
+    }
+
+    #[test]
+    fn inspects_tables_crossing_a_partial_chunk_limit() {
+        let mut stream = build_seq_package(119, 30, true, true);
+        let export = stream.split_off(stream.len() - 12);
+        stream[28..32].copy_from_slice(&75_002u32.to_le_bytes());
+        stream.extend([1, 3, 0, 0, 0, 0, 3].repeat(75_000));
+        stream.extend(export);
+        // A short first chunk puts the limit inside the final chunk.
+        let mut raw = compress_uc1_chunks(&stream[..1]);
+        raw.extend(compress_uc1_chunks(&stream[1..]));
+        assert!(inspect_linear(&raw).unwrap().compressed);
     }
 
     #[test]

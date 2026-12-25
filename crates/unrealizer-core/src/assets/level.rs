@@ -650,7 +650,16 @@ pub fn read_model_polys(
         read_from_vectors(r, uw_layout)
     };
 
+    let has_v130_layout =
+        (132..=144).contains(&pkg.header.version) && pkg.header.licensee_version == 0;
     match primary {
+        // A shifted header can make all five array counts look like zero.
+        Ok(polys) if polys.is_empty() && ue2 && !dead_sphere && has_v130_layout => {
+            match try_v130_layout(&mut r) {
+                Ok(other) if !other.is_empty() => Ok(other),
+                _ => Ok(polys),
+            }
+        }
         Ok(polys) => Ok(polys),
         // Older `v68/7` maps such as `0WARBASE.UN2` omit the 13-byte surf gap.
         Err(e) if ue1_extra_surf => {
@@ -678,8 +687,7 @@ pub fn read_model_polys(
             );
             if let Ok(polys) = uc2_res {
                 Ok(polys)
-            } else if (132..=144).contains(&pkg.header.version) && pkg.header.licensee_version == 0
-            {
+            } else if has_v130_layout {
                 try_v130_layout(&mut r).map_err(|_| e)
             } else {
                 Err(e)
@@ -1610,6 +1618,7 @@ mod tests {
         let mut d_uw144 = Vec::new();
         push_ci(&mut d_uw144, 0);
         d_uw144.extend_from_slice(&[0u8; 28 + 1]);
+        let vectors = d_uw144.len() + 1;
         make_tri(&mut d_uw144, 64.0);
         push_ci(&mut d_uw144, 1);
         d_uw144.extend_from_slice(&[0u8; 25]);
@@ -1622,6 +1631,7 @@ mod tests {
         push_ci(&mut d_uw144, 1);
         push_ci(&mut d_uw144, 0);
         d_uw144.extend_from_slice(&0u32.to_le_bytes());
+        let surface = d_uw144.len();
         for ci in [0, 0, 1, 2, 0, 0] {
             push_ci(&mut d_uw144, ci);
         }
@@ -1638,6 +1648,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(polys_uw144[0].vertices[1], [64.0, 0.0, 0.0]);
+
+        // Swap normal and U. The standard layout now sees five empty arrays.
+        d_uw144[vectors..vectors + 24].rotate_left(12);
+        d_uw144.swap(surface + 1, surface + 2);
+        let pkg = make_pkg(EngineGeneration::Ue2, 144, 0);
+        let exp = make_exp("M_UW144", d_uw144.len());
+        let polys = read_model_polys(&pkg, &exp, &d_uw144).unwrap();
+        assert_eq!(polys.len(), 1);
+        assert_eq!(polys[0].vertices[1], [64.0, 0.0, 0.0]);
+        let empty = [0; 1 + 41 + 5];
+        assert!(
+            read_model_polys(&pkg, &make_exp("Empty", empty.len()), &empty)
+                .unwrap()
+                .is_empty()
+        );
 
         // 5. v68/7 without 13B surf gap triggers ue1_extra_surf retry fallback.
         let mut d_68 = Vec::new();

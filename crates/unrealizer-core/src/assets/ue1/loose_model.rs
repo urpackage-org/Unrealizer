@@ -277,7 +277,7 @@ fn base_name(path: &str) -> &str {
 }
 
 /// Case-insensitive lookup of `name` in `dir`.
-pub(super) fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(in crate::assets) fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -379,6 +379,19 @@ pub fn psk_script_skins(psk_path: &Path, mesh: &IrSkeletalMesh) -> Vec<Option<Ir
     out
 }
 
+// Names such as DataBot_d and AnivBot_a also look like legacy prefixes.
+fn suffix_pair(path: &Path, stem: &str) -> Option<(PathBuf, PathBuf)> {
+    let (base, suffix) = stem.rsplit_once('_')?;
+    let dir = path.parent()?;
+    if suffix.eq_ignore_ascii_case("d") {
+        Some((path.to_owned(), find_ci(dir, &format!("{base}_a.3d"))?))
+    } else if suffix.eq_ignore_ascii_case("a") {
+        Some((find_ci(dir, &format!("{base}_d.3d"))?, path.to_owned()))
+    } else {
+        None
+    }
+}
+
 /// The other half of a `.3d` pair: `(data, anim)` for any of the accepted
 /// names, or `None` when `path` is not a recognised `.3d` name.
 pub fn pair_paths(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
@@ -386,6 +399,11 @@ pub fn pair_paths(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let upper = stem.to_ascii_uppercase();
     let dir = path.parent().unwrap_or(Path::new(""));
     let sibling = |s: String| find_ci(dir, &format!("{s}.3d"));
+    if upper.starts_with("DATA") || upper.starts_with("ANIV") {
+        if let Some((data, anim)) = suffix_pair(path, stem) {
+            return Some((data, Some(anim)));
+        }
+    }
     // 1995-96 dev names: DATAnn / ANIVnn.
     if let Some(rest) = upper.strip_prefix("DATA") {
         return Some((
@@ -414,6 +432,9 @@ pub fn animation_path(data_path: &Path) -> Option<PathBuf> {
     let stem = data_path.file_stem()?.to_str()?;
     let upper = stem.to_ascii_uppercase();
     if let Some(rest) = upper.strip_prefix("DATA") {
+        if let Some((_, anim)) = suffix_pair(data_path, stem) {
+            return Some(anim);
+        }
         if !rest.is_empty() {
             return find_ci(
                 data_path.parent().unwrap_or(Path::new("")),
@@ -519,8 +540,15 @@ fn is_script_text(path: &Path, classes: bool) -> bool {
 /// Scripts that import `data_path`: `.mac` files in its folder and the
 /// parent, then the class scripts of a `Classes` folder beside it (a source
 /// tree's `Classes` + `Models`, whose `#exec` lines name `..\MODELS\X.3D`).
-fn find_script_for(data_path: &Path) -> Option<(PathBuf, ImportScript, usize)> {
+fn find_script_for(
+    data_path: &Path,
+    anim_path: Option<&Path>,
+) -> Option<(PathBuf, ImportScript, usize)> {
     let data_name = data_path.file_name()?.to_str()?;
+    // Scripts can import one data file with several animations: take the one
+    // that names the animation beside it, else the first.
+    let anim_name = anim_path.and_then(|p| p.file_name()?.to_str());
+    let mut first = None;
     let dir = data_path.parent().unwrap_or(Path::new(""));
     let mut dirs = vec![(dir.to_path_buf(), false)];
     if let Some(p) = dir.parent() {
@@ -560,16 +588,22 @@ fn find_script_for(data_path: &Path) -> Option<(PathBuf, ImportScript, usize)> {
                 continue;
             };
             let script = parse_import_script(&String::from_utf8_lossy(&bytes));
-            if let Some(i) = script
-                .meshes
-                .iter()
-                .position(|m| base_name(&m.data_file).eq_ignore_ascii_case(data_name))
-            {
+            let imports = |m: &ScriptMesh| base_name(&m.data_file).eq_ignore_ascii_case(data_name);
+            let paired = script.meshes.iter().position(|m| {
+                imports(m)
+                    && anim_name.is_some_and(|a| base_name(&m.anim_file).eq_ignore_ascii_case(a))
+            });
+            if let Some(i) = paired {
                 return Some((mac, script, i));
+            }
+            if first.is_none() {
+                if let Some(i) = script.meshes.iter().position(imports) {
+                    first = Some((mac, script, i));
+                }
             }
         }
     }
-    None
+    first
 }
 
 /// Decode an 8-bit (paletted) or 24-bit PCX image to RGBA8. `palette`
@@ -601,26 +635,39 @@ pub fn decode_pcx(
     }
     let line = (bpl * planes) as usize;
     let need = line * h as usize;
-    let mut raw = Vec::with_capacity(need);
+    // A skin borrowing its palette can have pixel data at the marker offset.
+    let stored_palette = if planes == 1 && palette.is_none() {
+        pcx_palette(bytes)
+    } else {
+        None
+    };
+    let pixels = if stored_palette.is_some() {
+        &bytes[..bytes.len() - 769]
+    } else {
+        bytes
+    };
+    let mut raw = Vec::with_capacity(need.min(pixels.len()));
     let mut i = 128;
-    while raw.len() < need && i < bytes.len() {
-        let b = bytes[i];
+    while raw.len() < need && i < pixels.len() {
+        let b = pixels[i];
         i += 1;
         if encoding == 1 && b & 0xC0 == 0xC0 {
             let count = (b & 0x3F) as usize;
-            let v = *bytes.get(i).ok_or_else(|| bad("truncated run"))?;
+            let v = *pixels.get(i).ok_or_else(|| bad("truncated run"))?;
             i += 1;
             raw.extend(std::iter::repeat_n(v, count));
         } else {
             raw.push(b);
         }
     }
-    raw.resize(need, 0);
+    if raw.len() < need {
+        return Err(bad("truncated scanlines"));
+    }
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     if planes == 1 {
         let pal = palette
             .copied()
-            .or_else(|| pcx_palette(bytes))
+            .or(stored_palette)
             .ok_or_else(|| bad("8-bit image without a palette"))?;
         for y in 0..h as usize {
             for x in 0..w as usize {
@@ -833,6 +880,7 @@ pub fn load_loose_model(path: &Path) -> Result<LooseModel> {
 /// [`load_loose_model`], naming the mesh wanted from a 1995 "Unreal Resource"
 /// file (which holds several).
 pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> {
+    let path = &std::path::absolute(path)?;
     if super::unreal_resource::is_unreal_resource_path(path) {
         return super::unreal_resource::load_resource_model(path, asset);
     }
@@ -840,7 +888,7 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mac") || e.eq_ignore_ascii_case("uc"));
-    let (data_path, anim_path, found) = if is_script {
+    let (data_path, mut anim_path, found) = if is_script {
         let (spath, script, i) = script_mesh(path, asset)?;
         let dir = spath.parent().unwrap_or(Path::new(""));
         let m = &script.meshes[i];
@@ -851,10 +899,7 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
                 base_name(&m.data_file)
             ))
         })?;
-        let anim = (!m.anim_file.is_empty())
-            .then(|| resolve_script_file(dir, &m.anim_file))
-            .flatten();
-        (data, anim, Some((spath, script, i)))
+        (data, None, Some((spath, script, i)))
     } else {
         let (data, anim) = pair_paths(path).ok_or_else(|| {
             ParseError::Unsupported(format!(
@@ -862,17 +907,51 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
                 path.display()
             ))
         })?;
-        let anim = anim.filter(|a| a.is_file());
-        let found = find_script_for(&data);
+        let found = find_script_for(&data, anim.as_deref());
         (data, anim, found)
     };
 
+    if let Some((spath, script, i)) = &found {
+        let name = &script.meshes[*i].anim_file;
+        if (is_script || path == &data_path) && !name.is_empty() {
+            let dir = spath.parent().unwrap_or(Path::new(""));
+            anim_path =
+                resolve_script_file(dir, name).or_else(|| anim_path.filter(|p| p.is_file()));
+            if anim_path.is_none() {
+                return Err(ParseError::Unsupported(format!(
+                    "{} imports missing animation {}",
+                    spath.display(),
+                    base_name(name)
+                )));
+            }
+        }
+    }
+    let anim_path = anim_path.ok_or_else(|| {
+        ParseError::Unsupported(format!(
+            "missing animation file for {}",
+            data_path.display()
+        ))
+    })?;
     let data = std::fs::read(&data_path)?;
-    let anim = match &anim_path {
-        Some(p) => std::fs::read(p)?,
-        None => Vec::new(),
-    };
-    let mut mesh = super::read_vertex_mesh(&data, &anim)?;
+    let anim = std::fs::read(&anim_path).map_err(|e| {
+        ParseError::Unsupported(format!(
+            "cannot read animation {}: {e}",
+            anim_path.display()
+        ))
+    })?;
+    if anim.len() < 4 || anim[..2] == [0, 0] || data.get(2..4) == Some(&[0, 0]) {
+        return Err(ParseError::Unsupported(format!(
+            "{} has no usable animation frame",
+            anim_path.display()
+        )));
+    }
+    let mut mesh = super::read_vertex_mesh(&data, &anim).map_err(|e| {
+        ParseError::Unsupported(format!(
+            "{} with {}: {e}",
+            data_path.display(),
+            anim_path.display()
+        ))
+    })?;
     let stem = data_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -902,7 +981,7 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
         let dir = spath.parent().unwrap_or(Path::new(""));
         for (slot, mat) in mesh.materials.iter().enumerate() {
             let want = mat.skin_index.max(0) as u32;
-            if let Some((_, tex)) = sm.skins.iter().find(|(n, _)| *n == want) {
+            if let Some((_, tex)) = sm.skins.iter().rev().find(|(n, _)| *n == want) {
                 slot_textures[slot] = load_skin(dir, &script, tex);
             }
         }
@@ -932,7 +1011,7 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
         mesh,
         slot_textures,
         data_path,
-        anim_path,
+        anim_path: Some(anim_path),
         script: script_path,
     })
 }
@@ -940,6 +1019,7 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assets::test_dir;
 
     const WOMAN: &str = r#"
 MESH IMPORT MESH=Woman ANIVFILE=\UNREAL\MODELS\ANIV_WOM.3D DATAFILE=\UNREAL\MODELS\DATA_WOM.3D
@@ -1026,6 +1106,21 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
     }
 
     #[test]
+    fn rejects_truncated_pcx_scanlines() {
+        let pal = [0; 768];
+        for (stored, borrowed) in [(Some(pal), None), (None, Some(&pal))] {
+            let file = pcx(2, 2, &[1, 2, 3], stored);
+            let err = decode_pcx(&file, borrowed, false).unwrap_err();
+            assert!(err.to_string().contains("truncated"));
+        }
+        let bare = pcx(32, 32, &[0x0c; 1024], None);
+        assert!(decode_pcx(&bare, Some(&pal), false).is_ok());
+        let mut rgb = pcx(2, 1, &[1, 2, 3, 4, 5], None);
+        rgb[65] = 3;
+        assert!(decode_pcx(&rgb, None, false).is_err());
+    }
+
+    #[test]
     fn decodes_paletted_pcx_with_mask_and_borrowed_palette() {
         let mut pal = [0u8; 768];
         pal[3..6].copy_from_slice(&[10, 20, 30]);
@@ -1043,11 +1138,8 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
         assert_eq!(&rgba[0..4], &[10, 20, 30, 255]);
     }
 
-    #[test]
-    fn pairs_1995_dev_names_and_finds_their_script() {
-        let dir = std::env::temp_dir().join(format!("unrealizer-loose-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn loose_pair(dir: &Path) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
         // One triangle, three vertices, two frames.
         let mut data = vec![0u8; 48];
         data[0] = 1;
@@ -1056,8 +1148,160 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
         let mut anim = vec![2, 0, 12, 0];
         anim.extend_from_slice(&[8, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0x40, 0]);
         anim.extend_from_slice(&[16, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0x40, 0]);
-        std::fs::write(dir.join("DATA_WOM.3D"), &data).unwrap();
-        std::fs::write(dir.join("ANIV_WOM.3D"), &anim).unwrap();
+        let pair = (dir.join("DATA_WOM.3D"), dir.join("ANIV_WOM.3D"));
+        std::fs::write(&pair.0, data).unwrap();
+        std::fs::write(&pair.1, anim).unwrap();
+        pair
+    }
+
+    #[test]
+    fn loose_models_require_a_frame() {
+        let dir = test_dir("frame");
+        let (data, anim) = loose_pair(&dir);
+        let unpaired = dir.join("Solo_d.3d");
+        std::fs::copy(&data, &unpaired).unwrap();
+        let err = load_loose_model(&unpaired).unwrap_err().to_string();
+        assert!(err.contains("Solo_a.3d"), "{err}");
+        let script = dir.join("Woman.mac");
+        std::fs::write(&script, WOMAN).unwrap();
+        let mut frame = std::fs::read(&anim).unwrap();
+        frame[0] = 1;
+        std::fs::remove_file(&anim).unwrap();
+        for bytes in [
+            None,
+            Some(&[][..]),
+            Some(&[0, 0, 12, 0][..]),
+            Some(&frame[..8]),
+        ] {
+            if let Some(bytes) = bytes {
+                std::fs::write(&anim, bytes).unwrap();
+            }
+            for path in [&script, &data] {
+                let err = load_loose_model(path).unwrap_err().to_string();
+                assert!(err.contains("ANIV_WOM.3D"), "{err}");
+            }
+        }
+        std::fs::write(&anim, &frame[..16]).unwrap();
+        assert!(load_loose_model(&script)
+            .unwrap()
+            .mesh
+            .morph_targets
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discovered_animation_yields_to_an_explicit_selection() {
+        let dir = test_dir("aniv");
+        let (data, anim) = loose_pair(&dir);
+        let script = dir.join("Woman.mac");
+        std::fs::write(&script, WOMAN.replace("ANIV_WOM.3D", "Other.3D")).unwrap();
+        std::fs::copy(&anim, dir.join("Other.3D")).unwrap();
+        let mut single = std::fs::read(&anim).unwrap();
+        single[0] = 1;
+        std::fs::write(&anim, &single[..16]).unwrap();
+        for (path, frames) in [(&data, 2), (&script, 2), (&anim, 1)] {
+            let mesh = load_loose_model(path).unwrap().mesh;
+            assert_eq!(mesh.morph_sequences[0].num_frames, frames);
+            assert_eq!(mesh.morph_targets.len(), frames as usize - 1);
+        }
+        std::fs::remove_file(dir.join("Other.3D")).unwrap();
+        assert!(load_loose_model(&data)
+            .unwrap()
+            .mesh
+            .morph_targets
+            .is_empty());
+        assert!(load_loose_model(&script)
+            .unwrap_err()
+            .to_string()
+            .contains("Other.3D"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_script_naming_the_neighbouring_animation_wins() {
+        let dir = test_dir("shared");
+        let (data, anim) = loose_pair(&dir);
+        // Sorts before Woman.mac and imports the same data with one frame.
+        let other = WOMAN.replace("ANIV_WOM.3D", "Other.3D");
+        std::fs::write(dir.join("Menu.mac"), other).unwrap();
+        let mut single = std::fs::read(&anim).unwrap();
+        single[0] = 1;
+        std::fs::write(dir.join("Other.3D"), &single[..16]).unwrap();
+        std::fs::write(dir.join("Woman.mac"), WOMAN).unwrap();
+        let model = load_loose_model(&data).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(model.script.unwrap().file_name().unwrap(), "Woman.mac");
+        assert_eq!(model.mesh.morph_targets.len(), 1);
+    }
+
+    #[test]
+    fn bare_script_finds_models_subdirectory() {
+        if std::env::var_os("UNREALIZER_BARE_SCRIPT_TEST").is_some() {
+            for name in ["Woman.mac", "./Woman.mac"] {
+                assert_eq!(
+                    load_loose_model(Path::new(name)).unwrap().mesh.name,
+                    "Woman"
+                );
+            }
+            return;
+        }
+        let dir = test_dir("bare");
+        loose_pair(&dir.join("Models"));
+        std::fs::write(dir.join("Woman.mac"), WOMAN).unwrap();
+        assert_eq!(
+            load_loose_model(&dir.join("Woman.mac")).unwrap().mesh.name,
+            "Woman"
+        );
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&dir)
+            .env("UNREALIZER_BARE_SCRIPT_TEST", "1")
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(run.status.success(), "{run:?}");
+    }
+
+    #[test]
+    fn last_skin_assignment_wins() {
+        let dir = test_dir("reskin");
+        let (data, _) = loose_pair(&dir);
+        let script = format!("{WOMAN}MESHMAP SETTEXTURE MESHMAP=PWoman NUM=5 TEXTURE=JWoman2");
+        std::fs::write(dir.join("Woman.mac"), script).unwrap();
+        for i in [1, 2] {
+            std::fs::write(
+                dir.join(format!("JWOMAN{i}.PCX")),
+                pcx(1, 1, &[1], Some([0; 768])),
+            )
+            .unwrap();
+        }
+        let model = load_loose_model(&data).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(model.slot_textures[0].as_ref().unwrap().name, "JWoman2");
+    }
+
+    #[test]
+    fn suffix_pairs_take_priority_over_legacy_prefixes() {
+        let dir = test_dir("pair");
+        for stem in ["DataBot", "AnivBot"] {
+            let d = dir.join(format!("{stem}_d.3d"));
+            let a = dir.join(format!("{stem}_a.3d"));
+            std::fs::write(&d, []).unwrap();
+            std::fs::write(&a, []).unwrap();
+            assert_eq!(animation_path(&d).as_ref(), Some(&a));
+            for path in [&d, &a] {
+                assert_eq!(pair_paths(path).unwrap(), (d.clone(), Some(a.clone())));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pairs_1995_dev_names_and_finds_their_script() {
+        let dir = test_dir("loose");
+        loose_pair(&dir);
         let mut pal = [0u8; 768];
         pal[3..6].copy_from_slice(&[200, 100, 50]);
         std::fs::write(dir.join("JWOMAN1.PCX"), pcx(2, 2, &[1, 1, 1, 1], Some(pal))).unwrap();
@@ -1195,6 +1439,7 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
 
         // No script imports this one: the PCX named like it is its skin.
         std::fs::write(models.join("warlor_d.3d"), &data).unwrap();
+        std::fs::write(models.join("warlor_a.3d"), &anim).unwrap();
         std::fs::write(
             models.join("Warlord.pcx"),
             pcx(2, 2, &[1, 1, 1, 1], Some(pal)),

@@ -245,7 +245,7 @@ fn build_sequence(
         let Some(track) = motion.anim_tracks.get(j) else {
             continue;
         };
-        let Some(bone) = skeleton.bone_index(&ref_bone.name) else {
+        let Some(bone) = super::animation_bone(skeleton, &ref_bone.name) else {
             continue;
         };
 
@@ -374,6 +374,12 @@ mod tests {
         assert_eq!(out.tracks.len(), 1);
         assert_eq!(out.tracks[0].times, vec![0.0, 0.1]);
         assert_eq!(out.tracks[0].rotations.len(), 2);
+        let upper = RawNamedBone {
+            name: "ROOT".into(),
+            _flags: 0,
+            _parent: -1,
+        };
+        assert_eq!(build_sequence(&seq, &motion, &[upper], &skeleton), out);
     }
 
     #[test]

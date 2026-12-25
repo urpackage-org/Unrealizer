@@ -134,6 +134,7 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
             });
         }
         for f in &base.faces {
+            f.check_wedges(corners.len())?;
             let [a, b, c] = f.i_wedge.map(u32::from);
             faces.push(([b, a, c], f.material_index as usize));
         }
@@ -147,19 +148,18 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
             })
             .collect();
     } else {
-        // Plain `Mesh`: one wedge per triangle corner, one slot per texture
-        // index with the OR of its triangles' flags (UEViewer upgrade path).
-        let mut slot_of_texture: HashMap<i32, usize> = HashMap::new();
+        // Triangles sharing a skin can have different rendering flags.
+        let mut slots = HashMap::new();
         for t in &base.tris {
-            let slot = *slot_of_texture.entry(t.texture_index).or_insert_with(|| {
+            let key = (t.texture_index, t.poly_flags);
+            let slot = *slots.entry(key).or_insert_with(|| {
                 materials.push(IrMeshMaterial {
-                    poly_flags: 0,
+                    poly_flags: t.poly_flags,
                     texture_ref: texture_ref(base, t.texture_index),
                     skin_index: t.texture_index,
                 });
                 materials.len() - 1
             });
-            materials[slot].poly_flags |= t.poly_flags;
             let first = corners.len() as u32;
             for k in 0..3 {
                 corners.push(Corner {
@@ -235,6 +235,12 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
             index_count: run.len() as u32,
         });
         mesh.indices.extend(run);
+    }
+    if !faces.is_empty() && mesh.indices.is_empty() {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("{name}: no face has a valid material slot"),
+        });
     }
     mesh.materials = materials;
 
@@ -335,7 +341,80 @@ fn smooth_normals(
 
 #[cfg(test)]
 mod tests {
+    use super::super::mesh::{RawFace, RawMaterial, RawTri, RawWedge};
     use super::*;
+
+    fn triangle() -> MeshBase {
+        MeshBase {
+            verts: vec![0, 1, 1 << 11],
+            frame_verts: 3,
+            anim_frames: 1,
+            anim_seqs: vec![],
+            mesh_scale: [1.0; 3],
+            mesh_origin: [0.0; 3],
+            rot_origin: [0; 3],
+            textures: vec![5],
+            special_verts: 0,
+            tris: vec![],
+            faces: vec![RawFace {
+                i_wedge: [0, 1, 2],
+                material_index: 0,
+            }],
+            wedges: (0..3)
+                .map(|i_vertex| RawWedge {
+                    i_vertex,
+                    u: 0,
+                    v: 0,
+                })
+                .collect(),
+            materials: vec![RawMaterial {
+                texture_index: 0,
+                poly_flags: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn lod_faces_must_use_existing_wedges() {
+        let mut base = triangle();
+        base.faces[0].i_wedge[2] = 3;
+        assert!(build_mesh("Bad", &base, true).is_err());
+    }
+
+    #[test]
+    fn lod_faces_need_at_least_one_usable_material() {
+        let mut base = triangle();
+        base.faces.push(RawFace {
+            i_wedge: [0, 1, 2],
+            material_index: 1,
+        });
+        assert_eq!(build_mesh("Mixed", &base, true).unwrap().indices, [1, 0, 2]);
+        base.materials.clear();
+        assert!(build_mesh("NoSlots", &base, true).is_err());
+    }
+
+    #[test]
+    fn plain_faces_keep_separate_flags_on_one_skin() {
+        let mut base = triangle();
+        for poly_flags in [0, 4, 0] {
+            base.tris.push(RawTri {
+                i_vertex: [0, 1, 2],
+                uv: [[0; 2]; 3],
+                poly_flags,
+                texture_index: 0,
+            });
+        }
+        let mesh = build_mesh("Mixed", &base, false).unwrap();
+        assert_eq!(mesh.sections.len(), 2);
+        assert_eq!(mesh.sections[0].index_count, 6);
+        assert_eq!(mesh.sections[1].index_count, 3);
+        assert_eq!(mesh.materials[0].poly_flags, 0);
+        assert_eq!(mesh.materials[1].poly_flags, 4);
+        assert!(mesh
+            .materials
+            .iter()
+            .all(|m| m.skin_index == 0 && m.texture_ref == 5));
+    }
 
     #[test]
     fn an_empty_texture_slot_falls_back_to_slot_zero() {

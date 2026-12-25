@@ -35,7 +35,7 @@ pub(super) use crate::assets::common::{
 
 use crate::assets::common::export_class_name;
 use crate::error::{ParseError, Result};
-use crate::ir::IrCharacter;
+use crate::ir::{IrBoneTrack, IrCharacter, IrSkeleton};
 use crate::package::{ExportEntry, Package};
 
 /// Find the first export whose class name matches (exact, case-insensitive).
@@ -51,6 +51,19 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
 
 fn is_anim_class(class: &str) -> bool {
     class.eq_ignore_ascii_case("MeshAnimation") || class.eq_ignore_ascii_case("Animation")
+}
+
+// Separate packages can spell the same FName differently.
+fn animation_bone(skeleton: &IrSkeleton, name: &str) -> Option<usize> {
+    skeleton.bone_index(name).or_else(|| {
+        let mut matches = skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, bone)| bone.name.eq_ignore_ascii_case(name));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    })
 }
 
 /// Returns `true` if `pkg` contains a matching UE1 `SkeletalMesh` export
@@ -142,7 +155,11 @@ pub fn read_character_named(
         {
             if let Ok(seqs) = anim::parse_animations(pkg, anim_export, data, &character.skeleton) {
                 // `parse_animations` keeps only tracks whose bone name exists in `character.skeleton`.
-                let max_tracks = seqs.iter().map(|s| s.tracks.len()).max().unwrap_or(0);
+                let max_tracks = seqs
+                    .iter()
+                    .map(|s| tracked_bones(&s.tracks))
+                    .max()
+                    .unwrap_or(0);
                 // A set made for another body moves the bones it shares and
                 // leaves the rest behind: take only one that drives every bone.
                 if covers_skeleton(max_tracks, character.skeleton.bone_count())
@@ -160,6 +177,14 @@ pub fn read_character_named(
     Ok(character)
 }
 
+fn tracked_bones(tracks: &[IrBoneTrack]) -> usize {
+    tracks
+        .iter()
+        .map(|t| t.bone)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
 /// True when a borrowed animation set has a track for every bone of a
 /// non-empty skeleton.
 fn covers_skeleton(tracks: usize, bones: usize) -> bool {
@@ -169,6 +194,15 @@ fn covers_skeleton(tracks: usize, bones: usize) -> bool {
 /// Read just the skeletal mesh (for standalone mesh export).
 pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
     let export = find_export(pkg, "SkeletalMesh")?;
+    read_skeletal_mesh_export(pkg, export, data)
+}
+
+/// Read the selected UE1 `SkeletalMesh` export.
+pub fn read_skeletal_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<crate::ir::IrSkeletalMesh> {
     let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data)?;
     Ok(mesh)
 }
@@ -183,6 +217,14 @@ mod tests {
         // 87 of 89 bone names match: another body's set.
         assert!(!covers_skeleton(87, 89));
         assert!(!covers_skeleton(0, 0));
+    }
+
+    #[test]
+    fn duplicate_tracks_do_not_cover_missing_bones() {
+        let covers =
+            |indices: [usize; 3]| covers_skeleton(tracked_bones(&indices.map(IrBoneTrack::new)), 3);
+        assert!(!covers([0, 1, 1]));
+        assert!(covers([0, 1, 2]));
     }
 
     #[test]

@@ -32,6 +32,21 @@ pub(super) struct RawFace {
     pub material_index: u16,
 }
 
+impl RawFace {
+    pub(super) fn check_wedges(&self, len: usize) -> Result<()> {
+        for index in self.i_wedge {
+            if usize::from(index) >= len {
+                return Err(ParseError::IndexOutOfRange {
+                    offset: 0,
+                    index: i64::from(index),
+                    len,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `FMeshMaterial`: poly flags + texture index.
 pub(super) struct RawMaterial {
     pub poly_flags: u32,
@@ -131,7 +146,7 @@ pub(super) fn parse_skeletal_mesh(
         &influences,
         &materials,
         &textures,
-    );
+    )?;
     // UT99 shares its package header with PC. Look for PS2 disc markers
     // beside the package or one directory above it.
     if pkg.source_dir.as_deref().is_some_and(|dir| {
@@ -164,7 +179,7 @@ fn assemble_skeletal_mesh(
     influences: &[Vec<(usize, f32)>],
     materials: &[RawMaterial],
     textures: &[i32],
-) -> IrSkeletalMesh {
+) -> Result<IrSkeletalMesh> {
     let mut mesh = IrSkeletalMesh::new(name.to_string());
     mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = skeleton;
@@ -186,6 +201,7 @@ fn assemble_skeletal_mesh(
     let mut by_material: HashMap<u16, Vec<u32>> = HashMap::new();
     let mut order: Vec<u16> = Vec::new();
     for face in faces {
+        face.check_wedges(wedge_uvs.len())?;
         let slot = by_material.entry(face.material_index).or_insert_with(|| {
             order.push(face.material_index);
             Vec::new()
@@ -217,7 +233,7 @@ fn assemble_skeletal_mesh(
         })
         .collect();
 
-    mesh
+    Ok(mesh)
 }
 
 /// Early-UE2 `USkeletalMesh` Version `<= 1` (`UpgradeMesh()`): omits `ULodMesh::Version`
@@ -313,7 +329,7 @@ fn parse_early_ue2_skeletal_mesh(
         &influences,
         &materials,
         &textures,
-    );
+    )?;
     Ok((mesh, animation_ref))
 }
 
@@ -1527,7 +1543,7 @@ mod tests {
             p
         };
 
-        let build_mesh_bytes = |ver: i32| {
+        let build_mesh_bytes = |ver: i32, last_wedge: u16| {
             let mut buf = Vec::new();
             buf.push(0); // None prop
             buf.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere (v > 61 = 16B)
@@ -1542,7 +1558,7 @@ mod tests {
             buf.push(0); // CollapsePointThus
             buf.push(0); // FaceLevel
             buf.extend(pack_compact_idx(1)); // 1 Face
-            for w in [0u16, 1, 2, 0] {
+            for w in [0u16, 1, last_wedge, 0] {
                 buf.extend_from_slice(&w.to_le_bytes());
             }
             buf.push(0); // CollapseWedgeThus
@@ -1603,7 +1619,7 @@ mod tests {
 
         for (ver, lic) in [(83, 763), (94, 14)] {
             let pkg = build_pkg(ver, lic);
-            let bytes = build_mesh_bytes(ver);
+            let bytes = build_mesh_bytes(ver, 2);
             let exp = ExportEntry {
                 class: crate::package::ObjectRef::Null,
                 super_field: crate::package::ObjectRef::Null,
@@ -1622,6 +1638,16 @@ mod tests {
             assert_eq!(mesh.vertices[0].influences[0].bone, 0);
             assert!((mesh.vertices[0].influences[0].weight - 1.0).abs() < 1e-5);
             assert_eq!(mesh.indices, vec![1, 0, 2]);
+            let selected = super::super::read_skeletal_mesh_export(&pkg, &exp, &bytes).unwrap();
+            assert_eq!(selected, mesh);
+            assert!(matches!(
+                parse_skeletal_mesh(&pkg, &exp, &build_mesh_bytes(ver, 3)),
+                Err(ParseError::IndexOutOfRange {
+                    index: 3,
+                    len: 3,
+                    ..
+                })
+            ));
         }
     }
 }

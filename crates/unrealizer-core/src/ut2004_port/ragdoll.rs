@@ -23,6 +23,13 @@ pub struct Ragdoll {
     pub bones: Vec<String>,
 }
 
+impl Ragdoll {
+    /// Whether an earlier build of package `pkg` wrote this ragdoll.
+    pub(super) fn is_own_of(&self, pkg: &str) -> bool {
+        self.name.eq_ignore_ascii_case(pkg) && self.file.eq_ignore_ascii_case(&format!("{pkg}.ka"))
+    }
+}
+
 /// Every ragdoll asset in the `.ka` text.
 pub fn parse_ka(text: &str) -> Vec<Ragdoll> {
     let mut out = Vec::new();

@@ -65,3 +65,10 @@ pub use verify::{
     verify_skeletal_mesh_materials, CheckItem, CheckStatus, ImportAudit, MaterialRoutingAudit,
     PortVerifyReport, VerifyThresholds,
 };
+
+#[cfg(test)]
+fn test_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ut2004-{label}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}

@@ -80,6 +80,11 @@ impl Elem {
 /// Parse `.ka` XML (the subset Karma writes: no comments inside assets, no
 /// `>` inside attribute values).
 pub fn parse(text: &str) -> Vec<Elem> {
+    parse_xml(text, false).unwrap_or_default()
+}
+
+// When replacing an existing pack, don't recover from truncated XML.
+fn parse_xml(text: &str, strict: bool) -> Option<Vec<Elem>> {
     let mut stack: Vec<Elem> = vec![Elem::new("#root", &[])];
     let mut rest = text;
     while let Some(lt) = rest.find('<') {
@@ -100,6 +105,8 @@ pub fn parse(text: &str) -> Vec<Elem> {
             if stack.len() > 1 && stack.last().is_some_and(|e| e.tag == name.trim()) {
                 let e = stack.pop().unwrap();
                 stack.last_mut().unwrap().children.push(e);
+            } else if strict {
+                return None;
             }
             continue;
         }
@@ -115,17 +122,23 @@ pub fn parse(text: &str) -> Vec<Elem> {
             e.attrs.push((key, after[..end].to_string()));
             a = &after[end + 1..];
         }
+        if strict && (!a.trim().is_empty() || stack.len() > 64) {
+            return None;
+        }
         if self_closing {
             stack.last_mut().unwrap().children.push(e);
         } else {
             stack.push(e);
         }
     }
+    if strict && (stack.len() != 1 || !rest.trim().is_empty() || !stack[0].text.is_empty()) {
+        return None;
+    }
     while stack.len() > 1 {
         let e = stack.pop().unwrap();
         stack.last_mut().unwrap().children.push(e);
     }
-    stack.pop().map(|r| r.children).unwrap_or_default()
+    stack.pop().map(|r| r.children)
 }
 
 fn write_elem(out: &mut String, e: &Elem, depth: usize) {
@@ -154,6 +167,37 @@ pub fn write_file(assets: &[Elem]) -> String {
     }
     out.push_str("</KARMA>\r\n");
     out
+}
+
+/// Replace one asset, preserving the rest of an existing Karma pack.
+pub fn merge_pack(path: &std::path::Path, replacement: &Elem) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("cannot safely merge {}", path.display()),
+        )
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut assets = parse_xml(text.trim_start_matches('\u{feff}'), true).ok_or_else(invalid)?;
+    if assets.len() == 1 && assets[0].tag == "KARMA" {
+        assets = assets.pop().unwrap().children;
+    }
+    if (!text.is_empty() && assets.is_empty())
+        || assets
+            .iter()
+            .any(|a| a.tag != "ASSET" || a.attr("id").is_none_or(str::is_empty))
+    {
+        return Err(invalid());
+    }
+    let name = replacement.attr("id").ok_or_else(invalid)?;
+    assets.retain(|a| !a.attr("id").unwrap().eq_ignore_ascii_case(name));
+    assets.push(replacement.clone());
+    Ok(write_file(&assets))
 }
 
 /// The asset `id` in a parsed `.ka`.
@@ -590,13 +634,28 @@ pub fn from_golem_ragdoll(
     bones: &[PskBone],
     length_ratio: Option<f64>,
 ) -> Result<Elem, String> {
+    named_golem_ragdoll(raw, skeleton, bones, length_ratio, None)
+}
+
+pub(super) fn named_golem_ragdoll(
+    raw: &[u8],
+    skeleton: Option<&[GolemBindBone]>,
+    bones: &[PskBone],
+    length_ratio: Option<f64>,
+    name: Option<&str>,
+) -> Result<Elem, String> {
     use crate::assets::golem::GolemFile;
     let file = GolemFile::parse(raw).map_err(|e| e.to_string())?;
     let obj = file
         .objects
         .iter()
-        .find(|o| o.class_name == "GemRagdoll")
-        .ok_or("no GemRagdoll object")?;
+        .find(|o| {
+            o.class_name == "GemRagdoll" && name.is_none_or(|n| o.name.eq_ignore_ascii_case(n))
+        })
+        .ok_or_else(|| match name {
+            Some(n) => format!("no GemRagdoll object {n}"),
+            None => "no GemRagdoll object".into(),
+        })?;
     let d = file.data(obj);
     let solids = file.prop_u32(obj, "SolidCount").unwrap_or(0) as usize;
     let joints = file.prop_u32(obj, "JointCount").unwrap_or(0) as usize;
@@ -604,13 +663,17 @@ pub fn from_golem_ragdoll(
         return Err("GemRagdoll data is shorter than its solids and joints".into());
     }
     let (solid_data, rest) = d.split_at(solids * 128);
-    golem_ragdoll_asset(
+    let mut asset = golem_ragdoll_asset(
         solid_data,
         &rest[..joints * 160],
         skeleton,
         bones,
         length_ratio,
-    )
+    )?;
+    if name.is_some() {
+        asset.set_attr("id", &obj.name);
+    }
+    Ok(asset)
 }
 
 fn golem_ragdoll_asset(
@@ -624,7 +687,7 @@ fn golem_ragdoll_asset(
     let word = |b: &[u8], k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
     let flt =
         |b: &[u8], k: usize| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) as f64;
-    let sk = Skel::new(bones);
+    let sk = Skel::checked(bones)?;
     // Skaarj solids have gaps in their IDs. Use the same lookup for
     // tree traversal and joint export.
     let by_id: HashMap<u32, usize> = d
@@ -656,7 +719,6 @@ fn golem_ragdoll_asset(
         return Err("the ragdoll's body parts match no bones of this skeleton".into());
     }
     let maps = golem_axes(skeleton, &sk);
-    let mirror = maps.first().is_some_and(|m| det(*m) < 0.0);
     let qrot = |q: [f64; 4], v: [f64; 3]| mv(qmat(q), v);
     let k = ME_SCALE
         * length_ratio
@@ -697,7 +759,11 @@ fn golem_ragdoll_asset(
         );
         let name = bones[bone].name.to_ascii_lowercase();
         // A mirror map turns the frame left-handed: flip one axis back.
-        let ay = if mirror { scl(ay, -1.0) } else { ay };
+        let ay = if det(maps[bone]) < 0.0 {
+            scl(ay, -1.0)
+        } else {
+            ay
+        };
         // The (x, z, y) map is a mirror: flip one axis to stay right-handed.
         let tm = |rows: [[f64; 3]; 3]| {
             let mut v = Vec::new();
@@ -931,7 +997,7 @@ fn golem_ragdoll_asset(
         if word(r, 0) == 3 {
             // A mirror map reverses rotation senses, which cancels Golem's
             // own (left-handed) hinge sense; a proper rotation keeps it.
-            let (lo, hi) = if mirror {
+            let (lo, hi) = if det(maps[cb]) < 0.0 {
                 (flt(r, 13), flt(r, 14))
             } else {
                 (-flt(r, 14), -flt(r, 13))
@@ -987,6 +1053,9 @@ pub fn psk_bones(bytes: &[u8]) -> Vec<PskBone> {
         let (size, count) = (rd(i + 24).max(0) as usize, rd(i + 28).max(0) as usize);
         i += 32;
         if id.starts_with("REFSKELT") {
+            if size < 120 {
+                break;
+            }
             for k in 0..count {
                 let o = i + k * size;
                 if o + 120 > bytes.len() {
@@ -1101,6 +1170,18 @@ struct Skel {
 }
 
 impl Skel {
+    fn checked(bones: &[PskBone]) -> Result<Self, String> {
+        for (i, bone) in bones.iter().enumerate().skip(1) {
+            if bone.parent >= i {
+                return Err(format!(
+                    "invalid PSK parent {} for bone {i} ({})",
+                    bone.parent, bone.name
+                ));
+            }
+        }
+        Ok(Self::new(bones))
+    }
+
     fn new(bones: &[PskBone]) -> Self {
         let n = bones.len();
         let mut s = Skel {
@@ -1174,7 +1255,7 @@ pub struct Fitted {
 
 /// Fit `req.source` onto the port skeleton `bones` and add `req.chains`.
 pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
-    let sk = Skel::new(bones);
+    let sk = Skel::checked(bones)?;
     let ka_per_uu = ME_SCALE * req.mesh_scale;
     let src = req.source.ok_or("no source ragdoll")?;
     let mut notes = Vec::new();
@@ -1232,14 +1313,19 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
         return Err("no source ragdoll part matches a port bone".into());
     }
 
-    // Size: port bone offsets against the source joints' POS2.
+    // Compare bone origins, allowing for joints offset from the child origin.
     let mut ratios: Vec<f64> = src
         .children
         .iter()
         .filter(|j| j.tag == "JOINT")
         .filter_map(|j| {
             let (c, p) = (sk.get(j.attr("part1")?)?, sk.get(j.attr("part2")?)?);
-            let src_len = len(j.child("POS2")?.nums().try_into().ok()?);
+            let pos1 = j
+                .child("POS1")
+                .and_then(|e| e.nums().try_into().ok())
+                .unwrap_or([0.; 3]);
+            let pos2 = j.child("POS2")?.nums().try_into().ok()?;
+            let src_len = len(sub(pos2, mv(sk.rel(c, p), pos1)));
             let port_len = len(sk.offset(c, p)) * ka_per_uu;
             (src_len > 1e-4 && port_len > 1e-6).then_some(port_len / src_len)
         })
@@ -1641,7 +1727,24 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
     let mut in_ragdoll: HashSet<usize> = part_ids.iter().filter_map(|id| sk.get(id)).collect();
     let core: Vec<usize> = in_ragdoll.iter().copied().collect();
     let mut chain_bodies: Vec<usize> = Vec::new();
+    // Move a requested ancestor ahead of its descendants only.
+    let mut starts = Vec::new();
     for start in &req.chains {
+        let at = starts
+            .iter()
+            .position(|s: &&String| {
+                let (Some(mut b), Some(a)) = (sk.get(s), sk.get(start)) else {
+                    return false;
+                };
+                while b > a {
+                    b = sk.parent[b];
+                }
+                b == a
+            })
+            .unwrap_or(starts.len());
+        starts.insert(at, start);
+    }
+    for start in starts {
         let Some(mut b) = sk.get(start) else {
             notes.push(format!(
                 "ragdoll: chain bone {start} not on the port skeleton"
@@ -1660,11 +1763,19 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
             continue;
         }
         let mut names = Vec::new();
-        loop {
+        while !in_ragdoll.contains(&b) {
             let kids: Vec<usize> = (0..sk.names.len())
                 .filter(|&k| k != b && sk.parent[k] == b)
                 .collect();
-            add_chain_body(&mut asset, &sk, b, anc, kids.first().copied(), ka_per_uu);
+            add_chain_body(
+                &mut asset,
+                &sk,
+                b,
+                anc,
+                kids.first().copied(),
+                ka_per_uu,
+                true,
+            );
             in_ragdoll.insert(b);
             chain_bodies.push(b);
             chain_parts += 1;
@@ -1759,13 +1870,13 @@ pub fn auto_ragdoll(bones: &[PskBone], name: &str, mesh_scale: f64) -> Result<Fi
     if n < 3 {
         return Err("too few bones".into());
     }
-    let sk = Skel::new(bones);
+    let sk = Skel::checked(bones)?;
     let k = ME_SCALE * mesh_scale;
     let skip = |nm: &str| {
         let l = nm.to_ascii_lowercase();
         [
             "nub", "end", "dummy", "finger", "thumb", "toe", "eye", "brow", "jaw", "chin", "lip",
-            "point", "weapon", "attach", "probe", "belt", "socket", "twist", "helper",
+            "point", "weapon", "ut_", "attach", "probe", "belt", "socket", "twist", "helper",
         ]
         .iter()
         .any(|s| l.contains(s))
@@ -1819,8 +1930,17 @@ pub fn auto_ragdoll(bones: &[PskBone], name: &str, mesh_scale: f64) -> Result<Fi
             ("length_scale", "1"),
         ],
     );
+    let mut bridges = BTreeSet::new();
     for &b in &parts {
-        let p = kept_parent(b).unwrap_or(root);
+        if let Some(p) = kept_parent(b) {
+            let mut a = sk.parent[b];
+            while a != p && bridges.insert(a) {
+                a = sk.parent[a];
+            }
+        }
+    }
+    for b in (0..n).filter(|b| keep[*b] || bridges.contains(b)) {
+        let p = kept_parent(b).map_or(root, |_| sk.parent[b]);
         add_chain_body(
             &mut asset,
             &sk,
@@ -1828,6 +1948,7 @@ pub fn auto_ragdoll(bones: &[PskBone], name: &str, mesh_scale: f64) -> Result<Fi
             if b == root { b } else { p },
             child_of[b],
             k,
+            keep[b],
         );
     }
     // The first body is the root: no parent, no joint.
@@ -1863,7 +1984,7 @@ pub fn auto_ragdoll(bones: &[PskBone], name: &str, mesh_scale: f64) -> Result<Fi
             "ragdoll: built from the skeleton ({} capsules, cone joints)",
             parts.len()
         )],
-        parts: parts.len(),
+        parts: parts.len() + bridges.len(),
         chain_parts: 0,
         asset,
     })
@@ -1876,14 +1997,20 @@ fn add_chain_body(
     parent: usize,
     child: Option<usize>,
     k: f64,
+    collision: bool,
 ) {
     let name = sk.names[b].to_ascii_lowercase();
     let seg = match child {
         Some(c) => sk.local_t[c],
         None => scl(mv(tr(sk.local_r[b]), sk.local_t[b]), 0.8),
     };
-    let l = len(seg).max(1e-3);
-    let u = scl(seg, 1.0 / l);
+    let length = len(seg);
+    let l = length.max(1e-3);
+    let u = if length == 0.0 {
+        [0.0, 0.0, 1.0]
+    } else {
+        scl(seg, 1.0 / l)
+    };
     let any = if u[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
     } else {
@@ -1913,7 +2040,9 @@ fn add_chain_body(
         Elem::leaf("TM", fmt(&tm)),
     ];
     g.children.push(p);
-    asset.children.push(g);
+    if collision {
+        asset.children.push(g);
+    }
 
     let mass = 0.012;
     let i = mass * (3.0 * rk * rk + lk * lk) / 12.0;
@@ -1936,6 +2065,10 @@ fn add_chain_body(
         Elem::leaf("FAST_SPIN", "0,1,0".into()),
         Elem::leaf("USE_FAST_SPIN", "0".into()),
     ];
+    if !collision {
+        m.set_attr("type", "dynamics_only");
+        m.attrs.retain(|(key, _)| key != "geometry");
+    }
     m.children.push(d);
     asset.children.push(m);
 
@@ -2003,6 +2136,182 @@ mod tests {
             quat: [0.0, 0.0, 0.0, 1.0],
             pos,
         }
+    }
+
+    #[test]
+    fn pack_merge_keeps_other_assets() {
+        let dir = super::super::test_dir("merge");
+        let path = dir.join("Hero.ka");
+        let guest = find_asset(&parse(KA), "Src").unwrap().clone();
+        let hero = Elem::new("ASSET", &[("id", "Hero")]);
+        let single = write_file(std::slice::from_ref(&guest));
+        std::fs::write(&path, &single).unwrap();
+        assert_eq!(merge_pack(&path, &guest).unwrap(), single);
+        std::fs::write(
+            &path,
+            write_file(&[Elem::new("ASSET", &[("id", "hero")]), guest.clone()]),
+        )
+        .unwrap();
+        let merged = parse(&merge_pack(&path, &hero).unwrap());
+        assert_eq!(merged[0].children, [guest, hero]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pack_merge_accepts_unwrapped_assets_and_refuses_bad_input() {
+        let dir = super::super::test_dir("unwrapped");
+        let path = dir.join("Pack.ka");
+        let hero = Elem::new("ASSET", &[("id", "Hero")]);
+        assert_eq!(
+            merge_pack(&path, &hero).unwrap(),
+            write_file(std::slice::from_ref(&hero))
+        );
+        std::fs::write(&path, r#"<ASSET id="Keep"></ASSET>"#).unwrap();
+        let merged = parse(&merge_pack(&path, &hero).unwrap());
+        assert!(find_asset(&merged, "Keep").is_some() && find_asset(&merged, "Hero").is_some());
+        for bad in ["not a pack", "<KARMA/>", r#"<ASSET id="Keep">"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(merge_pack(&path, &hero).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pack_read_errors_are_not_empty_packs() {
+        let dir = super::super::test_dir("read-error");
+        assert!(merge_pack(&dir, &Elem::new("ASSET", &[("id", "Hero")])).is_err());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn undersized_psk_records_do_not_repeat() {
+        let mut raw = [0u8; 152];
+        raw[..8].copy_from_slice(b"REFSKELT");
+        raw[28] = 3;
+        for size in [0, 119] {
+            raw[24] = size;
+            assert!(psk_bones(&raw).is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_psk_parents_fail_before_fitting() {
+        let doc = parse(KA);
+        let req = FitRequest {
+            source: find_asset(&doc, "Src"),
+            ..Default::default()
+        };
+        for parent in [99, 2] {
+            let bones = [
+                bone("Root", 0, [0.; 3]),
+                bone("Leg", parent, [10.; 3]),
+                bone("Hips", 1, [10.; 3]),
+            ];
+            assert!(fit(&bones, &req).unwrap_err().contains("parent"));
+            assert!(auto_ragdoll(&bones, "Hero", 1.)
+                .unwrap_err()
+                .contains("parent"));
+        }
+    }
+
+    #[test]
+    fn joint_anchor_offset_does_not_shrink_shapes() {
+        let doc = parse(
+            &KA.replace("<POS1>0,", "<POS1>0.1,")
+                .replace("<POS2>0.4,", "<POS2>0.5,"),
+        );
+        let bones = [bone("Hips", 0, [0.; 3]), bone("Leg", 0, [20., 0., 0.])];
+        let req = FitRequest {
+            source: find_asset(&doc, "Src"),
+            mesh_scale: 1.,
+            ..Default::default()
+        };
+        let out = fit(&bones, &req).unwrap();
+        let joint = out.asset.child("JOINT").unwrap();
+        assert_eq!(joint.child("POS1").unwrap().nums()[0], 0.1);
+        assert_eq!(joint.child("POS2").unwrap().nums()[0], 0.5);
+        assert_eq!(
+            out.asset.child("GEOMETRY").unwrap().children[0]
+                .child("RADIUS")
+                .unwrap()
+                .nums()[0],
+            0.1
+        );
+    }
+
+    #[test]
+    fn zero_length_chain_has_finite_axes() {
+        let doc = parse(KA);
+        let bones = [bone("Hips", 0, [0.; 3]), bone("Tail", 0, [0.; 3])];
+        let req = FitRequest {
+            source: find_asset(&doc, "Src"),
+            mesh_scale: 1.,
+            chains: vec!["Tail".into()],
+            ..Default::default()
+        };
+        let out = fit(&bones, &req).unwrap();
+        assert_eq!(out.chain_parts, 1);
+        assert!(!write_file(&[out.asset]).contains("NaN"));
+    }
+
+    #[test]
+    fn overlapping_chains_follow_the_skeleton_once() {
+        let doc = parse(KA);
+        let bones = [
+            bone("Hips", 0, [0.; 3]),
+            bone("Tail1", 0, [1.; 3]),
+            bone("Tail2", 1, [1.; 3]),
+        ];
+        for order in [["Tail1", "Tail2"], ["Tail2", "Tail1"]] {
+            let req = FitRequest {
+                source: find_asset(&doc, "Src"),
+                mesh_scale: 1.,
+                chains: order.map(String::from).to_vec(),
+                ..Default::default()
+            };
+            let out = fit(&bones, &req).unwrap();
+            assert_eq!(out.chain_parts, 2);
+            let part = out
+                .asset
+                .children
+                .iter()
+                .find(|e| e.tag == "PART" && e.attr("id") == Some("tail2"))
+                .unwrap();
+            assert_eq!(part.attr("parent"), Some("tail1"));
+            assert!(!out
+                .asset
+                .children
+                .iter()
+                .any(|e| e.tag == "NO_COLLISION" && e.attr("part1") == e.attr("part2")));
+        }
+    }
+
+    #[test]
+    fn automatic_ragdoll_bridges_helpers_without_collision() {
+        let bones = [
+            bone("Root", 0, [0.; 3]),
+            bone("Spine", 0, [20.; 3]),
+            bone("Helper", 1, [20.; 3]),
+            bone("Head", 2, [20.; 3]),
+        ];
+        let out = auto_ragdoll(&bones, "Hero", 1.).unwrap();
+        let item = |tag: &str, id: &str| {
+            out.asset
+                .children
+                .iter()
+                .find(|e| e.tag == tag && e.attr("id") == Some(id))
+        };
+        assert_eq!(item("PART", "head").unwrap().attr("parent"), Some("helper"));
+        assert_eq!(
+            item("JOINT", "helper").unwrap().attr("part2"),
+            Some("spine")
+        );
+        assert_eq!(
+            item("MODEL", "helper").unwrap().attr("type"),
+            Some("dynamics_only")
+        );
+        assert!(item("GEOMETRY", "helper").is_none());
     }
 
     #[test]
@@ -2174,6 +2483,96 @@ mod tests {
         }
         let asset = golem_ragdoll_asset(&solids, &joints, skeleton, &bones, length_ratio).unwrap();
         (bones, asset)
+    }
+
+    fn golem_spine() -> (Vec<PskBone>, Vec<u8>, Vec<u8>) {
+        let mut bones = vec![];
+        let mut solids = vec![];
+        let mut joints = vec![];
+        for (i, name) in [
+            "Bip01",
+            "Bip01 Pelvis",
+            "Bip01 Spine",
+            "Bip01 Spine1",
+            "Bip01 Spine2",
+            "Bip01 Neck",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut pos = [0.; 3];
+            pos[i % 3] = 10.;
+            bones.push(bone(name, i.saturating_sub(1), pos));
+            let mut solid = [0u32; 32];
+            solid[0] = 1;
+            solid[2] = i as u32;
+            solid[9] = 1f32.to_bits();
+            solid[13..17].fill(1f32.to_bits());
+            solids.extend(solid.into_iter().flat_map(u32::to_le_bytes));
+            if i > 0 {
+                let mut joint = [0u32; 40];
+                joint[0] = 3;
+                joint[9] = 1f32.to_bits();
+                joint[14] = 90f32.to_bits();
+                joint[27] = i as u32;
+                joint[28] = i as u32 - 1;
+                joints.extend(joint.into_iter().flat_map(u32::to_le_bytes));
+            }
+        }
+        (bones, solids, joints)
+    }
+
+    #[test]
+    fn golem_uses_each_bones_handedness() {
+        let (bones, solids, joints) = golem_spine();
+        let bind: Vec<GolemBindBone> = bones
+            .iter()
+            .map(|b| {
+                let [x, y, z] = b.pos.map(|v| v as f32);
+                (
+                    b.name.clone(),
+                    b.parent as i32,
+                    [x, -y, z],
+                    [0., 0., 0., 1.],
+                )
+            })
+            .collect();
+        let asset = golem_ragdoll_asset(&solids, &joints, Some(&bind), &bones, None).unwrap();
+        let tm = asset.child("GEOMETRY").unwrap().children[0]
+            .child("TM")
+            .unwrap()
+            .nums();
+        assert_eq!(tm[5], 1.);
+        let joint = asset.child("JOINT").unwrap();
+        assert_eq!(joint.child("HIGH_LIMIT").unwrap().nums()[0], 0.);
+        assert!(
+            (joint.child("LOW_LIMIT").unwrap().nums()[0] + std::f64::consts::FRAC_PI_2).abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn golem_selects_the_named_ragdoll() {
+        let (bones, solids, joints) = golem_spine();
+        // The first object has no solids. Only the second can be fitted.
+        let names = b"GemRagdoll\0First\0Second\0SolidCount\0JointCount\0";
+        let mut words = vec![0u32; 72];
+        words[0] = u32::from_le_bytes(*b"LGEM");
+        words[3..8].copy_from_slice(&[names.len() as u32, 5, 288, 2, 128]);
+        words[12..14].copy_from_slice(&[2, 256]);
+        words[32] = 1;
+        words[48] = 2;
+        words[52] = (solids.len() + joints.len()) as u32;
+        words[53] = 288 + names.len() as u32;
+        words[56] = 2;
+        words[64..72].copy_from_slice(&[3, 6, 1, 0, 4, 5, 1, 0]);
+        let mut bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        bytes.extend_from_slice(names);
+        bytes.extend(solids);
+        bytes.extend(joints);
+        let read = |name| named_golem_ragdoll(&bytes, None, &bones, None, Some(name));
+        assert_eq!(read("second").unwrap().attr("id"), Some("Second"));
+        assert!(read("Missing").unwrap_err().contains("Missing"));
     }
 
     #[test]

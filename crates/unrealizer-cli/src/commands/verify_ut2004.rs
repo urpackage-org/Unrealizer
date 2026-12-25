@@ -31,14 +31,10 @@ pub fn run(
         let recs = parse_upl(&text);
         let stock_names = load_stock_upl_names(&ut2004_root);
         let audit = audit_upl(&recs, &stock_names);
-        let status = if !audit.menu_lock_errors.is_empty() || !audit.missing_fields.is_empty() {
-            CheckStatus::Fail
-        } else if !audit.duplicate_names.is_empty() || !audit.stock_collisions.is_empty() {
-            CheckStatus::Warn
-        } else {
-            CheckStatus::Pass
-        };
-        let summary = if audit.is_clean() {
+        let status = upl_status(&audit);
+        let summary = if recs.is_empty() {
+            "no player records found in the supplied UPL".into()
+        } else if audit.is_clean() {
             format!(
                 "{} UPL record(s), clean for retail 3369",
                 audit.record_count
@@ -86,6 +82,25 @@ pub fn run(
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn upl_status(audit: &unrealizer_core::ut2004_port::UplAudit) -> CheckStatus {
+    if audit.record_count == 0
+        || !audit.menu_lock_errors.is_empty()
+        || !audit.missing_fields.is_empty()
+    {
+        CheckStatus::Fail
+    } else if !audit.duplicate_names.is_empty() || !audit.stock_collisions.is_empty() {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    }
+}
+
+#[test]
+fn empty_explicit_upl_fails() {
+    let audit = audit_upl(&parse_upl("[Public]\n"), &HashSet::new());
+    assert_eq!(upl_status(&audit), CheckStatus::Fail);
 }
 
 fn resolve_ut2004_root(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {

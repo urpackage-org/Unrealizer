@@ -730,6 +730,7 @@ pub fn stage_precision_port_to_ut2004(
     team_search_paths: &[PathBuf],
 ) -> Result<PrecisionStageOutput> {
     let package_name = sanitize_name(package_name);
+    super::port::check_port_name(&package_name)?;
     let mut notes: Vec<String> = Vec::new();
 
     let self_upl = format!("{package_name}.upl");
@@ -844,6 +845,7 @@ pub fn stage_precision_port_to_ut2004(
     );
 
     let upl_path = PathBuf::from(format!("System/{package_name}.upl"));
+    super::port::add_extra_team_skins(&mut files, &package_name, &upl_path, &mut notes);
     update_precision_upl_and_ragdoll(
         &mut files,
         &package_name,
@@ -1074,9 +1076,8 @@ fn update_precision_upl_and_ragdoll(
     if let Some(root) = ut2004_root {
         // An earlier build of this package may be installed: leave its own
         // ragdoll out, so it is built again together with its Species guard.
-        let own = format!("{package_name}.ka");
         let mut rags = super::ragdoll::installed(root);
-        rags.retain(|r| !r.file.eq_ignore_ascii_case(&own));
+        rags.retain(|r| !r.is_own_of(package_name));
         let psk = files
             .get(&PathBuf::from(format!(
                 "{package_name}/Models/{package_name}.psk"
@@ -1135,7 +1136,8 @@ fn update_precision_upl_and_ragdoll(
                 prefer.push(c.as_str());
             }
             prefer.extend([default_rag, "Female2", "Male2"]);
-            match super::ragdoll::choose(&rags, &bones, &prefer) {
+            let chosen = super::ragdoll::choose(&rags, &bones, &prefer);
+            match chosen {
                 Some(r)
                     if current.is_none() && r.name == default_rag && default_rag != "Female2" => {}
                 Some(r) if current.as_deref() != Some(r.name.as_str()) => {
@@ -1174,6 +1176,9 @@ fn update_precision_upl_and_ragdoll(
                         notes,
                     );
                 }
+            }
+            if let Some(r) = chosen {
+                super::port::guard_installed_ragdoll(files, package_name, upl_path, r);
             }
         }
     }
@@ -3696,8 +3701,9 @@ mod tests {
         );
         assert!(upl.contains("DefaultName=\"TestDup_UE5_3\""), "{upl}");
         assert!(upl.contains("Species=TestDup.TestDupSpecies,"), "{upl}");
-        let species =
+        let own_species =
             String::from_utf8_lossy(&staged.files[Path::new("TestDup/Classes/TestDupSpecies.uc")]);
+        let species = &own_species;
         assert!(species.contains("if (!Super.Setup(P, rec))"));
         assert!(species
             .contains("if (P.RagdollOverride ~= \"TestDup\")\n        P.SkeletonMesh = None;"));
@@ -3715,13 +3721,36 @@ mod tests {
             .map(|b| b.name.clone())
             .collect();
         assert!(super::super::ragdoll::choose(&rags, &bones, &[]).is_some());
+
+        // Another package that takes this ragdoll needs the same guard.
+        let borrowed = stage_precision_port_to_ut2004(
+            output.clone(),
+            None,
+            "OtherHero",
+            Some(&tmp),
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!borrowed
+            .files
+            .contains_key(Path::new("KarmaData/OtherHero.ka")));
+        let species = String::from_utf8_lossy(
+            &borrowed.files[Path::new("OtherHero/Classes/OtherHeroSpecies.uc")],
+        );
+        assert!(
+            species.contains("P.RagdollOverride ~= \"TestDup\""),
+            "{species}"
+        );
+
         let rebuilt =
             stage_precision_port_to_ut2004(output, None, "TestDup", Some(&tmp), None, None, &[])
                 .unwrap();
         assert!(rebuilt.files.contains_key(ka));
         assert_eq!(
             rebuilt.files[Path::new("TestDup/Classes/TestDupSpecies.uc")],
-            species.as_bytes()
+            own_species.as_bytes()
         );
         assert_eq!(
             rebuilt.files[Path::new("System/TestDup.upl")],

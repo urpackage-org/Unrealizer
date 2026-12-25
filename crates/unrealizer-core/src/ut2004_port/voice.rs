@@ -23,7 +23,7 @@
 //!   `<Pkg>Species` (extends the port's stock species; only voice and sound
 //!   group change).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -154,7 +154,7 @@ fn fx_rewrite(text: &str, copied: &BTreeMap<String, String>) -> String {
     let mut i = 0;
     let mut in_str = false;
     while i < b.len() {
-        let c = b[i] as char;
+        let c = text[i..].chars().next().unwrap();
         if c == '"' {
             in_str = !in_str;
         }
@@ -176,7 +176,7 @@ fn fx_rewrite(text: &str, copied: &BTreeMap<String, String>) -> String {
             continue;
         }
         out.push(c);
-        i += 1;
+        i += c.len_utf8();
     }
     out
 }
@@ -192,13 +192,13 @@ fn fx_copy_class(src: &str, source_pkg: &str, copied: &BTreeMap<String, String>)
             let field = |k: &str| {
                 line.split_whitespace()
                     .find_map(|w| {
-                        w.strip_prefix(k)
-                            .or_else(|| w.strip_prefix(&k.to_ascii_lowercase()))
+                        let (key, value) = w.split_once('=')?;
+                        key.eq_ignore_ascii_case(k).then_some(value)
                     })
                     .map(str::to_string)
             };
-            if let Some(n) = field("NAME=") {
-                imported.push((n, field("GROUP=")));
+            if let Some(n) = field("NAME") {
+                imported.push((n, field("GROUP")));
             }
             continue;
         }
@@ -293,7 +293,13 @@ fn parse_wav(b: &[u8]) -> Option<Pcm> {
     let (mut fmt, mut data): (Option<&[u8]>, Option<&[u8]>) = (None, None);
     while i + 8 <= b.len() {
         let sz = u32::from_le_bytes(b[i + 4..i + 8].try_into().ok()?) as usize;
-        let body = &b[i + 8..(i + 8 + sz).min(b.len())];
+        let rest = &b[i + 8..];
+        let body = match rest.get(..sz) {
+            Some(body) => body,
+            // Piped ffmpeg output leaves the data length unknown.
+            None if &b[i..i + 4] != b"data" || sz == u32::MAX as usize => rest,
+            None => return None,
+        };
         match &b[i..i + 4] {
             b"fmt " => fmt = Some(body),
             b"data" => data = Some(body),
@@ -305,9 +311,18 @@ fn parse_wav(b: &[u8]) -> Option<Pcm> {
     if fmt.len() < 16 || u16::from_le_bytes([fmt[0], fmt[1]]) != 1 {
         return None;
     }
-    let channels = u16::from_le_bytes([fmt[2], fmt[3]]).max(1);
+    let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+    let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+    if channels == 0
+        || !matches!(bits, 8 | 16)
+        || !data
+            .len()
+            .is_multiple_of(channels as usize * (bits as usize / 8))
+    {
+        return None;
+    }
     let rate = u32::from_le_bytes(fmt[4..8].try_into().ok()?);
-    let samples = match u16::from_le_bytes([fmt[14], fmt[15]]) {
+    let samples = match bits {
         8 => data.iter().map(|&x| (x as f32 - 128.0) / 128.0).collect(),
         16 => data
             .as_chunks::<2>()
@@ -578,6 +593,12 @@ pub fn build_voice(
     let mut imports = String::new();
     let mut levelled = 0;
     let mut pkg_cache: HashMap<PathBuf, (crate::package::Package, Vec<u8>)> = HashMap::new();
+    let reserved: HashSet<_> = spec
+        .sounds
+        .keys()
+        .map(|n| obj_name(n).to_ascii_lowercase())
+        .collect();
+    let mut used = HashSet::new();
     for (name, s) in &spec.sounds {
         let (bytes, what) = sound_bytes(s, &mut pkg_cache)?;
         let mut pcm =
@@ -586,7 +607,18 @@ pub fn build_voice(
             level_to(&mut pcm, *t);
             levelled += 1;
         }
-        let obj = obj_name(name);
+        let mut obj = obj_name(name);
+        if !used.insert(obj.to_ascii_lowercase()) {
+            // Leave later, non-colliding source names available.
+            for suffix in 2.. {
+                let candidate = format!("{obj}_{suffix}");
+                let key = candidate.to_ascii_lowercase();
+                if !reserved.contains(&key) && used.insert(key) {
+                    obj = candidate;
+                    break;
+                }
+            }
+        }
         let group = group_for(&s.role);
         files.insert(
             PathBuf::from(format!("{pkg}/Sounds/{obj}.wav")),
@@ -796,6 +828,16 @@ pub fn build_voice(
                     .or_else(|| n.starts_with("Sound'").then(|| n.clone()))
             })
             .collect();
+        let mut loaded = HashSet::new();
+        for step in &steps {
+            if let Some((package, _)) = step.strip_prefix("Sound'").and_then(|s| s.split_once('.'))
+            {
+                if !package.eq_ignore_ascii_case(pkg) && loaded.insert(package.to_ascii_lowercase())
+                {
+                    let _ = writeln!(fx_head, "#exec OBJ LOAD FILE={package}.uax");
+                }
+            }
+        }
         if !steps.is_empty() {
             fx_vars.push_str("var Sound Footsteps;\n");
             fx_setup.push_str(
@@ -871,6 +913,102 @@ mod tests {
         assert_eq!(q.rate, 11025);
         assert_eq!(q.samples.len(), p.samples.len());
         assert!((q.samples[100] - p.samples[100]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mixed_case_imports_keep_the_source_group() {
+        for fields in [
+            "NAME=Flare GROUP=FX",
+            "Name=Flare Group=FX",
+            "name=Flare group=FX",
+        ] {
+            let src = format!("#exec TEXTURE IMPORT {fields} FILE=Flare.tga\nTexture'Flare'");
+            assert_eq!(
+                fx_copy_class(&src, "SourcePkg", &BTreeMap::new()),
+                "Texture'SourcePkg.FX.Flare'\n"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_literals_survive_fx_renames() {
+        let copied = BTreeMap::from([("flare".into(), "Hero_Flare".into())]);
+        assert_eq!(
+            fx_rewrite("Flare Label=\"José 雪 Flare\"", &copied),
+            "Hero_Flare Label=\"José 雪 Flare\""
+        );
+    }
+
+    #[test]
+    fn wav_rejects_truncated_frames_but_accepts_pipe_length() {
+        let mut wav = write_wav16(&Pcm {
+            rate: 8000,
+            channels: 2,
+            samples: vec![0.; 8],
+        });
+        assert!(parse_wav(&wav).is_some());
+        for cut in [1, 8] {
+            assert!(parse_wav(&wav[..wav.len() - cut]).is_none());
+        }
+        // A broken tag after the sound does not lose any of it.
+        let mut tagged = wav.clone();
+        tagged.extend_from_slice(b"LIST\x40\0\0\0INFO");
+        assert_eq!(parse_wav(&tagged).unwrap().samples.len(), 8);
+        wav[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_wav(&wav).is_some());
+        assert!(parse_wav(&wav[..wav.len() - 2]).is_none());
+    }
+
+    #[test]
+    fn literal_footsteps_load_their_sound_package() {
+        let spec = serde_json::from_str(
+            r#"{"voice_name":"Demo","sounds":{},"fx":{"footsteps":["Sound'ExtraSteps.Stone'"]}}"#,
+        )
+        .unwrap();
+        let b = build_voice(&spec, "Hero", "Species", false, None).unwrap();
+        let sp = String::from_utf8_lossy(&b.files[Path::new("Hero/Classes/HeroSpecies.uc")]);
+        assert!(
+            sp.find("#exec OBJ LOAD FILE=ExtraSteps.uax").unwrap()
+                < sp.find("Sound'ExtraSteps.Stone'").unwrap()
+        );
+    }
+
+    #[test]
+    fn colliding_sound_names_keep_distinct_wavs_and_references() {
+        let dir = super::super::test_dir("voice");
+        let file = dir.join("voice.wav");
+        std::fs::write(
+            &file,
+            write_wav16(&Pcm {
+                rate: 8000,
+                channels: 1,
+                samples: vec![0.; 4],
+            }),
+        )
+        .unwrap();
+        let mut spec: VoiceSpec =
+            serde_json::from_str(r#"{"voice_name":"Demo","sounds":{}}"#).unwrap();
+        for name in ["A-B", "a.b", "a_b_2"] {
+            spec.sounds.insert(
+                name.into(),
+                VoiceSound {
+                    wav: Some(file.clone()),
+                    package: None,
+                    object: None,
+                    role: "voice".into(),
+                },
+            );
+            spec.voice.push(format!("Line=@{name}"));
+        }
+        let b = build_voice(&spec, "Hero", "Species", false, None).unwrap();
+        let text = String::from_utf8_lossy(&b.files[Path::new("Hero/Classes/HeroVoice.uc")]);
+        for obj in ["A_B", "a_b_3", "a_b_2"] {
+            assert!(b
+                .files
+                .contains_key(&PathBuf::from(format!("Hero/Sounds/{obj}.wav"))));
+            assert!(text.contains(&format!("Sound'Hero.Voice.{obj}'")));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,67 @@
+name: Claude Deep Bug Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+concurrency:
+  group: claude-bug-review-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  claude-bug-audit:
+    name: Claude Code Deep Bug Audit
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft &&
+       github.actor != 'dependabot[bot]') ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Claude auth secret
+        id: auth
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Claude review: set CLAUDE_CODE_OAUTH_TOKEN (from 'claude setup-token') or ANTHROPIC_API_KEY in repo Actions secrets."
+          fi
+
+      - name: Run Claude Code Deep Bug Audit
+        if: steps.auth.outputs.configured == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          use_sticky_comment: true
+          prompt: |
+            Perform a deep-dive bug and security audit of this pull request before merge or release.
+            Start by inspecting the PR diff (`gh pr diff`). If only docs or comments changed with no Rust/Python/workflow logic changes, post a brief clean-pass comment immediately.
+            For code, shader, porting, viewer, CLI/MCP, or workflow changes, inspect touched and connected files for:
+            1. Panics (`unwrap`/`expect`/slice indexing), integer overflows, and unbounded allocations on untrusted Unreal package data.
+            2. Path traversal, symlink escape, or unsafe file writes during export/unpack/porting.
+            3. Binary format / endianness / UE1–UE5 version mismatches, skeletal/animation/UV/material regressions, and GPU/viewer state leaks.
+            4. Unsafe Rust / FFI hazards, cross-platform Windows/Linux regressions, and missing regression tests.
+
+            Post findings grouped by HIGH, MEDIUM, and LOW with exact file:line citations and concise fixes (or state 0 HIGH / 0 MEDIUM if clean). Skip praise and filler.
+          claude_args: |
+            --max-turns 30

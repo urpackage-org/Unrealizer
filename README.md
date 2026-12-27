@@ -224,7 +224,7 @@ Set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test -
 
 More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
-- **Discord:** [discord.gg/uz86aNuJX6](https://discord.gg/uz86aNuJX6) · Help and ideas live in **#unrealizer-help** and **#unrealizer-ideas**, news in **#unrealizer-news**. Bugs go to [Issues](https://github.com/urpackage-org/Unrealizer/issues).
+- **Discord:** [discord.gg/uz86aNuJX6](https://discord.gg/uz86aNuJX6) · Chat, help, ideas, and updates live in **#unrealizer**. Bugs go to [Issues](https://github.com/urpackage-org/Unrealizer/issues).
 - **ModDB:** [moddb.com/members/urpackage](https://www.moddb.com/members/urpackage)
 - **Nexus Mods:** [nexusmods.com/profile/urPackage](https://www.nexusmods.com/profile/urPackage)
 - **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)

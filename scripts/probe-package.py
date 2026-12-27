@@ -88,7 +88,6 @@ def detect(data: bytes) -> tuple[str, Cursor]:
     swapped = int.from_bytes(tag.to_bytes(4, "little"), "big")
     if swapped == TAG:
         endian = ">"
-        tag = swapped
     elif tag != TAG:
         raise SystemExit(f"bad tag 0x{tag:08X}, expected 0x{TAG:08X}")
     c = Cursor(data, endian)
@@ -238,9 +237,10 @@ def load_ue3_imports(c: Cursor, offset: int, count: int) -> list[tuple[str, str]
     c.at(offset)
     raw = []
     for _ in range(max(0, count)):
-        _pkg_i, _pkg_n = c.i32(), c.i32()
+        c.i32()  # pkg_i
+        c.i32()  # pkg_n
         cls_i, _cls_n = c.i32(), c.i32()
-        _outer = c.i32()
+        c.i32()  # outer
         obj_i, _obj_n = c.i32(), c.i32()
         raw.append((cls_i, obj_i))
     return raw

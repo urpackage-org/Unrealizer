@@ -41,6 +41,9 @@ pub enum ParseError {
     #[error("UC2 animation keys live in an Xbox .xpr file")]
     Uc2ExternalAnimation,
 
+    #[error("UC2 external animation bundle could not be read: {0}")]
+    Uc2ExternalAnimationUnreadable(String),
+
     #[error("decompression failed at offset {offset}: {message}")]
     DecompressionFailed { offset: u64, message: String },
 

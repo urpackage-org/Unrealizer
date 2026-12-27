@@ -1020,7 +1020,9 @@ mod tests {
         let _ = raw.write_all(b"\n");
         let _ = raw.flush();
         let mut resp_line = String::new();
-        BufReader::new(raw).read_line(&mut resp_line).unwrap();
+        BufReader::new(raw.take(MAX_RESPONSE_BYTES))
+            .read_line(&mut resp_line)
+            .unwrap();
         let over: BridgeResponse = serde_json::from_str(&resp_line).unwrap();
         assert!(!over.ok);
         assert!(over.error.unwrap_or_default().contains("limit"));

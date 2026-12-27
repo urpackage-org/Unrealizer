@@ -42,36 +42,84 @@ impl<'a> WaveBank<'a> {
         let (names_offset, names) = section(24)?;
         let (data_offset, data) = section(32)?;
         let flags = u32_at(info, 0)?;
-        if flags & 0x20000 != 0 {
-            return Err(invalid(info_offset, "compact WBND entries are unsupported"));
-        }
+        let compact = flags & 0x20000 != 0;
         let count = u32_at(info, 4)? as usize;
         let name = fixed_name(slice(info, 8, 16)?).to_owned();
         let stride = u32_at(info, 24)? as usize;
-        if stride < 24 || count == 0 || count > table.len() / stride {
+        let min_stride = if compact { 4 } else { 24 };
+        if stride < min_stride || count == 0 || count > table.len() / stride {
             return Err(invalid(table_offset, "invalid WBND entry size or count"));
         }
         let name_stride = u32_at(info, 28)? as usize;
         if !names.is_empty() && (name_stride == 0 || count > names.len() / name_stride) {
             return Err(invalid(names_offset, "invalid WBND entry name table"));
         }
+        let compact_info = if compact {
+            let alignment = u32_at(info, 32)? as usize;
+            if alignment == 0 {
+                return Err(invalid(info_offset + 32, "invalid WBND compact alignment"));
+            }
+            let compact_format = u32_at(info, 36)?;
+            Some((alignment, compact_format))
+        } else {
+            None
+        };
         let mut tracks = Vec::new();
         for i in 0..count {
             let entry = i * stride;
-            let format = u32_at(table, entry + 4)?;
-            let offset = u32_at(table, entry + 8)? as usize;
-            let length = u32_at(table, entry + 12)? as usize;
-            let samples = slice(data, offset, length).map_err(|_| {
-                invalid(
-                    table_offset + entry + 8,
-                    "WBND track lies outside wave data",
-                )
-            })?;
+            let (format, offset, length, offset_err_at, format_err_at) =
+                if let Some((alignment, compact_format)) = compact_info {
+                    let raw = u32_at(table, entry)?;
+                    let offset_units = (raw & 0x001f_ffff) as usize;
+                    let deviation = ((raw >> 21) & 0x7ff) as usize;
+                    let offset = offset_units.checked_mul(alignment).ok_or_else(|| {
+                        invalid(table_offset + entry, "WBND compact track offset overflows")
+                    })?;
+                    let next_offset = if i + 1 < count {
+                        let next_raw = u32_at(table, (i + 1) * stride)?;
+                        ((next_raw & 0x001f_ffff) as usize)
+                            .checked_mul(alignment)
+                            .ok_or_else(|| {
+                                invalid(
+                                    table_offset + (i + 1) * stride,
+                                    "WBND compact track offset overflows",
+                                )
+                            })?
+                    } else {
+                        data.len()
+                    };
+                    let span = next_offset.checked_sub(offset).ok_or_else(|| {
+                        invalid(table_offset + entry, "WBND compact track offsets descend")
+                    })?;
+                    let length = span.checked_sub(deviation).ok_or_else(|| {
+                        invalid(
+                            table_offset + entry,
+                            "WBND compact track deviation exceeds span",
+                        )
+                    })?;
+                    (
+                        compact_format,
+                        offset,
+                        length,
+                        table_offset + entry,
+                        info_offset + 36,
+                    )
+                } else {
+                    (
+                        u32_at(table, entry + 4)?,
+                        u32_at(table, entry + 8)? as usize,
+                        u32_at(table, entry + 12)? as usize,
+                        table_offset + entry + 8,
+                        table_offset + entry + 4,
+                    )
+                };
+            let samples = slice(data, offset, length)
+                .map_err(|_| invalid(offset_err_at, "WBND track lies outside wave data"))?;
             let channels = ((format >> 2) & 7) as u16;
             let sample_rate = (format >> 5) & 0x03ff_ffff;
             if channels == 0 || sample_rate == 0 || samples.is_empty() {
                 return Err(invalid(
-                    table_offset + entry + 4,
+                    format_err_at,
                     "invalid WBND track format or length",
                 ));
             }
@@ -125,10 +173,9 @@ impl Track<'_> {
                 })?;
                 Ok(write_pcm_wav(self.channels, self.sample_rate, 16, &pcm))
             }
-            tag => Err(invalid(
-                self.offset,
-                format!("unsupported WBND codec {tag}"),
-            )),
+            tag => Err(ParseError::Unsupported(format!(
+                "unsupported WBND codec {tag}"
+            ))),
         }
     }
 }
@@ -443,5 +490,234 @@ mod tests {
             assert!(bank.wave_cues("Other", 3).is_empty());
             assert!(bank.wave_cues("Weapon", 2).is_empty());
         }
+    }
+
+    fn compact_bank(
+        alignment: u32,
+        compact_format: u32,
+        entries: &[u32],
+        names: &[&str],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let info_offset = 40usize;
+        let info_size = 40usize;
+        let table_offset = info_offset + info_size;
+        let table_size = entries.len() * 4;
+        let name_stride = 16usize;
+        let names_offset = if names.is_empty() {
+            0
+        } else {
+            table_offset + table_size
+        };
+        let names_size = names.len() * name_stride;
+        let data_offset = table_offset + table_size + names_size;
+        let mut bytes = vec![0u8; data_offset + data.len()];
+        bytes[..4].copy_from_slice(b"WBND");
+        for (offset, value) in [
+            (4, 3u32),
+            (8, info_offset as u32),
+            (12, info_size as u32),
+            (16, table_offset as u32),
+            (20, table_size as u32),
+            (24, names_offset as u32),
+            (28, names_size as u32),
+            (32, data_offset as u32),
+            (36, data.len() as u32),
+            (info_offset, 0x20001),
+            (info_offset + 4, entries.len() as u32),
+            (info_offset + 24, 4),
+            (
+                info_offset + 28,
+                if names.is_empty() {
+                    0
+                } else {
+                    name_stride as u32
+                },
+            ),
+            (info_offset + 32, alignment),
+            (info_offset + 36, compact_format),
+        ] {
+            put32(&mut bytes, offset, value);
+        }
+        bytes[info_offset + 8..info_offset + 15].copy_from_slice(b"Compact");
+        for (i, &entry) in entries.iter().enumerate() {
+            put32(&mut bytes, table_offset + i * 4, entry);
+        }
+        for (i, name) in names.iter().enumerate() {
+            let start = names_offset + i * name_stride;
+            bytes[start..start + name.len()].copy_from_slice(name.as_bytes());
+        }
+        bytes[data_offset..].copy_from_slice(data);
+        bytes
+    }
+
+    #[test]
+    fn parses_compact_v3_wave_banks_pcm_adpcm_and_unsupported_codec() {
+        // 16-bit stereo PCM at 44100 Hz with alignment 512 and non-zero deviations.
+        let pcm_fmt = (1 << 31) | (44_100 << 5) | (2 << 2);
+        let mut pcm_data = vec![0xaa; 512 * 3];
+        let t0 = [1u8, 0, 2, 0, 3, 0, 4, 0];
+        let t1 = [5u8, 0, 6, 0, 7, 0, 8, 0, 9, 0, 10, 0, 11, 0, 12, 0];
+        let t2 = [13u8, 0, 14, 0, 15, 0, 16, 0];
+        pcm_data[..t0.len()].copy_from_slice(&t0);
+        pcm_data[512..512 + t1.len()].copy_from_slice(&t1);
+        pcm_data[1024..1024 + t2.len()].copy_from_slice(&t2);
+        let entries = [
+            (512 - t0.len() as u32) << 21,
+            1 | ((512 - t1.len() as u32) << 21),
+            2 | ((512 - t2.len() as u32) << 21),
+        ];
+        let bytes = compact_bank(512, pcm_fmt, &entries, &["One", "Two", "Three"], &pcm_data);
+        let bank = WaveBank::parse(&bytes).unwrap();
+        assert_eq!(
+            (bank.version, bank.name.as_str(), bank.tracks.len()),
+            (3, "Compact", 3)
+        );
+        for (i, expected) in [t0.as_slice(), t1.as_slice(), t2.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let wav = bank.tracks[i].to_wav().unwrap();
+            let info = parse_wav(&wav).unwrap();
+            assert_eq!(
+                (
+                    info.format_tag,
+                    info.channels,
+                    info.sample_rate,
+                    info.bits_per_sample
+                ),
+                (1, 2, 44_100, 16)
+            );
+            assert_eq!(&wav[info.data], expected);
+        }
+        assert_eq!(bank.tracks[0].name.as_deref(), Some("One"));
+        assert_eq!(bank.tracks[1].name.as_deref(), Some("Two"));
+        assert_eq!(bank.tracks[2].name.as_deref(), Some("Three"));
+
+        // Mono Xbox ADPCM at 22050 Hz: 36-byte and 72-byte blocks decode to 64 and 128 samples.
+        let adpcm_fmt = (22_050 << 5) | (1 << 2) | 1;
+        let mut adpcm_data = vec![0u8; 512 * 2];
+        adpcm_data[..2].copy_from_slice(&100i16.to_le_bytes());
+        adpcm_data[512..514].copy_from_slice(&(-50i16).to_le_bytes());
+        let adpcm_entries = [(512 - 36) << 21, 1 | ((512 - 72) << 21)];
+        let bytes = compact_bank(512, adpcm_fmt, &adpcm_entries, &[], &adpcm_data);
+        let bank = WaveBank::parse(&bytes).unwrap();
+        assert_eq!(bank.tracks.len(), 2);
+        for (idx, expected_samples) in [(0, 64usize), (1, 128usize)] {
+            let wav = bank.tracks[idx].to_wav().unwrap();
+            let info = parse_wav(&wav).unwrap();
+            assert_eq!(
+                (
+                    info.format_tag,
+                    info.channels,
+                    info.sample_rate,
+                    info.bits_per_sample
+                ),
+                (1, 1, 22_050, 16)
+            );
+            assert_eq!(wav[info.data].len(), expected_samples * 2);
+        }
+
+        // Unknown/proprietary codec (e.g. WMA tag 2) returns ParseError::Unsupported.
+        let wma_fmt = (1 << 31) | (44_100 << 5) | (2 << 2) | 2;
+        let bytes = compact_bank(512, wma_fmt, &[0], &[], &[0u8; 512]);
+        let bank = WaveBank::parse(&bytes).unwrap();
+        assert!(matches!(
+            bank.tracks[0].to_wav(),
+            Err(ParseError::Unsupported(msg)) if msg.contains("unsupported WBND codec 2")
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_compact_wave_banks() {
+        let fmt = (1 << 31) | (22_050 << 5) | (1 << 2);
+        let data = vec![0u8; 1024];
+
+        // Zero alignment.
+        assert!(WaveBank::parse(&compact_bank(0, fmt, &[0], &[], &data)).is_err());
+
+        // Descending offsets (track 1 starts before track 0).
+        assert!(WaveBank::parse(&compact_bank(512, fmt, &[1, 0], &[], &data)).is_err());
+
+        // Deviation exceeds span (513 > 512).
+        assert!(WaveBank::parse(&compact_bank(512, fmt, &[513 << 21, 1], &[], &data)).is_err());
+
+        // Deviation equals span (zero-length track).
+        assert!(WaveBank::parse(&compact_bank(512, fmt, &[512 << 21, 1], &[], &data)).is_err());
+
+        // Huge offset_units * alignment (overflows on 32-bit, out-of-bounds on 64-bit).
+        assert!(
+            WaveBank::parse(&compact_bank(u32::MAX, fmt, &[0x001f_ffff], &[], &data,)).is_err()
+        );
+
+        // Truncated info section (< 40 bytes).
+        let mut short_info = compact_bank(512, fmt, &[0], &[], &data);
+        put32(&mut short_info, 12, 36);
+        assert!(WaveBank::parse(&short_info).is_err());
+
+        // Wrong entry stride (< 4 bytes).
+        let mut bad_stride = compact_bank(512, fmt, &[0], &[], &data);
+        put32(&mut bad_stride, 40 + 24, 3);
+        assert!(WaveBank::parse(&bad_stride).is_err());
+
+        // Invalid compact format (0 channels / 0 sample rate) points at info_offset + 36 (76).
+        let bad_channels = 22_050 << 5;
+        assert!(matches!(
+            WaveBank::parse(&compact_bank(512, bad_channels, &[0], &[], &data)),
+            Err(ParseError::InvalidData { offset: 76, .. })
+        ));
+        let bad_rate = 1 << 2;
+        assert!(matches!(
+            WaveBank::parse(&compact_bank(512, bad_rate, &[0], &[], &data)),
+            Err(ParseError::InvalidData { offset: 76, .. })
+        ));
+    }
+
+    #[test]
+    fn parses_compact_v3_2048_align_8bit_pcm_stereo_adpcm_and_max_deviation() {
+        // 2048-byte alignment, 8-bit mono PCM, and maximum 11-bit deviation (0x7ff = 2047).
+        let pcm8_fmt = (11_025 << 5) | (1 << 2);
+        let mut pcm8_data = vec![0x55u8; 2048 * 2];
+        pcm8_data[0] = 0x80;
+        pcm8_data[2048] = 0x90;
+        let entries = [0x7ff << 21, 1 | (0x7ff << 21)];
+        let pcm8_bank = compact_bank(2048, pcm8_fmt, &entries, &[], &pcm8_data);
+        let bank = WaveBank::parse(&pcm8_bank).unwrap();
+        assert_eq!(bank.tracks.len(), 2);
+        for (idx, expected) in [(0, &[0x80u8][..]), (1, &[0x90u8][..])] {
+            let wav = bank.tracks[idx].to_wav().unwrap();
+            let info = parse_wav(&wav).unwrap();
+            assert_eq!(
+                (
+                    info.format_tag,
+                    info.channels,
+                    info.sample_rate,
+                    info.bits_per_sample
+                ),
+                (1, 1, 11_025, 8)
+            );
+            assert_eq!(&wav[info.data], expected);
+        }
+
+        // Stereo Xbox ADPCM (72-byte block -> 64 stereo frames -> 256 bytes of 16-bit PCM).
+        let stereo_adpcm_fmt = (48_000 << 5) | (2 << 2) | 1;
+        let mut stereo_data = vec![0u8; 2048];
+        stereo_data[..2].copy_from_slice(&120i16.to_le_bytes());
+        stereo_data[4..6].copy_from_slice(&(-120i16).to_le_bytes());
+        let stereo_entries = [(2048 - 72) << 21];
+        let stereo_bank = compact_bank(2048, stereo_adpcm_fmt, &stereo_entries, &[], &stereo_data);
+        let bank = WaveBank::parse(&stereo_bank).unwrap();
+        let wav = bank.tracks[0].to_wav().unwrap();
+        let info = parse_wav(&wav).unwrap();
+        assert_eq!(
+            (
+                info.format_tag,
+                info.channels,
+                info.sample_rate,
+                info.bits_per_sample
+            ),
+            (1, 2, 48_000, 16)
+        );
+        assert_eq!(wav[info.data].len(), 64 * 2 * 2);
     }
 }

@@ -64,7 +64,7 @@ pub(crate) fn parse_animations(
     let _version = r.read_i32()?;
     let ref_bones = read_ref_bones(&mut r, pkg)?;
     let moves = if pkg.header.uses_int32_indices() && r.version >= 147 {
-        read_uc2_moves(&mut r)?
+        read_uc2_moves(&mut r, &export.object_name)?
     } else {
         read_moves(&mut r)?
     };
@@ -279,16 +279,45 @@ fn read_inline_flex_tracks(r: &mut PkgReader<'_>) -> Result<Vec<RawAnalogTrack>>
     Ok(out)
 }
 
+fn read_uc2_count(r: &mut PkgReader<'_>, stride: u32, label: &str) -> Result<u32> {
+    let offset = r.pos();
+    let byte_len = r.read_u32()?;
+    if !byte_len.is_multiple_of(stride) {
+        return Err(crate::error::ParseError::InvalidData {
+            offset,
+            message: format!(
+                "UC2 {label} byte count {byte_len} is not divisible by element size {stride}"
+            ),
+        });
+    }
+    Ok(byte_len / stride)
+}
+
+fn expect_uc2_bytes(r: &mut PkgReader<'_>, expected: u32, label: &str) -> Result<()> {
+    let offset = r.pos();
+    let byte_len = r.read_u32()?;
+    if byte_len != expected {
+        return Err(crate::error::ParseError::InvalidData {
+            offset,
+            message: format!(
+                "UC2 {label} byte count {byte_len} does not match expected size {expected}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// UC2 (version >= 147) moves: a byte buffer holding every key, then the
 /// motion chunk headers, then per track the byte size of each key array
 /// (UEViewer `UMeshAnimation::SerializeUE2XMoves`).
-fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
+fn read_uc2_moves(r: &mut PkgReader<'_>, anim_name: &str) -> Result<Vec<RawMotionChunk>> {
     let data_size = ensure_count(r.read_i32()?, "animation buffer")?;
     let external = r.pkg().header.licensee_version == 1 && r.read_i32()? != 0;
-    if external {
-        return Err(crate::error::ParseError::Uc2ExternalAnimation);
-    }
-    let buffer = r.read_bytes(data_size)?.to_vec();
+    let buffer = if external {
+        load_uc2_external_buffer(r.pkg().source_dir.as_deref(), anim_name, data_size)?
+    } else {
+        r.read_bytes(data_size)?.to_vec()
+    };
 
     struct Header {
         track_time: f32,
@@ -335,7 +364,7 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
         let mut tracks = Vec::with_capacity((h.anim_tracks + h.flex_types.len()).min(1024));
         for _ in 0..h.anim_tracks {
             let mut t = empty_track();
-            for _ in 0..r.read_u32()? / 16 {
+            for _ in 0..read_uc2_count(r, 16, "key quat")? {
                 t.key_quat.push(FQuat {
                     x: data.read_f32()?,
                     y: data.read_f32()?,
@@ -343,58 +372,60 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
                     w: data.read_f32()?,
                 });
             }
-            for _ in 0..r.read_u32()? / 12 {
+            for _ in 0..read_uc2_count(r, 12, "key pos")? {
                 t.key_pos.push(read_buf_vector(&mut data)?);
             }
-            for _ in 0..r.read_u32()? / 4 {
+            for _ in 0..read_uc2_count(r, 4, "key time")? {
                 t.key_time.push(data.read_f32()?);
             }
             tracks.push(t);
         }
-        // Root track: three empty array sizes.
-        super::skip_fixed(r, 3, 4)?;
+        // Root track: three empty array sizes (quat, pos, time).
+        expect_uc2_bytes(r, 0, "root track key quat")?;
+        expect_uc2_bytes(r, 0, "root track key pos")?;
+        expect_uc2_bytes(r, 0, "root track key time")?;
         for ty in &h.flex_types {
             let mut t = empty_track();
             match ty {
                 0 => {}
                 1 => {
-                    r.read_u32()?;
+                    expect_uc2_bytes(r, 12, "flex type 1 quat")?;
                     t.key_quat.push(quat_no_w(
                         data.read_f32()?,
                         data.read_f32()?,
                         data.read_f32()?,
                     ));
-                    for _ in 0..r.read_u32()? / 12 {
+                    for _ in 0..read_uc2_count(r, 12, "flex type 1 key pos")? {
                         t.key_pos.push(read_buf_vector(&mut data)?);
                     }
                 }
                 3 => {
-                    for _ in 0..r.read_u32()? / 6 {
+                    for _ in 0..read_uc2_count(r, 6, "flex type 3 key quat")? {
                         t.key_quat.push(read_buf_quat48(&mut data)?);
                     }
-                    for _ in 0..r.read_u32()? / 12 {
+                    for _ in 0..read_uc2_count(r, 12, "flex type 3 key pos")? {
                         t.key_pos.push(read_buf_vector(&mut data)?);
                     }
-                    for _ in 0..r.read_u32()? / 2 {
+                    for _ in 0..read_uc2_count(r, 2, "flex type 3 key time")? {
                         t.key_time.push(data.read_i16()? as f32);
                     }
                 }
                 5 => {
-                    for _ in 0..r.read_u32()? / 6 {
+                    for _ in 0..read_uc2_count(r, 6, "flex type 5 key quat")? {
                         t.key_quat.push(read_buf_quat48(&mut data)?);
                     }
-                    for _ in 0..r.read_u32()? / 2 {
+                    for _ in 0..read_uc2_count(r, 2, "flex type 5 key time")? {
                         t.key_time.push(data.read_i16()? as f32);
                     }
                 }
                 6 => {
-                    r.read_u32()?;
+                    expect_uc2_bytes(r, 6, "flex type 6 quat")?;
                     t.key_quat.push(read_buf_quat48(&mut data)?);
-                    r.read_u32()?;
+                    expect_uc2_bytes(r, 12, "flex type 6 pos")?;
                     t.key_pos.push(read_buf_vector(&mut data)?);
                 }
                 7 => {
-                    r.read_u32()?;
+                    expect_uc2_bytes(r, 6, "flex type 7 quat")?;
                     t.key_quat.push(read_buf_quat48(&mut data)?);
                 }
                 other => {
@@ -416,6 +447,52 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
         });
     }
     Ok(out)
+}
+
+fn load_uc2_external_buffer(
+    source_dir: Option<&std::path::Path>,
+    anim_name: &str,
+    data_size: usize,
+) -> Result<Vec<u8>> {
+    let Some(source_dir) = source_dir else {
+        return Err(crate::error::ParseError::Uc2ExternalAnimation);
+    };
+    let resource_name = format!("{anim_name}_anim");
+    let bytes = match super::xpr::find_anim_bundle(source_dir, anim_name) {
+        Ok(bytes) => bytes,
+        Err(crate::error::ParseError::MissingExport { .. }) => {
+            return Err(crate::error::ParseError::Uc2ExternalAnimation);
+        }
+        Err(err) => {
+            return Err(crate::error::ParseError::Uc2ExternalAnimationUnreadable(
+                format!("{resource_name}: {err}"),
+            ));
+        }
+    };
+    let bundle = super::xpr::Bundle::parse(&bytes).map_err(|err| {
+        crate::error::ParseError::Uc2ExternalAnimationUnreadable(format!("{resource_name}: {err}"))
+    })?;
+    let buf = bundle
+        .array(&resource_name, 1)
+        .map_err(|err| {
+            crate::error::ParseError::Uc2ExternalAnimationUnreadable(format!(
+                "{resource_name}: {err}"
+            ))
+        })?
+        .ok_or_else(|| {
+            crate::error::ParseError::Uc2ExternalAnimationUnreadable(format!(
+                "XPR1 bundle is missing animation resource {resource_name}"
+            ))
+        })?;
+    if buf.len() != data_size {
+        return Err(crate::error::ParseError::Uc2ExternalAnimationUnreadable(
+            format!(
+                "{resource_name} size mismatch: expected {data_size}, got {}",
+                buf.len()
+            ),
+        ));
+    }
+    Ok(buf.to_vec())
 }
 
 fn read_buf_vector(d: &mut crate::binary::BinaryReader<'_>) -> Result<FVector> {
@@ -714,5 +791,251 @@ mod tests {
         assert_eq!(track_bone(&skeleton, 0, "Bip01 Spine"), Some(2));
         assert_eq!(track_bone(&skeleton, 2, "bip01"), Some(0));
         assert_eq!(track_bone(&skeleton, 5, "Nope"), None);
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "unrealizer-anim-test-{label}-{}-{nanos}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_xpr_anim(name: &str, data: &[u8]) -> Vec<u8> {
+        let table_size = 16usize;
+        let mut header = vec![0u8; table_size];
+        header[..4].copy_from_slice(&1u32.to_le_bytes());
+        let name_off = header.len() as u32;
+        header[4..8].copy_from_slice(&name_off.to_le_bytes());
+        header.extend_from_slice(name.as_bytes());
+        header.push(0);
+        header.resize(header.len().next_multiple_of(16), 0);
+        let desc_off = header.len() as u32;
+        header[8..12].copy_from_slice(&desc_off.to_le_bytes());
+        header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        let hdr_size = (header.len() + 12) as u32;
+        let mut file = b"XPR1".to_vec();
+        file.extend_from_slice(&(hdr_size + data.len() as u32).to_le_bytes());
+        file.extend_from_slice(&hdr_size.to_le_bytes());
+        file.extend_from_slice(&header);
+        file.extend_from_slice(data);
+        file
+    }
+
+    fn make_uc2_anim_fixture(external: bool) -> (Package, IrSkeleton, Vec<u8>, Vec<u8>) {
+        use crate::package::{build_minimal_ue1_package, EngineGeneration, NameTableEntry};
+        let mut pkg = Package::parse(&build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue2;
+        pkg.header.version = 149;
+        pkg.header.licensee_version = 1;
+        pkg.names = ["None", "Root", "Idle"]
+            .into_iter()
+            .map(|name| NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        pkg.exports[0].object_name = "TestWeapon".into();
+
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("Root", -1));
+
+        let mut key_buf = Vec::new();
+        // Two quat48 keys (identity, then slight yaw)
+        for q in [[32767u16, 32767, 32767], [32767, 32767, 40000]] {
+            for c in q {
+                key_buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        // Two FVector position keys
+        for p in [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]] {
+            for c in p {
+                key_buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        // Two i16 frame timestamps
+        key_buf.extend_from_slice(&0i16.to_le_bytes());
+        key_buf.extend_from_slice(&2i16.to_le_bytes());
+
+        let mut data = Vec::new();
+        data.push(0); // UC2 v>=148 property tag kind (0 = FName)
+        data.extend_from_slice(&0i32.to_le_bytes()); // None property terminator
+        data.extend_from_slice(&0i32.to_le_bytes()); // Version
+                                                     // ref_bones (1)
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.extend_from_slice(&1i32.to_le_bytes()); // "Root"
+        data.extend_from_slice(&0u32.to_le_bytes()); // flags
+        data.extend_from_slice(&(-1i32).to_le_bytes()); // parent
+        data.extend_from_slice(&[0u8; 12]); // UC2 v>=130 vec
+        data.push(0); // UC2 v>=132 byte
+                      // UC2 moves header
+        data.extend_from_slice(&(key_buf.len() as i32).to_le_bytes());
+        data.extend_from_slice(&(i32::from(external)).to_le_bytes());
+        if !external {
+            data.extend_from_slice(&key_buf);
+        }
+        data.extend_from_slice(&1i32.to_le_bytes()); // 1 move
+        data.extend_from_slice(&[0u8; 12]); // root speed
+        data.extend_from_slice(&2.0f32.to_le_bytes()); // track_time
+        data.extend_from_slice(&0i32.to_le_bytes()); // start_bone
+        data.extend_from_slice(&3u32.to_le_bytes()); // flags >= 3 (flex tracks)
+        data.extend_from_slice(&0i32.to_le_bytes()); // anim_tracks count
+        data.extend_from_slice(&0u32.to_le_bytes()); // root_flags
+        data.extend_from_slice(&1i32.to_le_bytes()); // flex_types count
+        data.extend_from_slice(&3i32.to_le_bytes()); // flex type 3
+                                                     // Root track empty sizes (3 u32)
+        data.extend_from_slice(&[0u8; 12]);
+        // Flex type 3 byte sizes: quat (12), pos (24), time (4)
+        data.extend_from_slice(&12u32.to_le_bytes());
+        data.extend_from_slice(&24u32.to_le_bytes());
+        data.extend_from_slice(&4u32.to_le_bytes());
+        // anim_seqs (1)
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.extend_from_slice(&0.0f32.to_le_bytes()); // f28
+        data.extend_from_slice(&2i32.to_le_bytes()); // "Idle"
+        data.extend_from_slice(&0i32.to_le_bytes()); // groups
+        data.extend_from_slice(&0i32.to_le_bytes()); // start_frame
+        data.extend_from_slice(&2i32.to_le_bytes()); // num_frames
+        data.extend_from_slice(&0i32.to_le_bytes()); // notifies
+        data.extend_from_slice(&1.0f32.to_le_bytes()); // rate
+
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        (pkg, skeleton, data, key_buf)
+    }
+
+    #[test]
+    fn external_uc2_animation_matches_inline_keyframes() {
+        let (inline_pkg, skeleton, inline_data, key_buf) = make_uc2_anim_fixture(false);
+        let inline_seqs =
+            parse_animations(&inline_pkg, &inline_pkg.exports[0], &inline_data, &skeleton).unwrap();
+
+        let root = TempDir::new("ext-ok");
+        let anims = root.0.join("XboxAnimations");
+        let textures = root.0.join("XboxTextures");
+        std::fs::create_dir_all(&anims).unwrap();
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(
+            textures.join("TestWeapon_a_uma.xpr"),
+            make_xpr_anim("TestWeapon_anim", &key_buf),
+        )
+        .unwrap();
+
+        let (mut ext_pkg, _, ext_data, _) = make_uc2_anim_fixture(true);
+        ext_pkg.source_dir = Some(anims);
+        let ext_seqs =
+            parse_animations(&ext_pkg, &ext_pkg.exports[0], &ext_data, &skeleton).unwrap();
+
+        assert_eq!(ext_seqs.len(), inline_seqs.len());
+        let (a, b) = (&inline_seqs[0], &ext_seqs[0]);
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.num_frames, b.num_frames);
+        assert_eq!(a.rate.to_bits(), b.rate.to_bits());
+        assert_eq!(a.tracks.len(), b.tracks.len());
+        let (ta, tb) = (&a.tracks[0], &b.tracks[0]);
+        assert_eq!(ta.bone, tb.bone);
+        assert_eq!(
+            ta.times.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            tb.times.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ta.rotations
+                .iter()
+                .map(|q| q.map(f32::to_bits))
+                .collect::<Vec<_>>(),
+            tb.rotations
+                .iter()
+                .map(|q| q.map(f32::to_bits))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ta.translations
+                .iter()
+                .map(|p| p.map(f32::to_bits))
+                .collect::<Vec<_>>(),
+            tb.translations
+                .iter()
+                .map(|p| p.map(f32::to_bits))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn external_uc2_animation_falls_back_when_missing_companion_or_source_dir() {
+        let (pkg, skeleton, data, _) = make_uc2_anim_fixture(true);
+        assert!(matches!(
+            parse_animations(&pkg, &pkg.exports[0], &data, &skeleton),
+            Err(crate::error::ParseError::Uc2ExternalAnimation)
+        ));
+
+        let empty = TempDir::new("ext-missing");
+        let (mut pkg, _, data, _) = make_uc2_anim_fixture(true);
+        pkg.source_dir = Some(empty.0.clone());
+        assert!(matches!(
+            parse_animations(&pkg, &pkg.exports[0], &data, &skeleton),
+            Err(crate::error::ParseError::Uc2ExternalAnimation)
+        ));
+    }
+
+    #[test]
+    fn external_uc2_animation_rejects_size_mismatch_and_corrupt_xpr() {
+        let root = TempDir::new("ext-bad");
+        let anims = root.0.join("XboxAnimations");
+        let textures = root.0.join("XboxTextures");
+        std::fs::create_dir_all(&anims).unwrap();
+        std::fs::create_dir_all(&textures).unwrap();
+
+        let (mut pkg, skeleton, data, key_buf) = make_uc2_anim_fixture(true);
+        pkg.source_dir = Some(anims.clone());
+
+        let xpr_path = textures.join("TestWeapon_a_uma.xpr");
+        std::fs::write(
+            &xpr_path,
+            make_xpr_anim("TestWeapon_anim", &key_buf[..key_buf.len() - 1]),
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_animations(&pkg, &pkg.exports[0], &data, &skeleton),
+            Err(crate::error::ParseError::Uc2ExternalAnimationUnreadable(msg))
+                if msg.contains("size mismatch")
+        ));
+
+        std::fs::write(&xpr_path, b"XPR1\xff\xff\xff\xff\xff\xff\xff\xff").unwrap();
+        assert!(matches!(
+            parse_animations(&pkg, &pkg.exports[0], &data, &skeleton),
+            Err(crate::error::ParseError::Uc2ExternalAnimationUnreadable(_))
+        ));
+    }
+
+    #[test]
+    fn uc2_moves_reject_non_divisible_array_byte_counts() {
+        let (pkg, skeleton, mut data, _) = make_uc2_anim_fixture(false);
+        // Flex type 3 quat byte count is right before pos (4), time (4), and anim_seqs (32 bytes).
+        let quat_len_at = data.len() - 32 - 12;
+        data[quat_len_at..quat_len_at + 4].copy_from_slice(&13u32.to_le_bytes());
+        assert!(matches!(
+            parse_animations(&pkg, &pkg.exports[0], &data, &skeleton),
+            Err(crate::error::ParseError::InvalidData { message, .. })
+                if message.contains("not divisible")
+        ));
     }
 }

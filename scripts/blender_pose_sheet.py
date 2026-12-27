@@ -8,7 +8,6 @@ Each entry is a glTF (from `unrealizer convert --to gltf`), the action to pose
 (0..1, default 0). Workbench renders, so no GPU heavy lifting. Top row front,
 bottom row from the character's side.
 """
-import math
 import os
 import sys
 
@@ -29,7 +28,8 @@ def with_socket(path):
     """Copy of the glTF with an empty node under the gun-hand bone, so the
     gun can ride the same transform UT2004 attaches the weapon to."""
     import json
-    d = json.load(open(path))
+    with open(path) as f:
+        d = json.load(f)
     names = [n.get("name", "") for n in d["nodes"]]
     bone = next((names.index(s) for s in SOCKETS if s in names), None)
     if bone is None:
@@ -37,7 +37,8 @@ def with_socket(path):
     d["nodes"].append({"name": "GUNSOCKET"})
     d["nodes"][bone].setdefault("children", []).append(len(d["nodes"]) - 1)
     out = path[:-5] + ".gunsock.gltf"
-    json.dump(d, open(out, "w"))
+    with open(out, "w") as f:
+        json.dump(d, f)
     return out, names[bone]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene

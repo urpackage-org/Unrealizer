@@ -451,10 +451,6 @@ def main() -> int:
     if not playable:
         print("No installed rosters found; nothing to gate.", file=sys.stderr)
         return 2
-
-    if not playable:
-        print("No playable fighters discovered; nothing to gate.", file=sys.stderr)
-        return 2
     for gname, gdir in [("ut99", args.ut99), ("uc2", args.uc2), ("ut3", args.ut3)]:
         if gdir is not None and gdir.is_dir() and not any(c["game"] == gname for c in playable):
             print(f"{gname} install dir exists ({gdir}) but 0 playable fighters discovered.", file=sys.stderr)

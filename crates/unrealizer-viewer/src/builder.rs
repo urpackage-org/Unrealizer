@@ -255,7 +255,7 @@ pub(crate) fn file_stem_label(name: &str, path: &Path) -> String {
 /// Shared toolbar for starter presets + loading/saving/copying portable recipes.
 pub(crate) fn recipe_toolbar_ui(
     ui: &mut egui::Ui,
-    salt: &str,
+    id_prefix: &str,
     presets: &[PresetEntry],
     preset_pick: &mut usize,
     recipe_path: &mut String,
@@ -263,7 +263,7 @@ pub(crate) fn recipe_toolbar_ui(
 ) -> Option<RecipeBarAction> {
     let mut action = None;
     egui::CollapsingHeader::new("Presets & Recipes")
-        .id_salt((salt, "presets"))
+        .id_salt((id_prefix, "presets"))
         .default_open(true)
         .show(ui, |ui| {
             if !presets.is_empty() {
@@ -284,7 +284,7 @@ pub(crate) fn recipe_toolbar_ui(
                     let combo_w = (ui.available_width() - 62.0).max(120.0);
                     let combo_h = ui.spacing().interact_size.y;
                     ui.allocate_ui(egui::vec2(combo_w, combo_h), |ui| {
-                        let combo = egui::ComboBox::from_id_salt((salt, "preset_combo"))
+                        let combo = egui::ComboBox::from_id_salt((id_prefix, "preset_combo"))
                             .selected_text(selected_label)
                             .width(combo_w)
                             .truncate()
@@ -355,7 +355,7 @@ const ROTATION_AXES: [&str; 3] = ["X", "Y", "Z"];
 /// Shared offset / rotation / scale editor for a picked body region or weapon part.
 pub(crate) fn nudge_editor_ui(
     ui: &mut egui::Ui,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    grid_id: impl std::hash::Hash + std::fmt::Debug,
     title: &str,
     nudge: &mut PartNudge,
 ) -> bool {
@@ -377,7 +377,7 @@ pub(crate) fn nudge_editor_ui(
                 }
             });
         });
-        egui::Grid::new(salt).num_columns(4).show(ui, |ui| {
+        egui::Grid::new(grid_id).num_columns(4).show(ui, |ui| {
             ui.label("Offset");
             for (axis, v) in ["X", "Y", "Z"].iter().zip(&mut nudge.offset) {
                 let r = ui.add(egui::DragValue::new(v).speed(0.25));
@@ -1441,7 +1441,7 @@ pub(crate) fn poll_compile_job(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn install_panel_ui(
     ui: &mut egui::Ui,
-    salt: &str,
+    id_prefix: &str,
     name: &str,
     installs: &mut Vec<GameInstall>,
     install_pick: &mut Option<usize>,
@@ -1454,7 +1454,7 @@ pub(crate) fn install_panel_ui(
     install_fn: impl FnOnce(&GameInstall, bool) -> anyhow::Result<Vec<PathBuf>>,
 ) {
     egui::CollapsingHeader::new("Install into game")
-        .id_salt((salt, "header"))
+        .id_salt((id_prefix, "header"))
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {

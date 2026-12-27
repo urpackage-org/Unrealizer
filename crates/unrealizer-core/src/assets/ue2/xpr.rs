@@ -13,6 +13,8 @@ use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 
 const FILE_HEADER_SIZE: usize = 12;
+const MAX_XPR_HEADER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XPR_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
 const RESOURCE_TYPE_MASK: u32 = 0x0007_0000;
 const PALETTE: u32 = 0x0003_0000;
 const TEXTURE: u32 = 0x0004_0000;
@@ -207,6 +209,126 @@ fn read_draw_indices(commands: &[u8], expected: usize) -> Result<Vec<u32>> {
     Ok(indices)
 }
 
+fn read_matching_xpr(path: &Path, name: &str, strict_direct: bool) -> Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let mut prefix = [0; FILE_HEADER_SIZE];
+    if let Err(err) = file.read_exact(&mut prefix) {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            return if strict_direct {
+                Err(invalid(0, "truncated XPR1 header"))
+            } else {
+                Ok(None)
+            };
+        }
+        return Err(err.into());
+    }
+    if !is_xpr1(&prefix) {
+        return if strict_direct {
+            Err(invalid(0, "expected XPR1 magic"))
+        } else {
+            Ok(None)
+        };
+    }
+    let file_size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let (header_size, total) = block_sizes(&prefix, file_size)?;
+    if header_size > MAX_XPR_HEADER_BYTES {
+        return Err(invalid(8, "XPR1 header exceeds maximum allowed size"));
+    }
+    if total > MAX_XPR_BUNDLE_BYTES {
+        return Err(invalid(4, "XPR1 bundle exceeds maximum allowed size"));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(header_size)
+        .map_err(|_| invalid(8, "XPR1 header allocation failed"))?;
+    bytes.extend_from_slice(&prefix);
+    bytes.resize(header_size, 0);
+    if let Err(err) = file.read_exact(&mut bytes[FILE_HEADER_SIZE..]) {
+        if strict_direct && err.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Err(invalid(FILE_HEADER_SIZE, "truncated XPR1 header"));
+        }
+        return Err(err.into());
+    }
+    if resources(&bytes[FILE_HEADER_SIZE..])?
+        .iter()
+        .any(|resource| resource.name.eq_ignore_ascii_case(name))
+    {
+        bytes
+            .try_reserve_exact(total - header_size)
+            .map_err(|_| invalid(4, "XPR1 bundle allocation failed"))?;
+        bytes.resize(total, 0);
+        if let Err(err) = file.read_exact(&mut bytes[header_size..]) {
+            if strict_direct && err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Err(invalid(header_size, "truncated XPR1 bundle"));
+            }
+            return Err(err.into());
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
+/// Find the companion `_uma.xpr` bundle holding `<anim_name>_anim`. Checks
+/// `<anim_name>_a_uma.xpr` directly in `source_dir` and `../XboxTextures`
+/// (with case-insensitive lookup) before scanning all `_uma.xpr` headers.
+pub(super) fn find_anim_bundle(source_dir: &Path, anim_name: &str) -> Result<Vec<u8>> {
+    let resource_name = format!("{anim_name}_anim");
+    let target = format!("{anim_name}_a_uma.xpr");
+    let is_single_normal = |candidate: &str| {
+        matches!(
+            Path::new(candidate)
+                .components()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+    };
+    let safe_name = !anim_name.is_empty()
+        && anim_name != "."
+        && anim_name != ".."
+        && !anim_name.contains(['/', '\\', ':', '\0'])
+        && is_single_normal(anim_name)
+        && is_single_normal(&target);
+    if !safe_name {
+        return Err(ParseError::MissingExport {
+            name: format!("{resource_name} in the UC2 .xpr companions"),
+        });
+    }
+    let dirs = [source_dir.to_path_buf(), source_dir.join("../XboxTextures")];
+    for dir in &dirs {
+        let direct = dir.join(&target);
+        if direct.is_file() {
+            if let Some(bytes) = read_matching_xpr(&direct, &resource_name, true)? {
+                return Ok(bytes);
+            }
+        }
+    }
+    for dir in &dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let mut matches = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if file_name.eq_ignore_ascii_case(&target) {
+                matches.push(path);
+            }
+        }
+        matches.sort();
+        for path in matches {
+            if let Some(bytes) = read_matching_xpr(&path, &resource_name, true)? {
+                return Ok(bytes);
+            }
+        }
+    }
+    find_mesh_bundle(source_dir, &resource_name, "_uma.xpr")
+}
+
 /// Find a named mesh resource in colocated XPRs or in UC2's XboxTextures
 /// directory. Read only the headers of bundles that do not contain the name.
 pub(super) fn find_mesh_bundle(source_dir: &Path, name: &str, suffix: &str) -> Result<Vec<u8>> {
@@ -235,29 +357,12 @@ pub(super) fn find_mesh_bundle(source_dir: &Path, name: &str, suffix: &str) -> R
         candidates.extend(paths);
     }
     for path in candidates {
-        let mut file = File::open(path)?;
-        let mut prefix = [0; FILE_HEADER_SIZE];
-        if let Err(err) = file.read_exact(&mut prefix) {
-            if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                continue;
-            }
-            return Err(err.into());
-        }
-        if !is_xpr1(&prefix) {
-            continue;
-        }
-        let file_size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-        let (header_size, total) = block_sizes(&prefix, file_size)?;
-        let mut bytes = prefix.to_vec();
-        bytes.resize(header_size, 0);
-        file.read_exact(&mut bytes[FILE_HEADER_SIZE..])?;
-        if resources(&bytes[FILE_HEADER_SIZE..])?
-            .iter()
-            .any(|resource| resource.name.eq_ignore_ascii_case(name))
-        {
-            bytes.resize(total, 0);
-            file.read_exact(&mut bytes[header_size..])?;
-            return Ok(bytes);
+        match read_matching_xpr(&path, name, false) {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => {}
+            Err(ParseError::InvalidData { .. } | ParseError::UnexpectedEof { .. }) => continue,
+            Err(ParseError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => continue,
+            Err(err) => return Err(err),
         }
     }
     Err(ParseError::MissingExport {
@@ -519,5 +624,144 @@ mod tests {
             assert_eq!(bundle.indices(name, 3).unwrap().unwrap(), [0, 1, 2]);
             assert!(bundle.indices(name, 4).is_err());
         }
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "unrealizer-xpr-test-{label}-{}-{nanos}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn finds_anim_bundle_direct_case_insensitive_fallback_and_blocks_traversal() {
+        let root = TempDir::new("anim");
+        let anims = root.0.join("XboxAnimations");
+        let textures = root.0.join("XboxTextures");
+        std::fs::create_dir_all(&anims).unwrap();
+        std::fs::create_dir_all(&textures).unwrap();
+
+        let direct = xpr(&[("FlakCannon_anim", &[4, 0])], &[1, 2, 3, 4]);
+        std::fs::write(textures.join("FlakCannon_a_uma.xpr"), &direct).unwrap();
+        let found = find_anim_bundle(&anims, "FlakCannon").unwrap();
+        assert_eq!(found, direct);
+
+        let mixed = xpr(&[("BioRifle_anim", &[4, 0])], &[5, 6, 7, 8]);
+        std::fs::write(textures.join("biorifle_a_uma.xpr"), &mixed).unwrap();
+        assert_eq!(find_anim_bundle(&anims, "BioRifle").unwrap(), mixed);
+
+        let fallback = xpr(&[("AltWeapon_anim", &[4, 0])], &[9, 10, 11, 12]);
+        std::fs::write(textures.join("shared_pack_uma.xpr"), &fallback).unwrap();
+        assert_eq!(find_anim_bundle(&anims, "AltWeapon").unwrap(), fallback);
+
+        assert!(matches!(
+            find_anim_bundle(&anims, "NoSuchWeapon"),
+            Err(ParseError::MissingExport { .. })
+        ));
+        assert!(matches!(
+            find_anim_bundle(&anims, "../escape"),
+            Err(ParseError::MissingExport { .. })
+        ));
+        for bad_name in ["D:FlakCannon", "C:foo"] {
+            #[cfg(not(windows))]
+            {
+                let poisoned = xpr(
+                    &[(format!("{bad_name}_anim").as_str(), &[4, 0])],
+                    &[1, 2, 3, 4],
+                );
+                std::fs::write(textures.join(format!("{bad_name}_a_uma.xpr")), &poisoned).unwrap();
+            }
+            assert!(
+                matches!(
+                    find_anim_bundle(&anims, bad_name),
+                    Err(ParseError::MissingExport { .. })
+                ),
+                "expected drive-prefixed name {bad_name:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_direct_anim_bundle_and_skips_corrupt_fallback_candidates() {
+        let root = TempDir::new("corrupt");
+        let anims = root.0.join("XboxAnimations");
+        let textures = root.0.join("XboxTextures");
+        std::fs::create_dir_all(&anims).unwrap();
+        std::fs::create_dir_all(&textures).unwrap();
+
+        // Corrupt direct matches return InvalidData rather than silently falling through.
+        std::fs::write(textures.join("BadMagic_a_uma.xpr"), b"NOPE0123456789").unwrap();
+        assert!(matches!(
+            find_anim_bundle(&anims, "BadMagic"),
+            Err(ParseError::InvalidData { .. })
+        ));
+        std::fs::write(textures.join("ShortHdr_a_uma.xpr"), b"XPR1").unwrap();
+        assert!(matches!(
+            find_anim_bundle(&anims, "ShortHdr"),
+            Err(ParseError::InvalidData { .. })
+        ));
+        std::fs::write(textures.join("badcase_a_uma.xpr"), b"NOPE0123456789").unwrap();
+        assert!(matches!(
+            find_anim_bundle(&anims, "BadCase"),
+            Err(ParseError::InvalidData { .. })
+        ));
+
+        // Corrupt unrelated candidates in fallback scan must not block valid companions.
+        std::fs::write(
+            textures.join("00_bad_table_uma.xpr"),
+            b"XPR1\x20\x00\x00\x00\x1c\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+        let valid = xpr(&[("LaterWeapon_anim", &[4, 0])], &[7, 8, 9, 10]);
+        std::fs::write(textures.join("zz_valid_uma.xpr"), &valid).unwrap();
+        assert_eq!(find_anim_bundle(&anims, "LaterWeapon").unwrap(), valid);
+    }
+
+    #[test]
+    fn enforces_xpr_header_and_bundle_size_caps() {
+        let root = TempDir::new("caps");
+        let big_header_path = root.0.join("big_hdr_uma.xpr");
+        let mut hdr_file = File::create(&big_header_path).unwrap();
+        let hdr_size = (MAX_XPR_HEADER_BYTES + 4) as u32;
+        let mut prefix = b"XPR1".to_vec();
+        prefix.extend_from_slice(&hdr_size.to_le_bytes());
+        prefix.extend_from_slice(&hdr_size.to_le_bytes());
+        std::io::Write::write_all(&mut hdr_file, &prefix).unwrap();
+        hdr_file.set_len(hdr_size as u64).unwrap();
+        assert!(matches!(
+            read_matching_xpr(&big_header_path, "anything", true),
+            Err(ParseError::InvalidData { .. })
+        ));
+
+        let big_bundle_path = root.0.join("big_bundle_uma.xpr");
+        let mut bundle_file = File::create(&big_bundle_path).unwrap();
+        let total = (MAX_XPR_BUNDLE_BYTES + 4) as u32;
+        let mut prefix = b"XPR1".to_vec();
+        prefix.extend_from_slice(&total.to_le_bytes());
+        prefix.extend_from_slice(&32u32.to_le_bytes());
+        std::io::Write::write_all(&mut bundle_file, &prefix).unwrap();
+        bundle_file.set_len(total as u64).unwrap();
+        assert!(matches!(
+            read_matching_xpr(&big_bundle_path, "anything", true),
+            Err(ParseError::InvalidData { .. })
+        ));
     }
 }

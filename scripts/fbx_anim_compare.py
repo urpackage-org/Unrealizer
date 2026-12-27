@@ -154,7 +154,8 @@ def main():
     char_dir, dump_path = sys.argv[1:3]
     mesh = sorted(f for f in os.listdir(char_dir) if f.endswith(".fbx"))[0]
     anim_dir = os.path.join(char_dir, mesh[:-4] + "_Anims")
-    dump = json.load(open(dump_path))
+    with open(dump_path) as f:
+        dump = json.load(f)
     _, _, heads = fbx_skin(os.path.join(char_dir, mesh))
     ue_heads = {fold(b): p for b, p in dump["bone_heads"].items()}
     names = [n for n in heads if fold(n) in ue_heads]

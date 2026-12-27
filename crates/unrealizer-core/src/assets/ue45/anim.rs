@@ -418,6 +418,15 @@ where
 
     let mut compressed = if fw_ver < 5 {
         Some(read_pre412_compressed(&mut r, &props)?)
+    } else if r.remaining() == 0
+        && ctx.ue5 > 0
+        && raw_tracks.is_empty()
+        && (props.get("DataModelInterface").is_some() || props.get("DataModel").is_some())
+    {
+        return Err(ParseError::Unsupported(format!(
+            "uncooked UE5 AnimSequence {} stores keyframes in AnimationSequencerDataModel/DataModel rather than cooked compressed tracks",
+            export.object_name
+        )));
     } else {
         let b_serialize_compressed = r.read_bool32()?;
         if b_serialize_compressed {
@@ -3877,6 +3886,78 @@ mod tests {
         assert_eq!(seq.tracks[0].translations[0], [0.0, 0.0, 0.0]);
         assert_eq!(seq.tracks[0].translations[1], [99.0, 0.0, 0.0]);
         assert_eq!(seq.tracks[0].translations[2], [10.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn uncooked_ue5_data_model_anim_returns_unsupported() {
+        let mut pkg = dummy_anim_pkg(&["None", "DataModelInterface", "ObjectProperty"], 522);
+        pkg.header.file_version_ue5 = 1017;
+        pkg.header.version = 1017;
+        let mut anim_data = Vec::new();
+        anim_data.push(0x00); // UE5.4+ class serialization control byte
+        write_ue54_scalar_prop(&mut anim_data, 1, 2, &1i32.to_le_bytes());
+        write_fname(&mut anim_data, 0); // None terminator
+        anim_data.extend_from_slice(&0i32.to_le_bytes()); // bHasGuid = false
+        anim_data.extend_from_slice(&[0u8; 16]); // SkeletonGuid
+        anim_data.extend_from_slice(&[1u8, 0u8]); // FStripDataFlags (editor stripped=1, no raw)
+        pkg.exports[0].object_name = "UncookedDataModelAnim".into();
+        pkg.exports[0].serial_size = anim_data.len() as i64;
+        pkg.exports[0].serial_offset = 0;
+        let target = test_skeleton(&["root"]);
+        let err = read_anim_sequence(&pkg, &pkg.exports[0], &anim_data, &target, None).unwrap_err();
+        assert!(
+            matches!(err, ParseError::Unsupported(ref msg) if msg.contains("AnimationSequencerDataModel")),
+            "expected Unsupported DataModel diagnostic, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn unstripped_ue5_data_model_anim_returns_unsupported() {
+        let mut pkg = dummy_anim_pkg(&["None", "DataModel", "ObjectProperty"], 522);
+        pkg.header.file_version_ue5 = 1017;
+        pkg.header.version = 1017;
+        let mut anim_data = Vec::new();
+        anim_data.push(0x00); // UE5.4+ class serialization control byte
+        write_ue54_scalar_prop(&mut anim_data, 1, 2, &1i32.to_le_bytes());
+        write_fname(&mut anim_data, 0); // None terminator
+        anim_data.extend_from_slice(&0i32.to_le_bytes()); // bHasGuid = false
+        anim_data.extend_from_slice(&[0u8; 16]); // SkeletonGuid
+        anim_data.extend_from_slice(&[0u8, 0u8]); // FStripDataFlags (unstripped editor data)
+        anim_data.extend_from_slice(&0i32.to_le_bytes()); // RawAnimationData count = 0
+        anim_data.extend_from_slice(&0i32.to_le_bytes()); // SourceRawAnimationData count = 0
+        pkg.exports[0].object_name = "EditorDataModelAnim".into();
+        pkg.exports[0].serial_size = anim_data.len() as i64;
+        pkg.exports[0].serial_offset = 0;
+        let target = test_skeleton(&["root"]);
+        let err = read_anim_sequence(&pkg, &pkg.exports[0], &anim_data, &target, None).unwrap_err();
+        assert!(
+            matches!(err, ParseError::Unsupported(ref msg) if msg.contains("AnimationSequencerDataModel")),
+            "expected Unsupported DataModel diagnostic, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_ue5_data_model_tail_returns_unexpected_eof() {
+        let mut pkg = dummy_anim_pkg(&["None", "DataModelInterface", "ObjectProperty"], 522);
+        pkg.header.file_version_ue5 = 1017;
+        pkg.header.version = 1017;
+        let mut anim_data = Vec::new();
+        anim_data.push(0x00); // UE5.4+ class serialization control byte
+        write_ue54_scalar_prop(&mut anim_data, 1, 2, &1i32.to_le_bytes());
+        write_fname(&mut anim_data, 0); // None terminator
+        anim_data.extend_from_slice(&0i32.to_le_bytes()); // bHasGuid = false
+        anim_data.extend_from_slice(&[0u8; 16]); // SkeletonGuid
+        anim_data.extend_from_slice(&[1u8, 0u8]); // FStripDataFlags (editor stripped=1, no raw)
+        anim_data.extend_from_slice(&[0u8, 0u8]); // truncated 2-byte bSerializeCompressedData tail
+        pkg.exports[0].object_name = "TruncatedTailAnim".into();
+        pkg.exports[0].serial_size = anim_data.len() as i64;
+        pkg.exports[0].serial_offset = 0;
+        let target = test_skeleton(&["root"]);
+        let err = read_anim_sequence(&pkg, &pkg.exports[0], &anim_data, &target, None).unwrap_err();
+        assert!(
+            matches!(err, ParseError::UnexpectedEof { .. }),
+            "expected UnexpectedEof on truncated tail, got {err:?}"
+        );
     }
 }
 

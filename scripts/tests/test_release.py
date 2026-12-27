@@ -6,8 +6,8 @@ import argparse
 import base64
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -65,10 +65,10 @@ class ReleaseScriptTests(unittest.TestCase):
 
         args = argparse.Namespace(dry_run=False, yes=False, gh_user=None, timeout=1)
         with (
-            mock.patch.object(rel, "gh", side_effect=fake_gh),
-            mock.patch.object(rel.Run, "ok", fake_ok),
-            mock.patch.object(rel.Run, "wait_checks", lambda *_a: None),
-            mock.patch.object(rel.Run, "guard", lambda *_a: None),
+            unittest.mock.patch.object(rel, "gh", side_effect=fake_gh),
+            unittest.mock.patch.object(rel.Run, "ok", fake_ok),
+            unittest.mock.patch.object(rel.Run, "wait_checks", lambda *_a: None),
+            unittest.mock.patch.object(rel.Run, "guard", lambda *_a: None),
         ):
             rel.Run(args).step_bump("9.9.9")
 
@@ -126,7 +126,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 return {"default_branch": "main"}
             return {}
 
-        with mock.patch.object(rel, "gh", side_effect=fake_gh):
+        with unittest.mock.patch.object(rel, "gh", side_effect=fake_gh):
             rc = rel.cmd_tidy_branches(argparse.Namespace(gh_user=None, yes=True))
 
         self.assertEqual(rc, 0)

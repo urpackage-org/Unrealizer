@@ -895,6 +895,7 @@ fn loose_model_advice(path: &Path, p: &str) -> String {
             format!(
                 "UE1 vertex mesh {name}: {tris} triangles, {frames} frames, {skins} skin(s){from}{seq}\n    unrealizer render {p} -o {stem}.png\n    unrealizer convert {p} --to gltf -o {stem}",
                 name = m.mesh.name,
+                p = p,
                 tris = m.mesh.indices.len() / 3,
                 frames = m.mesh.morph_targets.len() + 1,
                 from = m

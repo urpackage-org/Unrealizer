@@ -8,7 +8,11 @@ targets = [
 all-features = false
 
 [advisories]
-ignore = []
+ignore = [
+    # Transitive Linux-only dependency (eframe -> accesskit_unix -> atspi -> zbus 5.19.0).
+    # Upstream accesskit_unix/atspi do not yet support zbus 6.9+; remove once upgraded.
+    "RUSTSEC-2026-0724",
+]
 
 [licenses]
 confidence-threshold = 0.8

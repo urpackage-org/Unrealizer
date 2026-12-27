@@ -63,7 +63,10 @@ pub fn load_ue2_closure_at(
                 closure.character.animations = sequences;
             }
             Err(ParseError::Uc2ExternalAnimation) => {
-                note_skipped_xpr_animation(&mut closure.report, &export.object_name);
+                note_skipped_xpr_animation(&mut closure.report, &export.object_name, None);
+            }
+            Err(ParseError::Uc2ExternalAnimationUnreadable(reason)) => {
+                note_skipped_xpr_animation(&mut closure.report, &export.object_name, Some(&reason));
             }
             Err(err) => return Err(err),
         }
@@ -73,12 +76,14 @@ pub fn load_ue2_closure_at(
     Ok(closure)
 }
 
-fn note_skipped_xpr_animation(report: &mut FidelityReport, name: &str) {
-    report.loss(
-        FidelitySeverity::Lossy,
-        "animation",
-        format!("Skipped {name}: animation keys are stored in an Xbox .xpr file"),
-    );
+fn note_skipped_xpr_animation(report: &mut FidelityReport, name: &str, reason: Option<&str>) {
+    let message = match reason {
+        Some(reason) => {
+            format!("Skipped {name}: Xbox .xpr animation could not be read ({reason})")
+        }
+        None => format!("Skipped {name}: animation keys are stored in an Xbox .xpr file"),
+    };
+    report.loss(FidelitySeverity::Lossy, "animation", message);
 }
 
 /// Fill slots left unresolved by [`load_ue2_closure`] by following their
@@ -158,7 +163,10 @@ pub fn resolve_ue2_slots_from_search(
                     ) {
                         Ok(sequences) => closure.character.animations = sequences,
                         Err(ParseError::Uc2ExternalAnimation) => {
-                            note_skipped_xpr_animation(&mut closure.report, ext);
+                            note_skipped_xpr_animation(&mut closure.report, ext, None);
+                        }
+                        Err(ParseError::Uc2ExternalAnimationUnreadable(reason)) => {
+                            note_skipped_xpr_animation(&mut closure.report, ext, Some(&reason));
                         }
                         Err(_) => {}
                     }
@@ -2779,9 +2787,36 @@ mod tests {
 
         pkg.exports[1].serial_size -= 4; // Truncate the external flag.
         assert!(matches!(
-            load_ue2_closure(source, &pkg, &data, None, &[]),
+            load_ue2_closure(source.clone(), &pkg, &data, None, &[]),
             Err(ParseError::UnexpectedEof { .. })
         ));
+        pkg.exports[1].serial_size += 4;
+
+        // Corrupt companion bundle should degrade gracefully with a loss note instead of aborting.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "unrealizer-char-xpr-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let anims = temp_root.join("XboxAnimations");
+        let textures = temp_root.join("XboxTextures");
+        std::fs::create_dir_all(&anims).unwrap();
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(textures.join("WeaponMoves_a_uma.xpr"), b"NOPE0123456789").unwrap();
+        pkg.source_dir = Some(anims);
+        let closure = load_ue2_closure(source, &pkg, &data, None, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&temp_root);
+        assert_eq!(closure.character.mesh.name, "Weapon");
+        assert!(closure.character.animations.is_empty());
+        assert_eq!(closure.report.dropped.len(), 1);
+        assert!(
+            closure.report.dropped[0].contains("could not be read"),
+            "unexpected loss note: {:?}",
+            closure.report.dropped
+        );
     }
 
     #[test]

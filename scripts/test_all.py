@@ -82,6 +82,7 @@ def run(cmd: list[str], log_path: Path, env: dict | None = None, cwd: Path = ROO
                     os.killpg(p.pid, signal.SIGKILL)  # children may also hold stdout open
                 timed_out = True
             except ProcessLookupError:
+                # Process or process group already exited before the kill signal arrived.
                 pass
 
         timer = threading.Timer(timeout, expire) if timeout else None

@@ -91,7 +91,11 @@ for name in sorted(os.listdir(src)):
     anim_dir = os.path.join(folder, found[0][:-4] + "_Anims")
     anim_files = sorted(f for f in os.listdir(anim_dir) if f.endswith(".fbx")) if os.path.isdir(anim_dir) else []
     rates_path = os.path.join(anim_dir, "unreal_import_rates.json")
-    rates = json.load(open(rates_path)) if os.path.isfile(rates_path) else {}
+    if os.path.isfile(rates_path):
+        with open(rates_path) as f:
+            rates = json.load(f)
+    else:
+        rates = {}
     anim_out = {}
     for fname in anim_files:
         stem = fname[:-4]

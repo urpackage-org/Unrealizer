@@ -37,7 +37,11 @@ from mathutils.kdtree import KDTree
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 ORIG, PORT, OUT = argv[0], argv[1], argv[2]
 opt = {argv[i]: argv[i + 1] for i in range(3, len(argv) - 1) if argv[i].startswith("--")}
-SLOTS = json.load(open(opt["--slots"])) if "--slots" in opt else {}
+if "--slots" in opt:
+    with open(opt["--slots"]) as f:
+        SLOTS = json.load(f)
+else:
+    SLOTS = {}
 MAX_CLIPS = int(opt.get("--max-clips", "0"))
 NFRAMES = int(opt.get("--frames", "6"))
 os.makedirs(OUT, exist_ok=True)
@@ -311,7 +315,8 @@ result = {"orig": ORIG, "port": PORT, "height": height, "scale_fit": s,
           "matched_bones": len(matched), "orig_only_bones": sorted(set(a_bones) - set(b_bones))[:40],
           "port_only_bones": sorted(set(b_bones) - set(a_bones))[:40],
           "weights": weights, "clips": clips, "slots": slots, "joint_rotate": rot}
-json.dump(result, open(os.path.join(OUT, "audit.json"), "w"), indent=1)
+with open(os.path.join(OUT, "audit.json"), "w") as f:
+    json.dump(result, f, indent=1)
 
 bad_clips = sorted(clips.items(), key=lambda kv: -kv[1]["max_deg"])
 lines = [f"# Blender audit: {os.path.basename(PORT)} vs {os.path.basename(ORIG)}", "",
@@ -325,5 +330,6 @@ lines += ["", "## UT2004 slots vs their Unreal II clip", ""]
 lines += [f"- {k} <- {v['from']}: {v['max_deg']} deg {v['worst']}" for k, v in sorted(slots.items(), key=lambda kv: -kv[1]["max_deg"])]
 lines += ["", "## Joint rotate test (overlap of moved skin, 1 = same)", ""]
 lines += [f"- {j}: {r['overlap']} (port {r['port_moved']}, orig {r['orig_moved']})" for j, r in rot.items()]
-open(os.path.join(OUT, "audit.md"), "w").write("\n".join(lines) + "\n")
+with open(os.path.join(OUT, "audit.md"), "w") as f:
+    f.write("\n".join(lines) + "\n")
 print("AUDIT_DONE", os.path.join(OUT, "audit.md"))

@@ -845,6 +845,11 @@ mod tests {
         out
     }
 
+    /// Repeated-byte keys and IVs for synthetic test containers.
+    fn fill_test_bytes<const N: usize>(byte: u8) -> [u8; N] {
+        std::array::from_fn(|_| byte)
+    }
+
     fn aes256_encrypt_ecb(key: &[u8; 32], data: &mut [u8]) {
         use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
         let cipher = aes::Aes256::new(GenericArray::from_slice(key));
@@ -1145,7 +1150,7 @@ mod tests {
 
     #[test]
     fn reads_ue56_aes_ctr_indexed_utoc_and_ucas() {
-        let key_bytes = [0x37u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x37);
         let key = AesKey::from_bytes(&key_bytes);
 
         for pad_trailing in [true, false] {
@@ -1174,7 +1179,7 @@ mod tests {
 
     #[test]
     fn reads_ue56_aes_ctr_signed_and_v11_patch_containers() {
-        let key_bytes = [0x5Cu8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x5C);
         let key = AesKey::from_bytes(&key_bytes);
 
         let signed = build_synthetic_container(
@@ -1214,7 +1219,7 @@ mod tests {
 
     #[test]
     fn reads_ue56_aes_ctr_non_indexed_by_chunk_id() {
-        let key_bytes = [0x91u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x91);
         let key = AesKey::from_bytes(&key_bytes);
         let syn = build_synthetic_container(
             &key_bytes,
@@ -1251,7 +1256,7 @@ mod tests {
 
     #[test]
     fn reads_ue56_aes_ctr_multi_partition() {
-        let key_bytes = [0xA4u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0xA4);
         let key = AesKey::from_bytes(&key_bytes);
         let syn = build_synthetic_container(
             &key_bytes,
@@ -1273,7 +1278,7 @@ mod tests {
 
     #[test]
     fn aes_ctr_validates_ivs_even_without_encrypted_flag() {
-        let key_bytes = [0x11u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x11);
         let syn = build_synthetic_container(
             &key_bytes,
             &SyntheticConfig {
@@ -1296,8 +1301,8 @@ mod tests {
 
     #[test]
     fn aes_ctr_error_paths() {
-        let key_bytes = [0x22u8; 32];
-        let wrong_key = AesKey::from_bytes(&[0x55u8; 32]);
+        let key_bytes = fill_test_bytes::<32>(0x22);
+        let wrong_key = AesKey::from_bytes(&fill_test_bytes(0x55));
 
         // 1. Indexed CTR without key -> Unsupported ("--aes-key").
         let indexed = build_synthetic_container(&key_bytes, &SyntheticConfig::default());
@@ -1420,7 +1425,7 @@ mod tests {
 
     #[test]
     fn preserves_unencrypted_and_aes_ecb_containers() {
-        let key_bytes = [0x77u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x77);
         let key = AesKey::from_bytes(&key_bytes);
 
         // Unencrypted v5 & v10
@@ -1568,7 +1573,7 @@ mod tests {
     #[test]
     fn rejects_invalid_filename_index() {
         let syn = build_synthetic_container(
-            &[0; 32],
+            &fill_test_bytes(0),
             &SyntheticConfig {
                 flags: FLAG_INDEXED,
                 encryption_method: ENC_NONE,
@@ -1692,7 +1697,7 @@ mod tests {
 
     #[test]
     fn v10_and_v11_non_ctr_ignore_header_iv_count_and_unencrypted_method_byte() {
-        let key_bytes = [0x61u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x61);
         let key = AesKey::from_bytes(&key_bytes);
 
         for version in [VER_CONTAINER_ENCRYPTION_METHOD, VER_TOC_PATCH_FLAGS] {
@@ -1769,7 +1774,7 @@ mod tests {
 
     #[test]
     fn v12_allows_plain_unencrypted_and_rejects_encrypted_signed_patch_or_ctr() {
-        let key_bytes = [0x44u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x44);
         let key = AesKey::from_bytes(&key_bytes);
 
         // Plain unencrypted v12 parses cleanly (even with legacy non-zero bytes at 81/104)
@@ -1828,13 +1833,13 @@ mod tests {
 
     #[test]
     fn aes_ctr_zero_dir_index_and_zero_blocks_and_ecb_unaligned_dir_index() {
-        let key_bytes = [0x88u8; 32];
+        let key_bytes = fill_test_bytes::<32>(0x88);
         let key = AesKey::from_bytes(&key_bytes);
 
         // 1. FLAG_INDEXED | FLAG_ENCRYPTED + ENC_AES_CTR with directory_index_size == 0
         //    expected_ivs = 1 (block) + 1 (dir index flag) = 2
-        let iv_block = [0x11u8; 12];
-        let iv_index = [0x22u8; 12];
+        let iv_block = fill_test_bytes::<12>(0x11);
+        let iv_index = fill_test_bytes::<12>(0x22);
         let payload = b"ctr-zero-dir-index";
         let mut encrypted_block = payload.to_vec();
         key.decrypt_ctr(&iv_block, &mut encrypted_block);

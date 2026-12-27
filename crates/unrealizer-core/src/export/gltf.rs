@@ -692,8 +692,12 @@ pub fn export_resolved_level_with_scale(
             IrLightKind::Sky => continue,
         };
         let light_idx = punctual_lights.len();
-        let color = light.color.map(|c| sanitize(c, 1.0).clamp(0.0, 1.0));
-        let intensity = sanitize(light.intensity, 1.0).max(0.0);
+        // glTF caps light colour at 1: HDR brightness moves into intensity,
+        // which keeps the hue.
+        let rgb = light.color.map(|c| hdr_channel(c, 1.0));
+        let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1.0);
+        let color = rgb.map(|c| c / peak);
+        let intensity = (hdr_channel(light.intensity, 1.0) * peak).min(f32::MAX);
         let radius = sanitize(light.radius, 0.0).max(0.0);
         let mut entry = serde_json::json!({
             "name": light.name,
@@ -701,8 +705,12 @@ pub fn export_resolved_level_with_scale(
             "color": color,
             "intensity": intensity,
         });
-        if matches!(light.kind, IrLightKind::Point | IrLightKind::Spot) && radius > 0.0 {
-            entry["range"] = serde_json::json!(radius * scale_to_m);
+        let scaled_range = radius * scale_to_m;
+        if matches!(light.kind, IrLightKind::Point | IrLightKind::Spot)
+            && scaled_range.is_finite()
+            && scaled_range > 0.0
+        {
+            entry["range"] = serde_json::json!(scaled_range);
         }
         if light.kind == IrLightKind::Spot {
             let outer = sanitize(light.outer_cone_deg, 44.0)
@@ -721,10 +729,11 @@ pub fn export_resolved_level_with_scale(
 
         let rotation = matches!(light.kind, IrLightKind::Spot | IrLightKind::Directional)
             .then(|| light_rotator_to_gltf_quat(light.rotation));
+        let location = light.location.map(|c| sanitize(c, 0.0));
         children.push(doc.nodes.len() as u32);
         doc.nodes.push(GltfNode {
             name: Some(light.name.clone()),
-            translation: Some(transform_position(light.location, scale_to_m)),
+            translation: Some(transform_position(location, scale_to_m).map(|c| sanitize(c, 0.0))),
             rotation,
             extras: Some(serde_json::json!({ "class": light.class })),
             extensions: Some(serde_json::json!({
@@ -832,6 +841,25 @@ pub(crate) fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
 // ---------------------------------------------------------------------------
 // Coordinate conversion (UEViewer ExportGLTF.cpp)
 // ---------------------------------------------------------------------------
+
+/// A glTF factor in `[0, 1]`. A non-finite source value becomes `fallback`:
+/// serde_json writes NaN and infinity as `null`, which glTF rejects.
+fn unit_factor(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+/// A finite, non-negative value that may exceed 1 (HDR colour or intensity).
+fn hdr_channel(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        fallback
+    }
+}
 
 fn alpha_mode_for(blend_mode: BlendMode) -> &'static str {
     match blend_mode {
@@ -1725,16 +1753,16 @@ impl Document {
                 Some(m) => {
                     let am = alpha_mode_for(m.blend_mode);
                     (
-                        m.base_color_tint,
-                        m.roughness,
-                        m.metallic,
+                        m.base_color_tint.map(|c| unit_factor(c, 1.0)),
+                        unit_factor(m.roughness, 0.8),
+                        unit_factor(m.metallic, 0.0),
                         am,
-                        (am == "MASK").then_some(m.alpha_cutoff),
+                        (am == "MASK").then(|| hdr_channel(m.alpha_cutoff, 0.5)),
                         m.two_sided,
                         [
-                            m.emissive_color[0],
-                            m.emissive_color[1],
-                            m.emissive_color[2],
+                            hdr_channel(m.emissive_color[0], 0.0),
+                            hdr_channel(m.emissive_color[1], 0.0),
+                            hdr_channel(m.emissive_color[2], 0.0),
                         ],
                         m.unlit,
                         m.emissive_map.is_some(),
@@ -2902,6 +2930,142 @@ mod tests {
             let outer = khr_lights[1]["spot"]["outerConeAngle"].as_f64().unwrap();
             assert!(inner >= 0.0 && inner < outer && outer <= std::f64::consts::FRAC_PI_2);
         }
+    }
+
+    #[test]
+    fn out_of_range_material_factors_stay_valid_gltf() {
+        let mut high = IrMaterial::new("High");
+        high.blend_mode = BlendMode::Masked;
+        high.base_color_tint = [4.0, -1.0, 0.5, 2.0];
+        high.roughness = 3.0;
+        high.metallic = -2.0;
+        high.alpha_cutoff = 1.5;
+        high.emissive_color = [8.0, -3.0, 2.0, 1.0];
+
+        let mut broken = IrMaterial::new("NonFinite");
+        broken.blend_mode = BlendMode::Masked;
+        broken.base_color_tint = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        broken.roughness = f32::NAN;
+        broken.metallic = f32::INFINITY;
+        broken.alpha_cutoff = f32::NAN;
+        broken.emissive_color = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0];
+
+        let mut closure = two_slot_closure();
+        closure.materials = vec![Some(high), Some(broken)];
+        closure.textures = vec![None, None];
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+
+        let high = &json["materials"][0];
+        let pbr = &high["pbrMetallicRoughness"];
+        assert_eq!(
+            pbr["baseColorFactor"],
+            serde_json::json!([1.0, 0.0, 0.5, 1.0])
+        );
+        assert_eq!(pbr["roughnessFactor"], 1.0);
+        assert_eq!(pbr["metallicFactor"], 0.0);
+        assert_eq!(high["alphaCutoff"], 1.5);
+        assert_eq!(high["emissiveFactor"], serde_json::json!([1.0, 0.0, 0.25]));
+        assert_eq!(
+            high["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+            8.0
+        );
+
+        let broken = &json["materials"][1];
+        let pbr = &broken["pbrMetallicRoughness"];
+        assert_eq!(
+            pbr["baseColorFactor"],
+            serde_json::json!([1.0, 1.0, 1.0, 1.0])
+        );
+        assert!((pbr["roughnessFactor"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(pbr["metallicFactor"], 0.0);
+        assert_eq!(broken["alphaCutoff"], 0.5);
+        assert!(broken.get("emissiveFactor").is_none());
+        assert!(broken.get("extensions").is_none());
+
+        let mut negative = IrMaterial::new("NegativeCutoff");
+        negative.blend_mode = BlendMode::Masked;
+        negative.alpha_cutoff = -0.25;
+        let mut neg_closure = two_slot_closure();
+        neg_closure.materials = vec![Some(negative), None];
+        neg_closure.textures = vec![None, None];
+        let neg_doc = export_closure(&neg_closure, "char.bin", "textures").expect("export closure");
+        let neg_json: serde_json::Value = serde_json::from_str(&neg_doc.json).unwrap();
+        assert_eq!(neg_json["materials"][0]["alphaCutoff"], 0.0);
+    }
+
+    #[test]
+    fn out_of_range_lights_fold_hdr_into_intensity() {
+        use crate::ir::{IrLight, IrLightKind};
+
+        let light = |color, intensity, radius, location| IrLight {
+            name: "Light".into(),
+            class: "PointLight".into(),
+            kind: IrLightKind::Point,
+            location,
+            rotation: [0; 3],
+            color,
+            intensity,
+            radius,
+            inner_cone_deg: 0.0,
+            outer_cone_deg: 0.0,
+            lower_color: None,
+            lower_brightness: None,
+        };
+        let level = IrLevel {
+            meters_per_uu: 2.0,
+            lights: vec![
+                light([4.0, 2.0, -1.0], 3.0, 10.0, [0.0; 3]),
+                light(
+                    [f32::NAN, f32::INFINITY, 0.5],
+                    f32::NAN,
+                    f32::MAX,
+                    [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+                ),
+                light([2.0, 2.0, 2.0], f32::MAX, 0.0, [0.0; 3]),
+                light([0.5, 0.25, 0.0], -5.0, 0.0, [0.0; 3]),
+            ],
+            ..Default::default()
+        };
+        let doc =
+            export_level_with_scale(&level, "m.bin", "tex", ExportScaleMode::Physical).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let lights = &json["extensions"]["KHR_lights_punctual"]["lights"];
+
+        assert_eq!(lights[0]["color"], serde_json::json!([1.0, 0.5, 0.0]));
+        assert_eq!(lights[0]["intensity"], 12.0);
+        assert_eq!(lights[0]["range"], 20.0);
+        assert_eq!(lights[1]["color"], serde_json::json!([1.0, 1.0, 0.5]));
+        assert_eq!(lights[1]["intensity"], 1.0);
+        assert!(lights[1].get("range").is_none());
+        let bad_node = &json["nodes"][2];
+        assert_eq!(bad_node["translation"], serde_json::json!([0.0, 0.0, 0.0]));
+        assert_eq!(lights[2]["color"], serde_json::json!([1.0, 1.0, 1.0]));
+        assert_eq!(lights[2]["intensity"].as_f64().unwrap() as f32, f32::MAX);
+        assert_eq!(lights[3]["color"], serde_json::json!([0.5, 0.25, 0.0]));
+        assert_eq!(lights[3]["intensity"], 0.0);
+
+        // Scaled range underflow to 0.0 must also be omitted.
+        let underflow_level = IrLevel {
+            meters_per_uu: 0.01,
+            lights: vec![light([1.0, 1.0, 1.0], 1.0, f32::from_bits(1), [0.0; 3])],
+            ..Default::default()
+        };
+        let underflow_doc =
+            export_level_with_scale(&underflow_level, "m.bin", "tex", ExportScaleMode::Physical)
+                .unwrap();
+        let underflow_json: serde_json::Value = serde_json::from_str(&underflow_doc.json).unwrap();
+        assert!(
+            underflow_json["extensions"]["KHR_lights_punctual"]["lights"][0]
+                .get("range")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn meshes_carry_no_vertex_colour_attribute() {
+        let doc = export_mesh(&two_slot_character().mesh, "quad.bin").unwrap();
+        assert!(!doc.json.contains("COLOR_0"));
     }
 
     #[test]

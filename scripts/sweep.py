@@ -290,18 +290,17 @@ def extract_gdrom(cue: Path, dest: Path) -> str | None:
         n = f.stat().st_size // 2352
         tracks.append((lba, n, f, mode.startswith("MODE1")))
         lba += n
-    handles: dict[Path, object] = {}
-
     def read(sector: int, size: int) -> bytes:
         out = bytearray()
         while len(out) < size:
             t = next((t for t in tracks if t[0] <= sector < t[0] + t[1] and t[3]), None)
             if t is None:
                 raise ValueError(f"sector {sector} is outside the data tracks")
-            fh = handles.get(t[2]) or handles.setdefault(t[2], open(t[2], "rb"))
-            fh.seek((sector - t[0]) * 2352 + 16)  # raw sector: 16 header bytes, 2048 data
-            out += fh.read(2048)
-            sector += 1
+            with open(t[2], "rb") as fh:
+                while len(out) < size and t[0] <= sector < t[0] + t[1]:
+                    fh.seek((sector - t[0]) * 2352 + 16)  # raw sector: 16 header bytes, 2048 data
+                    out += fh.read(2048)
+                    sector += 1
         return bytes(out[:size])
 
     def walk(extent: int, size: int, folder: Path) -> None:
@@ -329,9 +328,6 @@ def extract_gdrom(cue: Path, dest: Path) -> str | None:
         walk(struct.unpack_from("<I", pvd, 158)[0], struct.unpack_from("<I", pvd, 166)[0], dest)
     except (OSError, ValueError, struct.error, IndexError) as e:
         return f"{cue.name}: {e}"
-    finally:
-        for fh in handles.values():
-            fh.close()
     return None
 
 
@@ -548,6 +544,7 @@ def open_image(path: Path, tries: int = 3):
             if k == tries - 1:
                 raise
             time.sleep(0.5)
+    return None
 
 
 def check_png(png: Path) -> dict:

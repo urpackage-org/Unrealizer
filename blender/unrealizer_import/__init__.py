@@ -9,7 +9,7 @@ come across as they are in the glTF.
 bl_info = {
     "name": "Unrealizer Importer",
     "author": "Unrealizer contributors",
-    "version": (0, 3, 36),
+    "version": (0, 3, 37),
     "blender": (4, 2, 0),
     "location": "File > Import > Unreal Package (Unrealizer)",
     "description": "Import UT99, UT2004, Unreal II, UT3, UE4 and UE5 characters, weapons, meshes and maps",
@@ -233,6 +233,7 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
             try:
                 kind, _ = _cached_assets(cli.find_binary(_prefs(context).binary), package, **opts)
             except (cli.UnrealizerError, OSError, subprocess.TimeoutExpired):
+                # Keep kind=None so the panel still draws if probing fails or times out.
                 pass
         if kind:
             layout.label(text={"map": "Map", "mesh": "Character / weapon / mesh", "static": "Static mesh"}[kind])

@@ -810,6 +810,7 @@ def run_engine_soak(
             try:
                 os.killpg(srv.pid, signal.SIGKILL)
             except ProcessLookupError:
+                # Server process group already exited before the kill signal arrived.
                 pass
             if isinstance(exc, subprocess.TimeoutExpired):
                 raise RuntimeError("UT2004 soak server timed out after 90s") from exc

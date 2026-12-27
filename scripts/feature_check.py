@@ -332,6 +332,7 @@ def mcp_checks(c: Checker, gid, root, mesh_pkg, mesh, tex_pkg, tex, sm_pkg, sm, 
             m = json.loads(line)
             replies[m.get("id")] = m
         except ValueError:
+            # Ignore non-JSON diagnostic lines on stdout.
             pass
     tools = replies.get(1, {}).get("result", {}).get("tools", [])
     c.record("mcp-tools-list", gid, "pass" if tools else "fail", f"{len(tools)} tools listed", secs=time.time() - t)

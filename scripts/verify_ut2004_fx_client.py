@@ -1155,8 +1155,8 @@ def compile_probe(names: list[str], gib_parity: int = 0, views: int = 1, src: st
     out = MATRIX_SB / "System/UnrealizerFxProbe.u"
     out.unlink(missing_ok=True)
     env = dict(os.environ, WINEDEBUG="-all")
-    r = subprocess.run(["wine", "UCC.exe", "make"], cwd=MATRIX_SB / "System", env=env,
-                       capture_output=True, text=True, timeout=300)
+    subprocess.run(["wine", "UCC.exe", "make"], cwd=MATRIX_SB / "System", env=env,
+                   capture_output=True, text=True, timeout=300)
     if not out.is_file():
         log = (MATRIX_SB / "System/UCC.log").read_text(errors="replace")
         raise SystemExit("probe compile failed:\n" + "\n".join(l for l in log.splitlines() if "Error" in l)[:2000])

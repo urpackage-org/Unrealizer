@@ -201,10 +201,15 @@ mod tests {
         assert_eq!(partial, plaintext[..53]);
     }
 
+    /// Repeated-byte keys and IVs for synthetic test vectors.
+    fn fill_test_bytes<const N: usize>(byte: u8) -> [u8; N] {
+        std::array::from_fn(|_| byte)
+    }
+
     #[test]
     fn ctr_handles_empty_and_unaligned_slices() {
-        let key = AesKey::from_bytes(&[0x42; 32]);
-        let iv = [0x11; 12];
+        let key = AesKey::from_bytes(&fill_test_bytes(0x42));
+        let iv = fill_test_bytes::<12>(0x11);
 
         let mut empty = [];
         key.decrypt_ctr_from(&iv, u32::MAX, &mut empty);
@@ -221,8 +226,8 @@ mod tests {
 
     #[test]
     fn ctr_distinct_ivs_produce_distinct_ciphertexts() {
-        let key = AesKey::from_bytes(&[0x24; 32]);
-        let iv_a = [0x01; 12];
+        let key = AesKey::from_bytes(&fill_test_bytes(0x24));
+        let iv_a = fill_test_bytes::<12>(0x01);
         let mut iv_b = iv_a;
         iv_b[11] ^= 0x01;
 
@@ -236,8 +241,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "overflow")]
     fn ctr_panics_on_counter_overflow() {
-        let key = AesKey::from_bytes(&[0x24; 32]);
-        let iv = [0x01; 12];
+        let key = AesKey::from_bytes(&fill_test_bytes(0x24));
+        let iv = fill_test_bytes::<12>(0x01);
         let mut buf = [0u8; 17];
         key.decrypt_ctr_from(&iv, u32::MAX, &mut buf);
     }

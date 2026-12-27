@@ -24,7 +24,8 @@ POS_TOL = 0.01  # cm
 
 def read_fbx(path):
     """Top-level node list of a binary FBX: (name, props, children)."""
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     assert data.startswith(b"Kaydara FBX Binary"), "binary FBX expected"
     version = struct.unpack_from("<I", data, 23)[0]
     wide = version >= 7500
@@ -128,7 +129,8 @@ def best_frame(src, dst):
 def main():
     fbx_path, dump_path = sys.argv[1:3]
     verts, weights, heads = fbx_skin(fbx_path)
-    dump = json.load(open(dump_path))
+    with open(dump_path) as f:
+        dump = json.load(f)
     ue = [(tuple(p), {fold(b): w for b, w in bw}) for p, bw in dump["verts"]]
     to_ue, perm, signs = best_frame(verts, [p for p, _ in ue])
 

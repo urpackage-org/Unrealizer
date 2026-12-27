@@ -2,6 +2,15 @@
 
 Every Unrealizer release, newest first, from its release notes. Downloads are on [Releases](https://github.com/urpackage-org/Unrealizer/releases).
 
+## v0.3.37 (2026-12-27)
+
+Unrealizer v0.3.37 unlocks Unreal Championship 2 Xbox compact sound banks and external weapon animations, hardens glTF 2.0 color export and UE5.9 compatibility, addresses 50 CodeQL security and code-quality alerts across Rust and Python, and updates core Rust dependencies.
+
+What changed:
+- Classic Xbox console parity (UC2 / UC1): added compact XACT WBND v3 entry support (`assets/xact.rs`), unlocking 177 previously unreadable UC2 `.xwb` banks (7,211 WAVs across 182 of 183 banks, with clean `Unsupported` reporting for WMA), added UC2 Xbox `_uma.xpr` external animation loading (`assets/ue2/anim.rs` and `xpr.rs`, unlocking 376 animations across 24/24 `XboxAnimations/K_Weapons.ukx` weapons), and updated `docs/games.md` / game catalog notes for UC1, UC2, and UE5.
+- glTF 2.0 and UE5.9 compatibility: clamped `baseColorFactor`, `roughnessFactor`, and `metallicFactor` to `[0.0, 1.0]` with finite-float guards, kept `alphaCutoff` finite and `>= 0.0` (no upper bound in glTF 2.0), folded HDR `KHR_lights_punctual` light color peaks into `intensity` to preserve hue and satisfy the Khronos glTF validator, added finite scaled light `range` and position guards, and returned a clear `Unsupported` diagnostic for uncooked UE5 `AnimationSequencerDataModel` sequences with no cooked compressed tracks.
+- Security and code quality: addresses 50 CodeQL alerts across Rust (bounded loopback bridge test reads, renamed UI widget ID parameters, test vector helpers, explicit format args) and Python scripts/Blender add-on (context-managed file I/O, dead code removal, clean exception handling), and updated `tracing`, `tracing-subscriber`, `oozextract`, `libc`, and `ab_glyph` in `Cargo.lock`.
+
 ## v0.3.36 (2026-12-25)
 
 Unrealizer v0.3.36 is a deep stability and accuracy release fixing over 70 issues across file safety, UE1 to UE5 asset readers, UT2004 character porting, the 3D viewer, UnrealScript editing, CLI/MCP, 3D printing, and release scripts.

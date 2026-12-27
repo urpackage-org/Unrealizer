@@ -13,8 +13,8 @@
 | Unreal Tournament 2003 | `ut2003` | yes | yes | yes | yes | yes | yes |
 | Unreal II: The Awakening | `unreal2` | yes | yes | yes | yes | yes | yes |
 | Unreal Tournament 2004 | `ut2004` | yes | yes | yes | yes | yes | yes |
-| Unreal Championship (Xbox) | `uc1` | yes | part | part | part | yes | - |
-| Unreal Championship 2 (Xbox) | `uc2` | yes | part | part | part | yes | - |
+| Unreal Championship (Xbox) | `uc1` | yes | part | part | part | yes | part |
+| Unreal Championship 2 (Xbox) | `uc2` | yes | yes | part | part | yes | part |
 | Unreal Tournament 3 | `ut3` | yes | yes | yes | yes | yes | yes |
 | Unreal Tournament 3 (PS3) | `ut3-ps3` | yes | yes | yes | yes | yes | yes |
 | Unreal Tournament 3 (Xbox 360) | `ut3-xbox360` | yes | yes | yes | yes | yes | yes |

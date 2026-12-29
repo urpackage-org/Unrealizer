@@ -37,7 +37,10 @@ jobs:
       - name: Fuzz ${{ matrix.target }}
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }} fuzz/artifacts/${{ matrix.target }}
-          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- \
+          # cargo-fuzz builds for its own target by default, and the prebuilt one is
+          # musl, which the sanitizer can't use.
+          cargo fuzz run --fuzz-dir fuzz --target x86_64-unknown-linux-gnu \
+            ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- \
             -max_total_time=${{ github.event.inputs.seconds || '900' }} -max_len=1048576 -rss_limit_mb=4096 -timeout=20
       - name: Upload crashes
         if: failure()

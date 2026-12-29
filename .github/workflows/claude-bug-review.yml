@@ -12,8 +12,11 @@ permissions:
   issues: write
   id-token: write
 
+# This is checked before the job's `if`, so a comment that starts no review
+# would still cancel a running one. Pushes and `@claude` comments from people on
+# the project share the PR's group. Every other comment gets a group of its own.
 concurrency:
-  group: claude-bug-review-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  group: claude-bug-review-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}-${{ github.event_name == 'issue_comment' && !(contains(github.event.comment.body, '@claude') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) && github.run_id || 'review' }}
   cancel-in-progress: true
 
 jobs:

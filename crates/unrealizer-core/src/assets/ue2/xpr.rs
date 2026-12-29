@@ -4,6 +4,7 @@
 //! end of the 12-byte file header. GPU payload offsets are relative to the
 //! start of the sector-aligned data block.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -15,6 +16,7 @@ use crate::ir::{IrTexture, IrTextureMip};
 const FILE_HEADER_SIZE: usize = 12;
 const MAX_XPR_HEADER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XPR_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_XPR_NAME_BYTES: usize = 256;
 const RESOURCE_TYPE_MASK: u32 = 0x0007_0000;
 const PALETTE: u32 = 0x0003_0000;
 const TEXTURE: u32 = 0x0004_0000;
@@ -88,6 +90,7 @@ fn resources(header: &[u8]) -> Result<Vec<Resource<'_>>> {
                 .and_then(|bytes| {
                     bytes
                         .iter()
+                        .take(MAX_XPR_NAME_BYTES + 1)
                         .position(|&byte| byte == 0)
                         .map(|end| &bytes[..end])
                 })
@@ -382,6 +385,14 @@ pub fn read_xpr_textures(data: &[u8]) -> Result<Vec<(String, IrTexture)>> {
             word(resource.descriptor, 0).is_ok_and(|common| common & RESOURCE_TYPE_MASK == PALETTE)
         })
         .collect();
+    // A hostile bundle can hold many P8 textures and palettes, so index the
+    // names once. The first palette with a name wins.
+    let mut palettes_by_name = HashMap::new();
+    for &palette in &palettes {
+        palettes_by_name
+            .entry(palette.name.to_ascii_lowercase())
+            .or_insert(palette);
+    }
     const MAX_TOTAL_DECODED_BYTES: usize = 512 * 1024 * 1024;
     let mut total_decoded_bytes = 0usize;
     let mut textures = Vec::new();
@@ -401,9 +412,8 @@ pub fn read_xpr_textures(data: &[u8]) -> Result<Vec<(String, IrTexture)>> {
         }
         let palette = if pixel_format == 0x0b {
             let matching_name = format!("{}_palette", resource.name);
-            let palette = palettes
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(&matching_name))
+            let palette = palettes_by_name
+                .get(&matching_name.to_ascii_lowercase())
                 .copied()
                 .or(match palettes.as_slice() {
                     [only] => Some(*only),
@@ -547,6 +557,17 @@ mod tests {
         assert!(read_xpr_textures(&bundle).unwrap().is_empty());
         bundle[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_xpr_textures(&bundle).is_err());
+    }
+
+    // Many entries can point into one long string, so the scan for each name
+    // has to stop somewhere or a small file takes minutes to read.
+    #[test]
+    fn bounds_resource_name_length() {
+        for (len, ok) in [(MAX_XPR_NAME_BYTES, true), (MAX_XPR_NAME_BYTES + 1, false)] {
+            let name = "a".repeat(len);
+            let file = xpr(&[(name.as_str(), &[4, 0])], &[0]);
+            assert_eq!(Bundle::parse(&file).is_ok(), ok, "name of {len} bytes");
+        }
     }
 
     #[test]

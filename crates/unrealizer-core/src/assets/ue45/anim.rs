@@ -416,10 +416,12 @@ where
         Vec::new()
     };
 
+    // A file cut off here must still report the truncation below.
+    let cut_short = export.serial_offset.saturating_add(export.serial_size) > data.len() as i64;
     let mut compressed = if fw_ver < 5 {
         Some(read_pre412_compressed(&mut r, &props)?)
     } else if r.remaining() == 0
-        && ctx.ue5 > 0
+        && !cut_short
         && raw_tracks.is_empty()
         && (props.get("DataModelInterface").is_some() || props.get("DataModel").is_some())
     {
@@ -3933,6 +3935,40 @@ mod tests {
         assert!(
             matches!(err, ParseError::Unsupported(ref msg) if msg.contains("AnimationSequencerDataModel")),
             "expected Unsupported DataModel diagnostic, got {err:?}"
+        );
+    }
+
+    // Early UE5 packages use file version 522 with no UE5 object version.
+    #[test]
+    fn early_ue5_data_model_anim_without_ue5_version_returns_unsupported() {
+        let pkg = dummy_anim_pkg(&["None", "DataModel", "ObjectProperty"], 522);
+        let mut anim_data = Vec::new();
+        write_int_prop(&mut anim_data, 1, 2, 1); // DataModel object reference
+        write_fname(&mut anim_data, 0); // None terminator
+        anim_data.extend_from_slice(&0i32.to_le_bytes()); // bHasGuid = false
+        anim_data.extend_from_slice(&[0u8; 16]); // SkeletonGuid
+        anim_data.extend_from_slice(&[1u8, 0u8]); // FStripDataFlags (editor stripped=1, no raw)
+
+        // A split package joins header and exports into one buffer, so the
+        // export does not start at offset zero.
+        let mut data = vec![0u8; 64];
+        data.extend_from_slice(&anim_data);
+        let mut export = pkg.exports[0].clone();
+        export.serial_offset = 64;
+        export.serial_size = anim_data.len() as i64;
+        let target = test_skeleton(&["root"]);
+        let err = read_anim_sequence(&pkg, &export, &data, &target, None).unwrap_err();
+        assert!(
+            matches!(err, ParseError::Unsupported(ref msg) if msg.contains("AnimationSequencerDataModel")),
+            "expected Unsupported DataModel diagnostic, got {err:?}"
+        );
+
+        // The same bytes from a file that lost its tail are still truncated.
+        export.serial_size += 4;
+        let err = read_anim_sequence(&pkg, &export, &data, &target, None).unwrap_err();
+        assert!(
+            matches!(err, ParseError::UnexpectedEof { .. }),
+            "expected UnexpectedEof on a cut-off export, got {err:?}"
         );
     }
 

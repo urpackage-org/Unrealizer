@@ -326,7 +326,12 @@ impl ViewMesh {
                 if ir_mat.metallic > 0.0 {
                     vm.surface.metallic = ir_mat.metallic.clamp(0.0, 1.0);
                 }
-                if ir_mat.emissive_color[..3] != [0.0; 3] && vm.surface.emissive == [0.0; 3] {
+                // Legacy unlit materials may carry a synthetic emission tint for export.
+                // Their base already provides the visible colour in the viewer.
+                if !ir_mat.unlit
+                    && ir_mat.emissive_color[..3] != [0.0; 3]
+                    && vm.surface.emissive == [0.0; 3]
+                {
                     vm.surface.emissive = [
                         ir_mat.emissive_color[0],
                         ir_mat.emissive_color[1],

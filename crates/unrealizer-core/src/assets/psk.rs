@@ -395,22 +395,46 @@ pub fn read_psk_with_material_names(
     let legacy_name = |slot, flags| {
         legacy_names
             .get(&(slot, flags))
-            .map_or_else(String::new, |bytes| read_fixed_name(bytes))
+            .map_or_else(String::new, |bytes| {
+                String::from_utf8_lossy(bytes).into_owned()
+            })
     };
+    let remapped_face_material = |tri: &[u32; 3]| {
+        tri.iter()
+            .map(|&wi| {
+                let wm = wedges[wi as usize].mat_index;
+                matt_records.get(wm as usize).map_or_else(
+                    || (wm, slot_flags[wm as usize].unwrap_or_default()),
+                    |&(_, texture_index, flags)| (texture_index as u8, flags),
+                )
+            })
+            .min_by_key(|&(slot, _)| slot)
+            .unwrap_or_default()
+    };
+    let declared_slots = slot_flags
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |slot| slot + 1);
+    let mut variants: Vec<_> = legacy_names
+        .keys()
+        .copied()
+        .filter(|&(slot, flags)| slot_flags[usize::from(slot)] != Some(flags))
+        .collect();
+    variants.sort_unstable();
+    if remap_by_texture && !variants.is_empty() {
+        // Both declared slots and face references without MATT records can grow the table.
+        let used_slots = raw_faces
+            .iter()
+            .map(|(tri, _, _)| usize::from(remapped_face_material(tri).0) + 1)
+            .max()
+            .unwrap_or(0);
+        remap_by_texture = declared_slots.max(used_slots) + variants.len() <= 256;
+    }
     let mut tris_by_mat = HashMap::<_, Vec<_>>::new();
     let mut max_mat_index = 0usize;
     for (tri, face_mat, smoothing_groups) in raw_faces {
         let (mat_index, flags) = if remap_by_texture {
-            tri.iter()
-                .map(|&wi| {
-                    let wm = wedges[wi as usize].mat_index;
-                    matt_records.get(wm as usize).map_or_else(
-                        || (wm, slot_flags[wm as usize].unwrap_or_default()),
-                        |&(_, texture_index, flags)| (texture_index as u8, flags),
-                    )
-                })
-                .min_by_key(|&(slot, _)| slot)
-                .unwrap_or_default()
+            remapped_face_material(&tri)
         } else if use_wedge_mats {
             let slot = tri
                 .iter()
@@ -499,21 +523,17 @@ pub fn read_psk_with_material_names(
         mesh.add_vertex(v);
     }
 
-    let mut extra_materials = Vec::new();
-    let mut extra_names = Vec::new();
+    let base_slots = max_mat_index.max(declared_slots).max(1);
     let mut mat_keys: Vec<_> = tris_by_mat.keys().copied().collect();
     mat_keys.sort_unstable();
     for (slot, flags) in mat_keys {
-        let mut mat_idx = slot as usize;
-        if remap_by_texture && slot_flags[mat_idx].unwrap_or(0) != flags {
-            mat_idx = max_mat_index + extra_materials.len();
-            extra_materials.push(IrMeshMaterial {
-                skin_index: i32::from(slot),
-                poly_flags: flags,
-                ..Default::default()
-            });
-            extra_names.push(legacy_name(slot, flags));
-        }
+        let mat_idx = if remap_by_texture {
+            variants
+                .binary_search(&(slot, flags))
+                .map_or(usize::from(slot), |idx| base_slots + idx)
+        } else {
+            usize::from(slot)
+        };
         let first_index = mesh.indices.len() as u32;
         let tris = &tris_by_mat[&(slot, flags)];
         for &(tri, smoothing_groups) in tris {
@@ -533,7 +553,7 @@ pub fn read_psk_with_material_names(
     let mut material_names = Vec::new();
     if remap_by_texture {
         // Keep the first material at its texture slot, then append flag variants.
-        for (slot, flags) in slot_flags.iter().take(max_mat_index.max(1)).enumerate() {
+        for (slot, flags) in slot_flags.iter().take(base_slots).enumerate() {
             let flags = flags.unwrap_or_default();
             mesh.materials.push(IrMeshMaterial {
                 skin_index: slot as i32,
@@ -542,8 +562,14 @@ pub fn read_psk_with_material_names(
             });
             material_names.push(legacy_name(slot as u8, flags));
         }
-        mesh.materials.extend(extra_materials);
-        material_names.extend(extra_names);
+        for (slot, flags) in variants {
+            mesh.materials.push(IrMeshMaterial {
+                skin_index: i32::from(slot),
+                poly_flags: flags,
+                ..Default::default()
+            });
+            material_names.push(legacy_name(slot, flags));
+        }
     } else {
         for (name, texture_index, poly_flags) in matt_records {
             mesh.materials.push(IrMeshMaterial {
@@ -551,7 +577,7 @@ pub fn read_psk_with_material_names(
                 poly_flags,
                 ..Default::default()
             });
-            material_names.push(read_fixed_name(name));
+            material_names.push(String::from_utf8_lossy(fixed_name_bytes(name)).into_owned());
         }
         for i in mesh.materials.len()..max_mat_index.max(usize::from(matt.is_none())) {
             mesh.materials.push(IrMeshMaterial {
@@ -657,38 +683,47 @@ pub fn read_psa(
 
     let bone_map: Vec<Option<usize>> = match target_skeleton {
         Some(target) => {
-            let mut by_name = HashMap::new();
-            for (i, bone) in target.bones.iter().enumerate() {
-                by_name
-                    .entry(bone.name.as_str())
-                    .and_modify(|index| *index = None)
-                    .or_insert(Some(i));
+            let mut by_name = HashMap::<_, (Vec<usize>, Vec<usize>)>::new();
+            for (i, bone) in psa_skel.bones.iter().enumerate() {
+                by_name.entry(bone.name.as_str()).or_default().0.push(i);
             }
-            let mut used = vec![false; target.bones.len()];
-            psa_skel
-                .bones
-                .iter()
-                .enumerate()
-                .map(|(i, b)| {
-                    let ambiguous = || ParseError::InvalidData {
+            for (i, bone) in target.bones.iter().enumerate() {
+                if let Some((_, indices)) = by_name.get_mut(bone.name.as_str()) {
+                    indices.push(i);
+                }
+            }
+            let mut bone_map = vec![None; psa_skel.bones.len()];
+            for bone in &psa_skel.bones {
+                let Some((source, targets)) = by_name.remove(bone.name.as_str()) else {
+                    continue;
+                };
+                if targets.is_empty() {
+                    continue;
+                }
+                if source.len() == 1 && targets.len() == 1 {
+                    bone_map[source[0]] = Some(targets[0]);
+                    continue;
+                }
+                // Duplicate names only identify the same bones if the whole group lines up.
+                if source != targets
+                    || source.iter().any(|&i| {
+                        let parent = psa_skel.bones[i].parent;
+                        parent != target.bones[i].parent
+                            || (parent >= 0
+                                && psa_skel.bones.get(parent as usize).map(|b| &b.name)
+                                    != target.bones.get(parent as usize).map(|b| &b.name))
+                    })
+                {
+                    return Err(ParseError::InvalidData {
                         offset: 0,
-                        message: format!("ambiguous PSA bone mapping for `{}`", b.name),
-                    };
-                    let index = if target.bones.get(i).is_some_and(|t| t.name == b.name) {
-                        i
-                    } else {
-                        match by_name.get(b.name.as_str()) {
-                            Some(&Some(index)) => index,
-                            Some(None) => return Err(ambiguous()),
-                            None => return Ok(None),
-                        }
-                    };
-                    if std::mem::replace(&mut used[index], true) {
-                        return Err(ambiguous());
-                    }
-                    Ok(Some(index))
-                })
-                .collect::<Result<_>>()?
+                        message: format!("ambiguous PSA bone mapping for `{}`", bone.name),
+                    });
+                }
+                for i in source {
+                    bone_map[i] = Some(i);
+                }
+            }
+            bone_map
         }
         None => (0..psa_skel.bones.len()).map(Some).collect(),
     };
@@ -1088,6 +1123,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_texture_remapping_keeps_unused_materials_and_avoids_slot_overflow() {
+        use crate::export::psk::export_psk_preserving_texture_indices;
+        use crate::ir::material::PF_MASKED;
+
+        for (records, expected_sections) in [
+            (
+                &[
+                    ("Body", 0, 0),
+                    ("Hair", 1, 0),
+                    ("Unused", 2, 0),
+                    ("Trim", 1, PF_MASKED),
+                ][..],
+                [0, 1],
+            ),
+            (&[("Body", 255, 0), ("Trim", 255, PF_MASKED)][..], [0, 1]),
+            (&[("Body", 0, 0), ("Body ", 0, 0)][..], [0, 1]),
+        ] {
+            let mut psk = Vec::new();
+            push_chunk(&mut psk, "ACTRHEAD", 0, &[]);
+            push_chunk(&mut psk, "PNTS0000", 12, &[0; 36]);
+            let mut wedges = [0; 6 * 16];
+            let mut faces = [0; 24];
+            for i in 0..6 {
+                wedges[i * 16] = (i % 3) as u8;
+                wedges[i * 16 + 12] = (i / 3) as u8;
+                faces[i * 2 + (i / 3) * 6] = i as u8;
+            }
+            let mut materials = Vec::new();
+            for &(name, texture, flags) in records {
+                let mut material = [0; 88];
+                material[..name.len()].copy_from_slice(name.as_bytes());
+                material[64..68].copy_from_slice(&i32::to_le_bytes(texture));
+                material[68..72].copy_from_slice(&flags.to_le_bytes());
+                materials.extend(material);
+            }
+            push_chunk(&mut psk, "VTXW0000", 16, &wedges);
+            push_chunk(&mut psk, "FACE0000", 12, &faces);
+            push_chunk(&mut psk, "MATT0000", 88, &materials);
+            push_chunk(&mut psk, "REFSKELT", 120, &[0; 120]);
+
+            let (mesh, names) = read_psk_with_material_names("Legacy", &psk).unwrap();
+            let rewritten = export_psk_preserving_texture_indices(&mesh, &names).unwrap();
+            let (back, names) = read_psk_with_material_names("Rewritten", &rewritten).unwrap();
+            let actual: Vec<_> = names
+                .iter()
+                .zip(&back.materials)
+                .map(|(name, mat)| (name.as_str(), mat.skin_index, mat.poly_flags))
+                .collect();
+            assert_eq!(actual, records);
+            assert_eq!(
+                back.sections
+                    .iter()
+                    .map(|s| s.material_index)
+                    .collect::<Vec<_>>(),
+                expected_sections
+            );
+        }
+    }
+
     fn two_frame_psa(names: &[&str], first: i32, frames: i32) -> Vec<u8> {
         let mut psa = Vec::new();
         push_chunk(&mut psa, "ANIMHEAD", 0, &[]);
@@ -1112,15 +1207,16 @@ mod tests {
 
     #[test]
     fn duplicate_psa_bone_names_keep_separate_tracks() {
-        let psa = two_frame_psa(&["Root", "Spine", "Spine"], 0, 2);
-        let (target, _) = read_psa(&psa, None).unwrap();
+        let psa = two_frame_psa(&["Root", "Spine", "Spine", "Spare"], 0, 2);
+        let (target, _) =
+            read_psa(&two_frame_psa(&["Root", "Spine", "Spine"], 0, 2), None).unwrap();
         let (_, seqs) = read_psa(&psa, Some(&target)).unwrap();
         assert_eq!(seqs[0].tracks.len(), 3);
         for i in [1, 2] {
             let tr = &seqs[0].tracks[i];
             assert_eq!(tr.bone, i);
             assert_eq!(tr.times, [0.0, 0.1]);
-            assert_eq!(tr.translations[1][0], (i + 3) as f32);
+            assert_eq!(tr.translations[1][0], (i + 4) as f32);
         }
     }
 
@@ -1137,6 +1233,27 @@ mod tests {
                 .to_string()
                 .contains("ambiguous PSA bone mapping for `Spine`"));
         }
+    }
+
+    #[test]
+    fn psa_does_not_accept_partial_duplicate_groups_or_different_parents() {
+        let (mut target, _) = read_psa(
+            &two_frame_psa(&["Root", "Spine", "Spine", "Hand"], 0, 2),
+            None,
+        )
+        .unwrap();
+        let psa = two_frame_psa(&["Root", "Spine", "Hand"], 0, 2);
+        let err = read_psa(&psa, Some(&target)).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("ambiguous PSA bone mapping for `Spine`"));
+
+        target.bones[2].parent = 1;
+        let psa = two_frame_psa(&["Root", "Spine", "Spine", "Hand"], 0, 2);
+        let err = read_psa(&psa, Some(&target)).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("ambiguous PSA bone mapping for `Spine`"));
     }
 
     #[test]

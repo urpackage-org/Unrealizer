@@ -32,8 +32,8 @@ pub(crate) fn chunk(out: &mut Vec<u8>, id: &str, size: usize, count: usize) {
     out.extend_from_slice(&(count as i32).to_le_bytes());
 }
 
-fn encoded_name(name: &str) -> &str {
-    let mut end = name.len().min(63);
+fn encoded_name(name: &str, capacity: usize) -> &str {
+    let mut end = name.len().min(capacity);
     while !name.is_char_boundary(end) {
         end -= 1;
     }
@@ -41,8 +41,12 @@ fn encoded_name(name: &str) -> &str {
 }
 
 pub(crate) fn fixed_name(out: &mut Vec<u8>, name: &str) {
+    write_encoded_name(out, encoded_name(name, 63));
+}
+
+fn write_encoded_name(out: &mut Vec<u8>, name: &str) {
     let mut buf = [0u8; 64];
-    let bytes = encoded_name(name).as_bytes();
+    let bytes = name.as_bytes();
     buf[..bytes.len()].copy_from_slice(bytes);
     out.extend_from_slice(&buf);
 }
@@ -51,6 +55,14 @@ pub(super) fn validate_names<'a>(
     kind: &str,
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
+    validate_encoded_names(kind, names, |name| encoded_name(name, 63).trim())
+}
+
+fn validate_encoded_names<'a>(
+    kind: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    encode: impl Fn(&'a str) -> &'a str,
+) -> Result<()> {
     let mut originals = HashMap::new();
     for name in names {
         if name.contains('\0') {
@@ -58,7 +70,7 @@ pub(super) fn validate_names<'a>(
                 "ActorX {kind} name {name:?} contains a NUL"
             )));
         }
-        let encoded = encoded_name(name).trim().to_ascii_lowercase();
+        let encoded = encode(name).to_ascii_lowercase();
         if let Some(other) = originals
             .insert(encoded, name)
             .filter(|&other| other != name)
@@ -98,6 +110,10 @@ pub fn export_psk_preserving_texture_indices(
     material_names: &[String],
 ) -> Result<Vec<u8>> {
     export_mesh(mesh, material_names, true)
+}
+
+fn triangle_key([a, b, c]: [u32; 3]) -> [u32; 3] {
+    [a, b, c].min([b, c, a]).min([c, a, b])
 }
 
 fn export_mesh(
@@ -172,7 +188,15 @@ fn export_mesh(
                 .unwrap_or_else(|| format!("material_{i}"))
         })
         .collect();
-    validate_names("material", names.iter().map(String::as_str))?;
+    let name_capacity = if preserve_texture_indices { 64 } else { 63 };
+    let encoded_names = names.iter().map(String::as_str);
+    if preserve_texture_indices {
+        validate_encoded_names("material", encoded_names, |name| {
+            encoded_name(name, name_capacity)
+        })?;
+    } else {
+        validate_names("material", encoded_names)?;
+    }
     validate_names("bone", skeleton.bones.iter().map(|bone| bone.name.as_str()))?;
 
     // Keep the original wedge for the first material and append a copy for
@@ -280,7 +304,7 @@ fn export_mesh(
         // Duplicate triangles with conflicting masks cannot be matched by their indices.
         for &(tri, mask) in original_faces {
             smoothing_by_triangle
-                .entry(tri)
+                .entry(triangle_key(tri))
                 .and_modify(|saved| {
                     if *saved != Some(mask) {
                         *saved = None;
@@ -303,7 +327,7 @@ fn export_mesh(
             original_faces[i].1
         } else {
             smoothing_by_triangle
-                .get(&triangles[i])
+                .get(&triangle_key(triangles[i]))
                 .copied()
                 .flatten()
                 .unwrap_or(1)
@@ -313,7 +337,7 @@ fn export_mesh(
 
     chunk(&mut out, "MATT0000", 88, slot_count);
     for (i, name) in names.iter().enumerate() {
-        fixed_name(&mut out, name);
+        write_encoded_name(&mut out, encoded_name(name, name_capacity));
         let material = mesh.materials.get(i);
         let texture_index = if preserve_texture_indices {
             material.map_or(i as i32, |m| m.skin_index)
@@ -495,13 +519,16 @@ pub(crate) mod tests {
 
         mesh.indices.rotate_left(3);
         assert_eq!(read_smoothing_masks(&mesh), [4, 2]);
+
+        mesh.indices = vec![1, 2, 0, 0, 4, 3];
+        assert_eq!(read_smoothing_masks(&mesh), [2, 1]);
     }
 
     #[test]
     fn conflicting_duplicate_triangles_keep_masks_only_when_topology_matches() {
         let mut mesh = mesh_with_shared_wedge();
-        mesh.actorx_faces = vec![([0, 1, 2], 2), ([0, 3, 4], 4), ([0, 1, 2], 8)];
-        mesh.indices.extend([0, 1, 2]);
+        mesh.actorx_faces = vec![([0, 1, 2], 2), ([0, 3, 4], 4), ([1, 2, 0], 8)];
+        mesh.indices.extend([1, 2, 0]);
         mesh.sections[1].index_count = 6;
         assert_eq!(read_smoothing_masks(&mesh), [2, 4, 8]);
 

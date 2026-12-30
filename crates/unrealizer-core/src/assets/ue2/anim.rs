@@ -71,7 +71,7 @@ pub(crate) fn parse_animations(
         read_moves(&mut r)?
     };
     let anim_seqs = read_anim_seqs(&mut r, pkg, data)?;
-    let bones_by_name = index_bones_by_name(skeleton);
+    let bones_by_name = index_bones_by_name(skeleton, &ref_bones);
 
     let mut sequences = Vec::with_capacity(anim_seqs.len());
     for (i, seq) in anim_seqs.iter().enumerate() {
@@ -641,15 +641,30 @@ fn script_notify_name(pkg: &Package, data: &[u8], reference: i32) -> Option<Stri
     Some(pkg.names.get(index as usize)?.name.clone())
 }
 
-fn index_bones_by_name(skeleton: &IrSkeleton) -> HashMap<String, Option<usize>> {
-    let mut bones_by_name = HashMap::new();
+#[derive(Default)]
+struct BoneCandidates {
+    targets: Vec<usize>,
+    source_count: usize,
+}
+
+fn index_bones_by_name(
+    skeleton: &IrSkeleton,
+    sources: &[RawNamedBone],
+) -> HashMap<String, BoneCandidates> {
+    let mut by_name = HashMap::<String, BoneCandidates>::new();
     for (index, bone) in skeleton.bones.iter().enumerate() {
-        bones_by_name
+        by_name
             .entry(bone.name.to_ascii_lowercase())
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(index));
+            .or_default()
+            .targets
+            .push(index);
     }
-    bones_by_name
+    for bone in sources {
+        if let Some(entry) = by_name.get_mut(&bone.name.to_ascii_lowercase()) {
+            entry.source_count += 1;
+        }
+    }
+    by_name
 }
 
 fn build_sequence(
@@ -657,7 +672,7 @@ fn build_sequence(
     motion: &RawMotionChunk,
     ref_bones: &[RawNamedBone],
     skeleton: &IrSkeleton,
-    bones_by_name: &HashMap<String, Option<usize>>,
+    bones_by_name: &HashMap<String, BoneCandidates>,
 ) -> Result<IrAnimSequence> {
     let mut out = IrAnimSequence::new(seq.name.clone());
     out.rate = seq.rate;
@@ -680,17 +695,35 @@ fn build_sequence(
         1.0
     };
 
-    let mut used = HashSet::new();
-    for (j, (ref_bone, track)) in ref_bones.iter().zip(&motion.anim_tracks).enumerate() {
-        if track.key_quat.is_empty() && track.key_pos.is_empty() {
-            continue;
-        }
+    let active = ref_bones
+        .iter()
+        .zip(&motion.anim_tracks)
+        .enumerate()
+        .filter(|(_, (_, track))| !track.key_quat.is_empty() || !track.key_pos.is_empty());
+    // Reserve positional matches first, including ones later in the track list.
+    // An empty track must not displace a real track on a shorter target rig.
+    let mut used: HashSet<usize> = active
+        .clone()
+        .filter_map(|(i, (bone, _))| {
+            skeleton
+                .bones
+                .get(i)
+                .filter(|b| b.name.eq_ignore_ascii_case(&bone.name))
+                .map(|_| i)
+        })
+        .collect();
+    for (j, (ref_bone, track)) in active {
         let name = &ref_bone.name;
+        let Some(group) = bones_by_name.get(&name.to_ascii_lowercase()) else {
+            continue;
+        };
         let ambiguous = || ParseError::InvalidData {
             offset: 0,
             message: format!("ambiguous UE2 bone mapping for `{name}` in `{}`", seq.name),
         };
-        // Same-index name matches preserve duplicate bones in rigs such as SkaarjAnims.
+        if group.targets.len() > group.source_count {
+            return Err(ambiguous());
+        }
         let bone = if skeleton
             .bones
             .get(j)
@@ -698,15 +731,20 @@ fn build_sequence(
         {
             j
         } else {
-            match bones_by_name.get(&name.to_ascii_lowercase()) {
-                Some(&Some(index)) => index,
-                Some(None) => return Err(ambiguous()),
-                None => continue,
+            let mut available = group
+                .targets
+                .iter()
+                .copied()
+                .filter(|idx| !used.contains(idx));
+            let Some(index) = available.next() else {
+                return Err(ambiguous());
+            };
+            if available.next().is_some() {
+                return Err(ambiguous());
             }
+            used.insert(index);
+            index
         };
-        if !used.insert(bone) {
-            return Err(ambiguous());
-        }
 
         let key_count = track.key_time.len();
         let data_count = track.key_quat.len().max(track.key_pos.len());
@@ -852,7 +890,7 @@ mod tests {
                 motion,
                 &source,
                 &skeleton,
-                &index_bones_by_name(&skeleton),
+                &index_bones_by_name(&skeleton, &source),
             )
         };
         let bones = |clip: IrAnimSequence| {
@@ -865,8 +903,17 @@ mod tests {
             bones(build(&["Root", "Spine", "spine"], &motion).unwrap()),
             [0, 1, 2]
         );
+        assert_eq!(
+            bones(build(&["Root", "Spine", "Extra", "spine"], &motion).unwrap()),
+            [0, 1, 3]
+        );
+        assert_eq!(
+            bones(build(&["Root", "Extra", "Spine", "spine"], &motion).unwrap()),
+            [0, 3, 2]
+        );
         for target in [
             &["Root", "ExtraA", "ExtraB", "Spine", "Spine"][..],
+            &["Root", "Spine", "Spine", "Spine"],
             &["Root", "Extra", "Spine"],
         ] {
             let err = build(target, &motion).unwrap_err();

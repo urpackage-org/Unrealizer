@@ -353,34 +353,43 @@ pub fn load_ue3_closure_at(
             0,
             info.as_ref().is_some_and(|m| m.two_sided),
         );
-        // A separate emissive input on a lit material becomes a glow map.
-        let glow_color = info.as_ref().and_then(|m| m.emissive_color);
-        let glow = info
-            .as_ref()
-            .filter(|m| m.diffuse_ref.is_some() && !m.unlit)
-            .and_then(|m| m.emissive_ref)
-            .filter(|&r| Some(r) != diff_ref)
-            .and_then(|r| ue3_local_texture(pkg, data, r))
-            .and_then(|e| e.ue3_glow(glow_color.is_some()));
-        if let Some(g) = glow {
-            material.emissive_map = Some(g.name.clone());
-            let [r, gg, b] = glow_color.unwrap_or([1.0; 3]);
-            material.emissive_color = [r, gg, b, 1.0];
-            closure.emissive_textures[i] = Some(g);
-        }
         if let Some(m) = info {
-            material.blend_mode = m.blend_mode;
-            material.opacity_mask = m.blend_mode == crate::ir::material::BlendMode::Masked;
-            material.alpha_cutoff = m.alpha_cutoff;
-            material.unlit = m.unlit;
-            if m.unlit && resolved.is_some() {
-                material.emissive_color = [1.0; 4];
-            }
+            closure.emissive_textures[i] =
+                apply_ue3_local_material(&mut material, &m, diff_ref, resolved.is_some(), |r| {
+                    ue3_local_texture(pkg, data, r)
+                });
         }
         closure.materials.push(Some(material));
         closure.textures.push(resolved);
     }
     Ok(closure)
+}
+
+fn apply_ue3_local_material(
+    material: &mut IrMaterial,
+    info: &ue3::material::Ue3MaterialInfo,
+    diffuse_ref: Option<i32>,
+    has_base_image: bool,
+    decode_texture: impl FnOnce(i32) -> Option<IrTexture>,
+) -> Option<IrTexture> {
+    material.blend_mode = info.blend_mode;
+    material.opacity_mask = info.blend_mode == crate::ir::material::BlendMode::Masked;
+    material.alpha_cutoff = info.alpha_cutoff;
+    material.unlit = info.unlit;
+    if info.unlit && has_base_image {
+        material.emissive_color = [1.0; 4];
+    }
+
+    let glow = info
+        .diffuse_ref
+        .and(info.emissive_ref)
+        .filter(|&r| Some(r) != diffuse_ref)
+        .and_then(decode_texture)
+        .and_then(|texture| texture.ue3_glow(info.emissive_color.is_some()))?;
+    material.emissive_map = Some(glow.name.clone());
+    let [r, g, b] = info.emissive_color.unwrap_or([1.0; 3]);
+    material.emissive_color = [r, g, b, 1.0];
+    Some(glow)
 }
 
 /// An early UE3 attachment mesh on the body's skeleton (a separate head)
@@ -2939,6 +2948,42 @@ mod tests {
         );
         let normal = ue3_normal_map(&pkg, &data, 2).unwrap();
         assert_eq!(normal.base().unwrap().pixels, [32, 127, 212, 255]);
+    }
+
+    #[test]
+    fn ue3_local_unlit_material_keeps_distinct_glow_and_hdr_tint() {
+        let mut info = ue3::material::Ue3MaterialInfo {
+            unlit: true,
+            diffuse_ref: Some(1),
+            emissive_ref: Some(2),
+            emissive_color: Some([2.0, 0.5, 0.25]),
+            ..Default::default()
+        };
+        let mut material = IrMaterial::new("Sign");
+        let glow = apply_ue3_local_material(&mut material, &info, Some(1), true, |reference| {
+            assert_eq!(reference, 2);
+            let mut texture = IrTexture::new("SignMask");
+            texture
+                .push_mip(crate::ir::IrTextureMip::new(1, 1, vec![120, 20, 30, 255]).unwrap())
+                .unwrap();
+            Some(texture)
+        })
+        .unwrap();
+        assert!(material.unlit);
+        assert_eq!(material.emissive_map.as_deref(), Some("SignMask_Glow"));
+        assert_eq!(material.emissive_color, [2.0, 0.5, 0.25, 1.0]);
+        assert_eq!(glow.base().unwrap().pixels, [120, 120, 120, 255]);
+
+        for diffuse_ref in [Some(2), None] {
+            info.diffuse_ref = diffuse_ref;
+            let mut material = IrMaterial::new("Sign");
+            let glow = apply_ue3_local_material(&mut material, &info, Some(2), true, |_| {
+                panic!("the base image should be used only once")
+            });
+            assert!(glow.is_none());
+            assert!(material.emissive_map.is_none());
+            assert_eq!(material.emissive_color, [1.0; 4]);
+        }
     }
 
     #[test]

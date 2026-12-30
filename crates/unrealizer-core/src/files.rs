@@ -120,8 +120,9 @@ pub struct StagedFiles {
 #[derive(Debug)]
 struct StagedFile {
     target: PathBuf,
-    original: Option<FileId>,
+    original: Option<FileState>,
     temporary: Option<PathBuf>,
+    installed: Option<FileState>,
     backup: Option<PathBuf>,
 }
 
@@ -146,18 +147,19 @@ impl StagedFiles {
             }
             Err(e) => return Err(e),
         };
-        let existing = writable_file(&target)?;
-        let original = output_id(&target, existing.is_some())?;
+        writable_file(&target)?;
+        let original = FileState::read(&target)?;
         let (temporary, mut file) = create_temp(target.parent().unwrap())?;
         let entry = StagedFile {
             target,
             original,
             temporary: Some(temporary),
+            installed: None,
             backup: None,
         };
         let written = (|| {
-            if let Some(meta) = existing {
-                file.set_permissions(meta.permissions())?;
+            if let Some(original) = &entry.original {
+                set_permissions_if_different(&file, &original.permissions)?;
             }
             file.write_all(bytes)?;
             file.sync_all()
@@ -193,74 +195,151 @@ impl StagedFiles {
             }
         }
 
-        let mut cleanup = Ok(());
-        for entry in &self.entries {
-            if let Some(backup) = &entry.backup {
-                if let Err(e) = fs::remove_file(backup).and_then(|()| remove_backup_dir(backup)) {
-                    cleanup = Err(Error::new(
-                        e.kind(),
-                        format!(
-                            "outputs were written but could not remove backup of {} at {}: {e}",
-                            entry.target.display(),
-                            backup.display()
-                        ),
-                    ));
-                }
-            }
+        let errors: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.discard_backup().err())
+            .map(|error| error.to_string())
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::other(format!(
+                "outputs were written but backup cleanup failed: {}",
+                errors.join("; ")
+            )))
         }
-        cleanup
     }
 }
 
 impl StagedFile {
     fn install(&mut self) -> Result<()> {
-        let existing = writable_file(&self.target)?.is_some();
-        if output_id(&self.target, existing)? != self.original {
+        writable_file(&self.target)?;
+        self.check_original()?;
+        let temporary = self.temporary.as_ref().unwrap();
+        let staged = FileState::read(temporary)?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "staged output is missing"))?;
+
+        if let Some(original) = &self.original {
+            let backup = self.make_backup(original)?;
+            self.backup = Some(backup);
+            self.check_backup(self.backup.as_ref().unwrap())?;
+        }
+        self.check_original()?;
+        fs::rename(temporary, &self.target)?;
+        self.temporary = None;
+        self.installed = Some(staged);
+        Ok(())
+    }
+
+    fn check_original(&self) -> Result<()> {
+        if FileState::read(&self.target)? != self.original {
             return Err(refuse(
                 "destination changed while staging the output".into(),
             ));
         }
-        if existing {
-            let parent = self.target.parent().unwrap();
-            let backup = loop {
-                let dir = temp_path(parent, "backup");
-                match fs::create_dir(&dir) {
-                    Ok(()) => break dir.join("original"),
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
-                }
-            };
-            if let Err(e) = fs::rename(&self.target, &backup) {
-                let _ = remove_backup_dir(&backup);
-                return Err(e);
-            }
-            self.backup = Some(backup);
-        }
-        fs::rename(self.temporary.as_ref().unwrap(), &self.target)?;
-        self.temporary = None;
         Ok(())
     }
 
-    fn restore(&mut self) -> Result<()> {
-        if let Some(backup) = self.backup.take() {
-            fs::rename(&backup, &self.target).map_err(|e| {
-                Error::new(
-                    e.kind(),
-                    format!(
-                        "could not restore {} from {}: {e}",
-                        self.target.display(),
-                        backup.display()
-                    ),
-                )
-            })?;
-            let _ = remove_backup_dir(&backup);
-        } else if self.temporary.is_none() {
-            fs::remove_file(&self.target).map_err(|e| {
-                Error::new(
-                    e.kind(),
-                    format!("could not remove new file {}: {e}", self.target.display()),
-                )
-            })?;
+    fn make_backup(&self, original: &FileState) -> Result<PathBuf> {
+        let parent = self.target.parent().unwrap();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        let dir = loop {
+            let dir = temp_path(parent, "backup");
+            match builder.create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let backup = dir.join(self.target.file_name().unwrap());
+        let saved = (|| {
+            if fs::hard_link(&self.target, &backup).is_err() {
+                let mut source = fs::File::open(&self.target)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&backup)?;
+                std::io::copy(&mut source, &mut file)?;
+                set_permissions_if_different(&file, &original.permissions)?;
+                file.set_times(fs::FileTimes::new().set_modified(original.modified))?;
+                file.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = saved {
+            let _ = fs::remove_file(&backup);
+            let _ = fs::remove_dir(&dir);
+            return Err(e);
+        }
+        Ok(backup)
+    }
+
+    fn restore(&self) -> Result<()> {
+        let Some(installed) = &self.installed else {
+            return self.discard_backup();
+        };
+        let restored = (|| {
+            if let Some(backup) = &self.backup {
+                self.check_backup(backup)?;
+            }
+            if FileState::read(&self.target)?.as_ref() != Some(installed) {
+                return Err(refuse("installed output changed before rollback".into()));
+            }
+            if let Some(backup) = &self.backup {
+                fs::rename(backup, &self.target)?;
+                let _ = remove_backup_dir(backup);
+            } else {
+                fs::remove_file(&self.target)?;
+            }
+            Ok(())
+        })();
+        restored.map_err(|e: Error| {
+            let recovery = self.backup.as_ref().map_or_else(String::new, |backup| {
+                format!(" (backup at {})", backup.display())
+            });
+            Error::new(
+                e.kind(),
+                format!(
+                    "could not roll back {}{recovery}: {e}",
+                    self.target.display()
+                ),
+            )
+        })
+    }
+
+    fn check_backup(&self, backup: &Path) -> Result<()> {
+        let unchanged = FileState::read(backup)?.is_some_and(|saved| {
+            let original = self.original.as_ref().unwrap();
+            saved.size == original.size
+                && saved.permissions == original.permissions
+                && saved.hash == original.hash
+        });
+        if !unchanged {
+            return Err(refuse("backup has changed".into()));
+        }
+        Ok(())
+    }
+
+    fn discard_backup(&self) -> Result<()> {
+        if let Some(backup) = &self.backup {
+            self.check_backup(backup)
+                .and_then(|()| fs::remove_file(backup))
+                .and_then(|()| remove_backup_dir(backup))
+                .map_err(|e| {
+                    Error::new(
+                        e.kind(),
+                        format!("could not remove backup at {}: {e}", backup.display()),
+                    )
+                })?;
         }
         Ok(())
     }
@@ -278,10 +357,17 @@ fn remove_backup_dir(backup: &Path) -> Result<()> {
     fs::remove_dir(backup.parent().unwrap())
 }
 
-fn writable_file(path: &Path) -> Result<Option<fs::Metadata>> {
+fn set_permissions_if_different(file: &fs::File, permissions: &fs::Permissions) -> Result<()> {
+    if &file.metadata()?.permissions() != permissions {
+        file.set_permissions(permissions.clone())?;
+    }
+    Ok(())
+}
+
+fn writable_file(path: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     if !meta.is_file() {
@@ -297,16 +383,64 @@ fn writable_file(path: &Path) -> Result<Option<fs::Metadata>> {
         ));
     }
     OpenOptions::new().write(true).open(path)?;
-    Ok(Some(meta))
+    Ok(())
 }
 
-fn output_id(path: &Path, exists: bool) -> Result<Option<FileId>> {
-    if exists {
-        return file_id(path).map(Some).ok_or_else(|| {
+#[derive(Debug, PartialEq, Eq)]
+struct FileState {
+    id: FileId,
+    size: u64,
+    permissions: fs::Permissions,
+    modified: std::time::SystemTime,
+    hash: u64,
+}
+
+impl FileState {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        use std::hash::Hasher;
+        use std::io::Read;
+
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Err(refuse(format!("{} is not a regular file", path.display()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let id = file_id(path).ok_or_else(|| {
             Error::other(format!("could not identify output file {}", path.display()))
-        });
+        })?;
+        let mut file = fs::File::open(path)?;
+        let size = meta.len();
+        let modified = meta.modified()?;
+        let permissions = meta.permissions();
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut buffer = [0; 16 * 1024];
+        let mut left = size;
+        while left > 0 {
+            let count = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..count])?;
+            hash.write(&buffer[..count]);
+            left -= count as u64;
+        }
+        let after = file.metadata()?;
+        if after.len() != size
+            || after.modified()? != modified
+            || after.permissions() != permissions
+            || file_id(path).as_ref() != Some(&id)
+        {
+            return Err(refuse(format!(
+                "{} changed while reading it",
+                path.display()
+            )));
+        }
+        Ok(Some(Self {
+            id,
+            size,
+            permissions,
+            modified,
+            hash: hash.finish(),
+        }))
     }
-    Ok(None)
 }
 
 /// Device and file number, or the real path where the system has none.
@@ -676,6 +810,81 @@ mod tests {
         assert_eq!(fs::read(&existing).unwrap(), b"replacement");
         assert_eq!(fs::read(&new).unwrap(), b"new");
         assert_eq!(dir.names(), ["new.json", "old.json"]);
+    }
+
+    #[test]
+    fn staged_files_keep_in_place_edits_made_after_staging() {
+        let dir = TempDir::new("edit-after-stage");
+        let path = dir.file("old.json", b"old");
+        let mut files = StagedFiles::default();
+        files.stage(&path, b"replacement").unwrap();
+
+        let edited = OpenOptions::new().write(true).open(&path).unwrap();
+        let modified = edited.metadata().unwrap().modified().unwrap();
+        (&edited).write_all(b"new").unwrap();
+        edited
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(edited);
+
+        assert!(files.commit().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(dir.names(), ["old.json"]);
+    }
+
+    #[test]
+    fn rollback_keeps_external_replacements_and_reports_the_backup() {
+        let dir = TempDir::new("edit-before-rollback");
+        let existing = dir.file("old.json", b"old");
+        let new = dir.0.join("new.json");
+        let mut files = StagedFiles::default();
+        files.stage(&existing, b"replacement").unwrap();
+        files.stage(&new, b"written").unwrap();
+
+        for entry in &mut files.entries {
+            entry.install().unwrap();
+            let replacement = dir.file("other.json", b"external");
+            fs::rename(&replacement, &entry.target).unwrap();
+            let error = entry.restore().unwrap_err().to_string();
+            if let Some(backup) = &entry.backup {
+                assert_eq!(backup.file_name().unwrap(), "old.json");
+                assert!(error.contains(&backup.display().to_string()));
+                assert_eq!(fs::read(backup).unwrap(), b"old");
+            }
+            assert_eq!(fs::read(&entry.target).unwrap(), b"external");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_files_respect_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("staged-permissions");
+        let path = dir.file("old.json", b"old");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut files = StagedFiles::default();
+        assert_eq!(
+            files.stage(&path, b"replacement").unwrap_err().kind(),
+            ErrorKind::PermissionDenied,
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        files.stage(&path, b"replacement").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(files.commit().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        let mut files = StagedFiles::default();
+        files.stage(&path, b"replacement").unwrap();
+        files.commit().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(dir.names(), ["old.json"]);
     }
 
     #[test]

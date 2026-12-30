@@ -3163,6 +3163,27 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 );
             }
             material_uv_sets.push(uv_set);
+            let mut base_color_factor = pbr.base_color_factor();
+            let mut emissive_factor = m
+                .emissive_factor()
+                .map(|c| c * m.emissive_strength().unwrap_or(1.0));
+            // Unrealizer's single-image unlit export keeps the base map for
+            // alpha and sends the same image's visible colour through emission.
+            let unlit = base_color_factor[..3] == [0.0; 3]
+                && pbr.metallic_factor() == 1.0
+                && metal_rough.is_none()
+                && emissive_factor != [0.0; 3]
+                && base_color
+                    .as_ref()
+                    .zip(emissive.as_ref())
+                    .is_some_and(|(base, glow)| {
+                        base.texture().index() == glow.texture().index()
+                            && base.tex_coord() == glow.tex_coord()
+                    });
+            if unlit {
+                base_color_factor[..3].copy_from_slice(&emissive_factor);
+                emissive_factor = [0.0; 3];
+            }
             let image_of = |i: usize| images.get(i).cloned().flatten();
             let texture = base_color.and_then(|t| image_of(t.texture().source().index()));
             let normal_map = normal.and_then(|t| image_of(t.texture().source().index()));
@@ -3170,10 +3191,10 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 roughness: pbr.roughness_factor(),
                 metallic: pbr.metallic_factor(),
                 metal_rough_map: metal_rough.and_then(|t| image_of(t.texture().source().index())),
-                emissive: m
-                    .emissive_factor()
-                    .map(|c| c * m.emissive_strength().unwrap_or(1.0)),
-                emissive_map: emissive.and_then(|t| image_of(t.texture().source().index())),
+                emissive: emissive_factor,
+                emissive_map: emissive
+                    .filter(|_| !unlit)
+                    .and_then(|t| image_of(t.texture().source().index())),
                 single_sided: !m.double_sided(),
                 ..Default::default()
             };
@@ -3182,7 +3203,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     .name()
                     .map(String::from)
                     .unwrap_or_else(|| format!("Material {i}")),
-                base_color: pbr.base_color_factor(),
+                base_color: base_color_factor,
                 texture,
                 normal_map,
                 blend_mode: match m.alpha_mode() {
@@ -3198,7 +3219,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 },
                 masked: matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask),
                 alpha_cutoff: m.alpha_cutoff().unwrap_or(0.5),
-                unlit: false,
+                unlit,
                 one_sided: false,
                 surface,
             }
@@ -4176,6 +4197,33 @@ mod tests {
             json!([{"attributes":{"POSITION":0,"TEXCOORD_0":2,"TEXCOORD_1":8},"material":0}]);
         let mesh = import_fixture(doc).unwrap();
         assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+    }
+
+    #[test]
+    fn gltf_import_keeps_single_image_unlit_export_visible_in_unlit_preview() {
+        let mut doc = triangle();
+        doc["images"] = json!([{"uri":"base.png"}]);
+        doc["textures"] = json!([{"source":0}]);
+        doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+        doc["materials"] = json!([{
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.0, 0.0, 0.0, 0.75],
+                "baseColorTexture": {"index":0},
+                "metallicFactor": 1.0
+            },
+            "emissiveTexture": {"index":0},
+            "emissiveFactor": [0.25, 1.0, 0.125],
+            "extensions": {"KHR_materials_emissive_strength":{"emissiveStrength":2.0}},
+            "alphaMode": "MASK"
+        }]);
+        doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+        let mesh = import_fixture(doc).unwrap();
+        let material = &mesh.materials[0];
+        assert!(material.unlit && material.masked);
+        assert!(material.texture.is_some());
+        assert_eq!(material.base_color, [0.5, 2.0, 0.25, 0.75]);
+        assert_eq!(material.surface.emissive, [0.0; 3]);
+        assert!(material.surface.emissive_map.is_none());
     }
 
     #[test]

@@ -481,6 +481,7 @@ fn append_resolved_slot<F>(
             ir_mat.base_color_map = Some(t.name.clone());
             if ir_mat.emissive_color[..3] != [0.0; 3] {
                 ir_mat.base_color_tint[..3].copy_from_slice(&ir_mat.emissive_color[..3]);
+                ir_mat.emissive_color[..3].fill(0.0);
             }
             diff_tex = emis_tex.take();
             ir_mat.emissive_map = None;
@@ -1532,14 +1533,15 @@ mod tests {
             let base = out.diffuse_textures[0].as_ref().unwrap();
             assert_eq!(mat.base_color_map.as_deref(), Some(base.name.as_str()));
             assert_eq!(base.base().unwrap().pixels, [64, 32, 16, 100]);
-            assert_eq!(mat.emissive_color, resolved.material.emissive_color);
             if single_image {
                 // Both inspection mode and an export with just the base image
                 // must still show the sign. The alpha cutoff uses the same texel.
                 assert_eq!(mat.base_color_tint, [0.5, 2.0, 0.25, 0.75]);
+                assert_eq!(mat.emissive_color, [0.0, 0.0, 0.0, 1.0]);
                 assert_eq!(mat.emissive_map, None);
                 assert_eq!(out.emissive_textures[0], None);
             } else {
+                assert_eq!(mat.emissive_color, resolved.material.emissive_color);
                 assert_eq!(mat.base_color_tint, [1.0, 1.0, 1.0, 0.75]);
                 assert_eq!(mat.emissive_map.as_deref(), Some("Panel"));
                 assert_eq!(out.emissive_textures[0].as_ref(), Some(&image));

@@ -421,7 +421,7 @@ struct MaterialUniform {
     base_color: [f32; 4],
     flags: [f32; 4],
     // x = blend mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
-    // y = lighting (0 lit, 1 unlit, 2 unlit with a separate glow map), z = alpha_cutoff, w = has metal_rough_map (0/1)
+    // y = unlit (0/1), z = alpha_cutoff, w = has metal_rough_map (0/1)
     params: [f32; 4],
     // x = roughness, y = metalness (factors; the map multiplies them),
     // z = has an env-map reflection (bindings 6 and 7), w = class (0..3)
@@ -1402,11 +1402,7 @@ impl ViewportRenderer {
                     ],
                     params: [
                         blend_code,
-                        match (m.unlit, emissive_view.is_some()) {
-                            (false, _) => 0.0,
-                            (true, false) => 1.0,
-                            (true, true) => 2.0,
-                        },
+                        if m.unlit { 1.0 } else { 0.0 },
                         m.alpha_cutoff,
                         metal_rough_view.is_some() as u32 as f32,
                     ],
@@ -3008,7 +3004,14 @@ mod tests {
         let red = pixels(&scene, ViewMode::Lit);
         let base = pixels(&scene, ViewMode::Unlit);
         assert!(red != base);
-        scene.update_material(0, 0, |m| m.surface.emissive_map = None);
+        scene.update_material(0, 0, |m| {
+            m.surface.emissive_map = None;
+            m.surface.emissive = [2.0, 0.25, 0.125];
+        });
+        assert_ne!(base, pixels(&scene, ViewMode::Lit));
+        assert_eq!(base, pixels(&scene, ViewMode::Unlit));
+        assert_eq!(clay, pixels(&scene, ViewMode::Clay));
+        scene.update_material(0, 0, |m| m.surface.emissive = [0.0; 3]);
         assert!(base == pixels(&scene, ViewMode::Lit));
     }
 

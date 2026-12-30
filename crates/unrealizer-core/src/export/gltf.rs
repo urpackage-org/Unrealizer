@@ -1883,9 +1883,9 @@ impl Document {
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| format!("Slot{i}"));
             let (
-                base_color_factor,
+                mut base_color_factor,
                 roughness_factor,
-                metallic_factor,
+                mut metallic_factor,
                 alpha_mode,
                 alpha_cutoff,
                 double_sided,
@@ -1970,12 +1970,18 @@ impl Document {
             } else if let Some(base) = base_color_texture.as_ref().filter(|_| unlit) {
                 // A missing mask's multiplier must not spill onto the whole
                 // surface. A failed decode may already have cleared both.
-                let [r, g, b, _] = base_color_factor;
                 let factor = if !has_emissive_map && has_tint {
                     emissive_color
                 } else {
-                    [r, g, b]
+                    material.as_ref().map_or([1.0; 3], |m| {
+                        let [r, g, b, _] = m.base_color_tint;
+                        [r, g, b].map(|c| hdr_channel(c, 1.0))
+                    })
                 };
+                // Retain texture alpha and put the visible colour in emission.
+                base_color_factor[..3].fill(0.0);
+                metallic_factor = 1.0;
+                metallic_roughness_texture = None;
                 (Some(GltfTextureRef { index: base.index }), Some(factor))
             } else if has_tint && !has_emissive_map {
                 (None, Some(emissive_color))
@@ -3352,7 +3358,8 @@ mod tests {
     fn unlit_level_without_glow_pixels_uses_base_instead_of_mask_tint() {
         let mut sign = IrMaterial::new("Sign");
         sign.unlit = true;
-        sign.base_color_tint = [0.5, 1.0, 0.25, 1.0];
+        sign.blend_mode = BlendMode::Masked;
+        sign.base_color_tint = [0.5, 1.0, 0.25, 0.75];
         sign.emissive_map = Some("MissingGlow".into());
         sign.emissive_color = [8.0, 0.0, 0.0, 1.0];
         // A failed UE4/5 decode clears both the map name and its multiplier.
@@ -3379,10 +3386,51 @@ mod tests {
             let mat = &json["materials"][slot];
             let base = &mat["pbrMetallicRoughness"]["baseColorTexture"]["index"];
             assert!(base.is_number());
+            assert_eq!(mat["alphaMode"], "MASK");
+            assert_eq!(
+                mat["pbrMetallicRoughness"]["baseColorFactor"],
+                serde_json::json!([0.0, 0.0, 0.0, 0.75])
+            );
+            assert_eq!(mat["pbrMetallicRoughness"]["metallicFactor"], 1.0);
             assert_eq!(mat["emissiveTexture"]["index"], *base);
             assert_eq!(mat["emissiveFactor"], serde_json::json!([0.5, 1.0, 0.25]));
             assert!(mat.get("extensions").is_none());
         }
+    }
+
+    #[test]
+    fn single_image_unlit_export_preserves_hdr_and_overrides_packed_metallic() {
+        let mut sign = IrMaterial::new("Sign");
+        sign.unlit = true;
+        sign.blend_mode = BlendMode::Masked;
+        sign.base_color_tint = [0.5, 2.0, 0.25, 0.75];
+        let doc = export_mesh_with_pbr_maps(
+            &two_slot_character().mesh,
+            &[Some(sign)],
+            &[Some(one_pixel_texture("Sign"))],
+            &[],
+            &[],
+            &[Some(one_pixel_texture("Packed"))],
+            "sign.bin",
+            "tex",
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let mat = &json["materials"][0];
+        let pbr = &mat["pbrMetallicRoughness"];
+        assert_eq!(
+            pbr["baseColorFactor"],
+            serde_json::json!([0.0, 0.0, 0.0, 0.75])
+        );
+        assert_eq!(pbr["metallicFactor"], 1.0);
+        assert!(pbr.get("metallicRoughnessTexture").is_none());
+        assert_eq!(pbr["baseColorTexture"], mat["emissiveTexture"]);
+        assert_eq!(mat["emissiveFactor"], serde_json::json!([0.25, 1.0, 0.125]));
+        assert_eq!(
+            mat["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+            2.0
+        );
+        assert_eq!(mat["alphaMode"], "MASK");
     }
 
     #[test]

@@ -47,17 +47,23 @@ can also remove influences.
   At 65,537 they used `FACE3200`. The Tilt mesh kept its four points, six
   wedges, two slots and smoothing masks 1 and 2. After edits, masks
   follow matching triangle indices. New triangles and ambiguous matches
-  with conflicting masks default to 1.
+  with conflicting masks default to 1. Rotating indices without reversing
+  the winding preserves the match.
 - Legacy files can leave every face material at zero. Their wedges index
   the material table, whose texture IDs are signed 32-bit values. In a
   two-material transfer, IDs 256 and 257 used to become one ID of 255.
   Weight transfer now keeps both names and IDs. Two slots that share a
   texture keep their distinct names and flags. Missing names can still
-  fall back to `material_1` when the mesh has no material table. Merging duplicate bone weights before the
-  eight-influence import limit saved a secondary weight of 0.08.
+  fall back to `material_1` when the mesh has no material table. If texture
+  remapping would need slot 256, the transfer keeps the original table.
+  Merging duplicate bone weights before the eight-influence import limit
+  saved a secondary weight of 0.08.
 - Same-index bone names can repeat. A shifted, ambiguous match used to
   combine two tracks and duplicate every timestamp. The reader now reports
-  the ambiguity. The writers reject distinct names that collide after
+  the ambiguity. PSA checks duplicate groups against the target positions
+  and parents. For UE2 animation tracks, reserving active positional matches
+  first can leave a unique target for a shifted track. The animation writers
+  reject distinct names that collide after
   encoding, truncation or case folding.
 - UC2 ports now keep the source directory for external animation data and
   report missing or unreadable XPR companions. Specific clips take priority
@@ -86,9 +92,13 @@ can also remove influences.
   A blocked buffer path used to leave a new document beside an old
   buffer. The same UE4 sample now leaves the original document intact.
   Tests also cover a failed replacement halfway through a batch. The
-  writer rolls back earlier replacements on error. Power loss and
-  concurrent edits by another process can still interrupt recovery.
-  These paths need writable parent directories. For UE4/5 glTF, give
+  writer checks for changes before replacement and rollback. If it cannot
+  restore an original safely, it reports the backup path. Each replacement
+  uses a rename. There is no crash recovery across the batch, and an outside
+  writer can race the final rename. A retry succeeded with permission changes
+  disabled when the staged file already had the right permissions.
+  These paths need readable existing files and writable parent directories.
+  For UE4/5 glTF, give
   `--report` a regular file path. Pipes, devices such as `/dev/null`
   and dangling links cannot participate in rollback.
 - A UE4/5 unlit sign can use the same image for its base and glow, or
@@ -96,12 +106,17 @@ can also remove influences.
   to add the light twice or wash out the sign. Both cases now use one
   image. Separate images stay separate. If the glow mask is missing,
   glTF uses the unlit base image and tint, even after a failed decode
-  clears the mask name.
+  clears the mask name. In single-image unlit exports, the base texture
+  supplies alpha and the emissive texture supplies visible colour. Both
+  reference the same image. Black base RGB and metallic factor 1 remove
+  the diffuse contribution from scene lights.
 - In a 320 × 320 offscreen test, both single-image cases matched a
   four-colour reference byte for byte in Lit and Unlit modes. The centre
   cutout stayed transparent. The glTF used one PNG, kept alpha at 0.75
   and stored the 2× glow in `KHR_materials_emissive_strength`. Every
-  component of `baseColorFactor` stayed within [0, 1].
+  component of `baseColorFactor` stayed within [0, 1]. A separate glTF
+  round trip of a masked HDR sign matched the original in both modes.
+  Removing its colour changed 69,198 pixels in each comparison.
 - A 512 × 512 offscreen render of a four-colour glow map on UV1 with
   constant UV0 matched the UV0 control byte for byte. The viewer still
   uses one UV set per primitive. When maps disagree it warns and gives
@@ -112,7 +127,7 @@ can also remove influences.
 ### Verification limits
 
 The five-engine precision pilot passed on one character per generation.
-Cargo ran 2,256 tests successfully with zero failures and eight ignored.
+Cargo ran 2,264 tests successfully with zero failures and eight ignored.
 Optional sample tests can return early when files are missing. Formatting,
 the locked all-target build and Clippy with warnings denied passed.
 Seven targeted Windows viewer checks passed. The native file and folder

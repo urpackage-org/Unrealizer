@@ -111,6 +111,12 @@ fn is_ue1_procedural_wrapper(class: &str) -> bool {
         || class.eq_ignore_ascii_case("IceTexture")
 }
 
+enum Ue1Chain {
+    Found(unrealizer_core::ir::IrTexture, String),
+    Cycled,
+    Missing,
+}
+
 /// Follow `SourceTexture` (and `GlassTexture` fallback for `IceTexture`) chains
 /// on a UE1 `ScriptedTexture`, `WetTexture`, or `IceTexture` export, stopping
 /// on cycles and returning the resolved backing texture and its display name.
@@ -120,7 +126,10 @@ fn resolve_ue1_procedural_texture(
     start_idx: usize,
 ) -> Option<(unrealizer_core::ir::IrTexture, String)> {
     let mut visited = std::collections::HashSet::new();
-    resolve_ue1_procedural_inner(pkg, data, start_idx, 0, &mut visited)
+    match resolve_ue1_procedural_inner(pkg, data, start_idx, 0, &mut visited) {
+        Ue1Chain::Found(tex, name) => Some((tex, name)),
+        Ue1Chain::Cycled | Ue1Chain::Missing => None,
+    }
 }
 
 fn resolve_ue1_procedural_inner(
@@ -129,24 +138,27 @@ fn resolve_ue1_procedural_inner(
     cur: usize,
     hop: usize,
     visited: &mut std::collections::HashSet<usize>,
-) -> Option<(unrealizer_core::ir::IrTexture, String)> {
+) -> Ue1Chain {
     use unrealizer_core::assets::common::{
-        export_reader, object_name, read_property_list_ue12, skip_state_frame,
+        export_reader, read_property_list_ue12, skip_state_frame,
     };
     use unrealizer_core::package::ObjectRef;
 
+    let Some(exp) = pkg.exports.get(cur) else {
+        return Ue1Chain::Missing;
+    };
     if hop >= MAX_UE1_WRAPPER_DEPTH || !visited.insert(cur) {
-        return None;
+        return Ue1Chain::Cycled;
     }
-    let exp = pkg.exports.get(cur)?;
     let class = export_class_name(pkg, exp);
     let result = if !is_ue1_procedural_wrapper(&class) {
         if hop == 0 {
-            None
+            Ue1Chain::Missing
         } else {
-            unrealizer_core::assets::read_texture(data, pkg, cur)
-                .ok()
-                .map(|tex| (tex, exp.object_name.clone()))
+            match unrealizer_core::assets::read_texture(data, pkg, cur) {
+                Ok(tex) => Ue1Chain::Found(tex, exp.object_name.clone()),
+                Err(_) => Ue1Chain::Missing,
+            }
         }
     } else {
         let mut refs = Vec::with_capacity(2);
@@ -171,33 +183,40 @@ fn resolve_ue1_procedural_inner(
                 }
             }
         }
-        let has_refs = !refs.is_empty();
-        let resolved_child = refs.into_iter().find_map(|src| {
-            let next_idx = match src {
-                ObjectRef::Null => return None,
-                ObjectRef::Export(i) => i as usize,
-                ObjectRef::Import(_) => {
-                    let target_name = object_name(pkg, src);
-                    pkg.exports.iter().enumerate().position(|(i, e)| {
-                        !visited.contains(&i)
-                            && e.object_name.eq_ignore_ascii_case(&target_name)
-                            && export_class_name(pkg, e)
-                                .to_ascii_lowercase()
-                                .ends_with("texture")
-                    })?
+        let mut hit_cycle = false;
+        let mut found = None;
+        for src in refs {
+            // An ObjectRef::Import references an external package, never a local
+            // export in `pkg`; treat it as Missing so IceTexture can still try
+            // its local GlassTexture fallback instead of showing an unrelated
+            // same-named local texture.
+            let step = match src {
+                ObjectRef::Export(i) => {
+                    resolve_ue1_procedural_inner(pkg, data, i as usize, hop + 1, visited)
                 }
+                ObjectRef::Null | ObjectRef::Import(_) => Ue1Chain::Missing,
             };
-            resolve_ue1_procedural_inner(pkg, data, next_idx, hop + 1, visited)
-        });
-        resolved_child.or_else(|| {
-            if hop == 0 || has_refs {
-                None
-            } else {
-                unrealizer_core::assets::read_texture(data, pkg, cur)
-                    .ok()
-                    .map(|tex| (tex, exp.object_name.clone()))
+            match step {
+                Ue1Chain::Found(tex, name) => {
+                    found = Some((tex, name));
+                    break;
+                }
+                Ue1Chain::Cycled => hit_cycle = true,
+                Ue1Chain::Missing => {}
             }
-        })
+        }
+        if let Some((tex, name)) = found {
+            Ue1Chain::Found(tex, name)
+        } else if hop > 0 && !hit_cycle {
+            match unrealizer_core::assets::read_texture(data, pkg, cur) {
+                Ok(tex) => Ue1Chain::Found(tex, exp.object_name.clone()),
+                Err(_) => Ue1Chain::Missing,
+            }
+        } else if hit_cycle {
+            Ue1Chain::Cycled
+        } else {
+            Ue1Chain::Missing
+        }
     };
     visited.remove(&cur);
     result
@@ -4959,5 +4978,79 @@ mod tests {
             .expect("ice falls back to GlassTexture when SourceTexture cycles");
         assert_eq!(fallback_name, "Water");
         assert_eq!(fallback_tex.base().unwrap().pixels[0], 200);
+
+        // Export 7 (idx 7): Local Texture "GlassReal" (px=180).
+        // Export 8 (idx 8): IceTexture importing external "Water" (must NOT pick local
+        // Texture "Water" at idx 0) with valid local GlassTexture -> "GlassReal" (export 8).
+        let off_g = data.len() as i64;
+        data.push(0); // None terminator
+        let mut glass_mip = base_mip.clone();
+        glass_mip[6] = 180;
+        data.extend_from_slice(&glass_mip);
+        let mut exp_g = base_export.clone();
+        exp_g.object_name = "GlassReal".into();
+        exp_g.serial_offset = off_g;
+        exp_g.serial_size = data.len() as i64 - off_g;
+        pkg.exports.push(exp_g);
+        let glass_export_ref = pkg.exports.len() as u8;
+
+        let _ext_water_imp = add_class(&mut pkg, "Water");
+        let ext_water_ref = 0x80u8 | (pkg.imports.len() as u8);
+        let off_i = data.len() as i64;
+        data.extend([
+            src_prop,
+            5,
+            ext_water_ref,
+            glass_prop,
+            5,
+            glass_export_ref,
+            0,
+        ]);
+        let mut dummy_i = base_mip.clone();
+        dummy_i[6] = 0;
+        data.extend_from_slice(&dummy_i);
+        let mut exp_i = base_export.clone();
+        exp_i.class = ice_cls;
+        exp_i.object_name = "ExtSrcIce".into();
+        exp_i.serial_offset = off_i;
+        exp_i.serial_size = data.len() as i64 - off_i;
+        pkg.exports.push(exp_i);
+        let ext_ice_idx = pkg.exports.len() - 1;
+        let (ext_tex, ext_name) = resolve_ue1_procedural_texture(&pkg, &data, ext_ice_idx)
+            .expect("external import falls through to local GlassTexture");
+        assert_eq!(ext_name, "GlassReal");
+        assert_eq!(ext_tex.base().unwrap().pixels[0], 180);
+
+        // Nested wrapper with missing external source and valid stored pixels (px=77)
+        // falls back to its own pixels when referenced by an outer wrapper.
+        let off_n = data.len() as i64;
+        data.extend([src_prop, 5, ext_water_ref, 0]);
+        let mut nested_mip = base_mip.clone();
+        nested_mip[6] = 77;
+        data.extend_from_slice(&nested_mip);
+        let mut exp_n = base_export.clone();
+        exp_n.class = wet_cls;
+        exp_n.object_name = "NestedMissingWet".into();
+        exp_n.serial_offset = off_n;
+        exp_n.serial_size = data.len() as i64 - off_n;
+        pkg.exports.push(exp_n);
+        let nested_ref = pkg.exports.len() as u8;
+
+        let off_o = data.len() as i64;
+        data.extend([src_prop, 5, nested_ref, 0]);
+        let mut outer_mip = base_mip.clone();
+        outer_mip[6] = 0;
+        data.extend_from_slice(&outer_mip);
+        let mut exp_o = base_export.clone();
+        exp_o.class = wet_cls;
+        exp_o.object_name = "OuterWet".into();
+        exp_o.serial_offset = off_o;
+        exp_o.serial_size = data.len() as i64 - off_o;
+        pkg.exports.push(exp_o);
+        let outer_idx = pkg.exports.len() - 1;
+        let (nested_tex, nested_name) = resolve_ue1_procedural_texture(&pkg, &data, outer_idx)
+            .expect("nested wrapper with missing import falls back to own pixels");
+        assert_eq!(nested_name, "NestedMissingWet");
+        assert_eq!(nested_tex.base().unwrap().pixels[0], 77);
     }
 }

@@ -24,7 +24,6 @@ use crate::ir::{IrCharacter, IrLevel, IrSkeletalMesh, IrSkeleton, IrTexture};
 
 const NEAREST: u32 = 9728;
 const LINEAR: u32 = 9729;
-const NEAREST_MIPMAP_LINEAR: u32 = 9986;
 const LINEAR_MIPMAP_LINEAR: u32 = 9987;
 const REPEAT: u32 = 10497;
 
@@ -1802,7 +1801,7 @@ impl Document {
                             let s = self.samplers.len() as u32;
                             self.samplers.push(GltfSampler {
                                 mag_filter: NEAREST,
-                                min_filter: NEAREST_MIPMAP_LINEAR,
+                                min_filter: LINEAR_MIPMAP_LINEAR,
                                 wrap_s: REPEAT,
                                 wrap_t: REPEAT,
                             });
@@ -3327,7 +3326,7 @@ mod tests {
         let glow_sampler = textures[crisp_glow]["sampler"].as_u64().unwrap() as usize;
         assert_eq!(samplers[smooth_sampler]["magFilter"].as_u64(), Some(9729));
         assert_eq!(samplers[crisp_sampler]["magFilter"].as_u64(), Some(9728));
-        assert_eq!(samplers[crisp_sampler]["minFilter"].as_u64(), Some(9986));
+        assert_eq!(samplers[crisp_sampler]["minFilter"].as_u64(), Some(9987));
         assert_eq!(glow_sampler, crisp_sampler);
     }
 }

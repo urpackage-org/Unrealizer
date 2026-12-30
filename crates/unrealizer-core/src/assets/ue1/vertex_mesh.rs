@@ -137,7 +137,7 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
         let texture_index = r.read_u8()?;
         let _unused = r.read_u8()?;
         let Some(poly_flags) = poly_flags_for_type(tri_type) else {
-            if weapon_tri.is_none() {
+            if weapon_tri.is_none() && vertex_index.iter().all(|&v| (v as usize) < vertex_count) {
                 weapon_tri = Some(vertex_index);
             }
             continue;
@@ -494,5 +494,15 @@ mod tests {
         data[DATA_HEADER_SIZE + 16] = 99;
         let mesh_oob = read_vertex_mesh(&data, &anim).unwrap();
         assert!(mesh_oob.weapon_triangle_frames.is_empty());
+
+        // If an earlier type-8 triangle is out-of-bounds, a later valid type-8 triangle is still used.
+        data[0] = 3;
+        data.extend_from_slice(&[3, 0, 4, 0, 5, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mesh_second = read_vertex_mesh(&data, &anim).unwrap();
+        assert_eq!(mesh_second.weapon_triangle_frames.len(), 2);
+        assert_eq!(
+            mesh_second.weapon_triangle_frames[0],
+            [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 1.0]]
+        );
     }
 }

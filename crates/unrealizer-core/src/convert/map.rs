@@ -15,6 +15,7 @@ use crate::assets::common::export_class_name;
 use crate::assets::ue2::material::{
     is_ue2_material_class, resolve_ue2_material, ResolvedUe2Material, Ue2PackageResolver,
 };
+use crate::assets::ue3::material::{read_material_info_single, Ue3MaterialInfo};
 use crate::assets::{level, linear, ue1};
 use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
@@ -559,7 +560,7 @@ pub struct ResolvedUe3Material {
     pub material: IrMaterial,
     pub diffuse: Option<IrTexture>,
     pub normal: Option<IrTexture>,
-    /// Glow map (see `IrTexture::ue3_glow`), for lit materials only.
+    /// Glow map (see `IrTexture::ue3_glow`) when separate from the base image.
     pub emissive: Option<IrTexture>,
     pub tex_label: Option<String>,
     pub summary: String,
@@ -622,8 +623,6 @@ pub(crate) fn resolve_ue3_material_in(
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
 ) -> ResolvedUe3Material {
-    use crate::assets::ue3::material::{read_material_info_single, Ue3MaterialInfo};
-
     let Some((mut cur_owner, mut cur_index)) = locate(initial_ctx, mat_ref, map, search) else {
         let name = package_in(initial_ctx, map, search)
             .map(|(p, _)| crate::assets::common::object_name(p, mat_ref))
@@ -746,17 +745,30 @@ pub(crate) fn resolve_ue3_material_in(
         })
     };
 
-    let base = first_tex_for(|h| h.diffuse_ref);
-    let glow_source = if let Some(diffuse) = base.as_ref().filter(|_| !merged.unlit) {
-        first_tex_for(|h| h.emissive_ref)
-            .filter(|glow| glow.id != diffuse.id)
-            .and_then(|glow| glow.texture)
-    } else {
-        None
-    };
-    let base = base.or_else(|| first_tex_for(|h| h.emissive_ref));
+    let diffuse = first_tex_for(|h| h.diffuse_ref);
+    let emissive = first_tex_for(|h| h.emissive_ref);
     let normal = first_tex_for(|h| h.normal_ref).and_then(|b| b.texture);
-    let opacity = first_tex_for(|h| h.opacity_ref)
+    let opacity = first_tex_for(|h| h.opacity_ref);
+    finish_ue3_material(merged, diffuse, emissive, normal, opacity)
+}
+
+fn finish_ue3_material(
+    merged: Ue3MaterialInfo,
+    diffuse: Option<Ue3TextureBinding>,
+    emissive: Option<Ue3TextureBinding>,
+    normal: Option<IrTexture>,
+    opacity: Option<Ue3TextureBinding>,
+) -> ResolvedUe3Material {
+    let (base, glow_source) = match diffuse {
+        Some(diffuse) => {
+            let glow = emissive
+                .filter(|glow| glow.id != diffuse.id)
+                .and_then(|glow| glow.texture);
+            (Some(diffuse), glow)
+        }
+        None => (emissive, None),
+    };
+    let opacity = opacity
         .filter(|op| {
             base.as_ref()
                 .is_none_or(|b| b.id != op.id || b.texture.is_none())
@@ -3268,6 +3280,64 @@ mod tests {
         assert_eq!(a.label, b.label);
         assert_ne!(a.id, b.id);
         assert_eq!(a.id, binding(0).id);
+    }
+
+    #[test]
+    fn ue3_unlit_glow_uses_a_separate_texture_only() {
+        let binding = |owner: &str, rgb| {
+            let mut texture = IrTexture::new("Panel");
+            texture.push_mip(solid(rgb)).unwrap();
+            Ue3TextureBinding {
+                id: (Some(owner.into()), 0),
+                label: "Panel".into(),
+                texture: Some(texture),
+            }
+        };
+        let resolve = |base_owner: Option<&str>| {
+            finish_ue3_material(
+                Ue3MaterialInfo {
+                    unlit: true,
+                    emissive_color: Some([2.0, 0.5, 0.25]),
+                    ..Default::default()
+                },
+                base_owner.map(|owner| binding(owner, [20, 30, 40])),
+                Some(binding("lights", [120, 30, 40])),
+                None,
+                None,
+            )
+        };
+
+        let separate = resolve(Some("walls"));
+        assert!(separate.material.unlit);
+        assert_eq!(
+            &separate.diffuse.unwrap().base().unwrap().pixels[..4],
+            &[20, 30, 40, 255]
+        );
+        assert_eq!(
+            separate.material.emissive_map.as_deref(),
+            Some("Panel_Glow")
+        );
+        assert_eq!(separate.material.emissive_color, [2.0, 0.5, 0.25, 1.0]);
+        assert_eq!(
+            &separate.emissive.unwrap().base().unwrap().pixels[..4],
+            &[120, 120, 120, 255]
+        );
+
+        let shared = resolve(Some("lights"));
+        assert!(shared.emissive.is_none());
+        assert!(shared.material.emissive_map.is_none());
+        assert_eq!(
+            &shared.diffuse.unwrap().base().unwrap().pixels[..4],
+            &[20, 30, 40, 255]
+        );
+
+        let fallback = resolve(None);
+        assert!(fallback.emissive.is_none());
+        assert!(fallback.material.emissive_map.is_none());
+        assert_eq!(
+            &fallback.diffuse.unwrap().base().unwrap().pixels[..4],
+            &[120, 30, 40, 255]
+        );
     }
 
     #[test]

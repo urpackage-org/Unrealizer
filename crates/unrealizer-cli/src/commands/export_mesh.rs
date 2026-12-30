@@ -145,6 +145,23 @@ pub(super) fn write_fbx(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<
     write_atomic(output, &bytes).with_context(|| format!("failed to write {}", output.display()))
 }
 
+/// Install the document last, once all its companion files are ready.
+pub(super) fn commit_gltf(
+    mut staged: unrealizer_core::files::StagedFiles,
+    output: &Path,
+    doc: &gltf::GltfDocument,
+) -> anyhow::Result<std::path::PathBuf> {
+    let bin_path = output.with_extension("bin");
+    staged
+        .stage(&bin_path, &doc.bin)
+        .with_context(|| format!("failed to write {}", bin_path.display()))?;
+    staged
+        .stage(output, doc.json.as_bytes())
+        .with_context(|| format!("failed to write {}", output.display()))?;
+    staged.commit().context("commit glTF export")?;
+    Ok(bin_path)
+}
+
 fn write_textured_gltf(
     mesh: IrSkeletalMesh,
     pkg_path: &str,
@@ -161,7 +178,7 @@ fn write_textured_gltf(
         .to_string_lossy()
         .into_owned();
     let out_dir = output.parent().unwrap_or_else(|| Path::new("."));
-    let (doc, _) = super::ue45::build_textured_mesh_gltf(
+    let (doc, _, staged) = super::ue45::stage_textured_mesh_gltf(
         mesh,
         pkg_path,
         resolved,
@@ -170,11 +187,7 @@ fn write_textured_gltf(
         out_dir,
         guard,
     )?;
-    write_atomic(output, doc.json.as_bytes())
-        .with_context(|| format!("failed to write {}", output.display()))?;
-    let bin_path = output.with_extension("bin");
-    write_atomic(&bin_path, &doc.bin)
-        .with_context(|| format!("failed to write {}", bin_path.display()))?;
+    let bin_path = commit_gltf(staged, output, &doc)?;
     if let Some(warning) = doc.stats.skin_loss_message() {
         eprintln!("  warning: {warning}");
     }
@@ -201,11 +214,7 @@ pub fn write_gltf(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<std::p
         gltf::export_character(&character, &bin_uri)
     }
     .context("failed to build glTF document")?;
-    write_atomic(output, doc.json.as_bytes())
-        .with_context(|| format!("failed to write {}", output.display()))?;
-    let bin_path = output.with_extension("bin");
-    write_atomic(&bin_path, &doc.bin)
-        .with_context(|| format!("failed to write {}", bin_path.display()))?;
+    let bin_path = commit_gltf(Default::default(), output, &doc)?;
     if let Some(warning) = doc.stats.skin_loss_message() {
         eprintln!("  warning: {warning}");
     }

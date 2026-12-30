@@ -272,9 +272,10 @@ pub fn export_scene_gltf(
         .with_context(|| format!("create export folder {}", out_dir.display()))?;
     let gltf_path = out_dir.join(format!("{stem}.gltf"));
     let bin_path = out_dir.join(&bin_name);
-    std::fs::write(&gltf_path, doc.json.as_bytes())
-        .with_context(|| format!("write {}", gltf_path.display()))?;
-    std::fs::write(&bin_path, &doc.bin).with_context(|| format!("write {}", bin_path.display()))?;
+    let mut files = unrealizer_core::files::StagedFiles::default();
+    files
+        .stage(&bin_path, &doc.bin)
+        .with_context(|| format!("write {}", bin_path.display()))?;
 
     let tex_files = TextureFileAllocator::new().alloc_slot_pbr_maps(
         slot_materials.len(),
@@ -292,9 +293,16 @@ pub fn export_scene_gltf(
             let png =
                 encode_texture_png(tex).map_err(|e| anyhow!("encode PNG for {}: {e}", tex.name))?;
             let dest = tex_dir.join(file_name);
-            std::fs::write(&dest, png).with_context(|| format!("write {}", dest.display()))?;
+            files
+                .stage(&dest, &png)
+                .with_context(|| format!("write {}", dest.display()))?;
         }
     }
+
+    files
+        .stage(&gltf_path, doc.json.as_bytes())
+        .with_context(|| format!("write {}", gltf_path.display()))?;
+    files.commit().context("commit scene export")?;
 
     Ok(SceneExportSummary {
         dir: out_dir.to_path_buf(),
@@ -528,8 +536,7 @@ mod tests {
                 "unrealizer_viewer_export_{tag}_{}_{n}",
                 std::process::id()
             ));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
+            std::fs::create_dir(&p).unwrap();
             Self(p)
         }
     }
@@ -683,6 +690,25 @@ mod tests {
             spawns: Vec::new(),
             game: None,
         }
+    }
+
+    #[test]
+    fn failed_scene_export_leaves_the_previous_files_intact() {
+        let dir = TempDir::new("failed-scene");
+        let mut scene = Scene::default();
+        scene.set_single(test_mesh_with_overrides());
+        let gltf = dir.0.join("prior.gltf");
+        let bin = dir.0.join("prior.bin");
+        std::fs::write(&gltf, b"old scene").unwrap();
+        std::fs::write(&bin, b"old buffer").unwrap();
+        // Block the texture directory after the document has been built.
+        std::fs::write(dir.0.join("textures"), b"unrelated").unwrap();
+        let error = export_scene_gltf(&scene, &dir.0, Some("prior")).unwrap_err();
+        assert!(error.to_string().contains("texture folder"), "{error:#}");
+        assert_eq!(std::fs::read(gltf).unwrap(), b"old scene");
+        assert_eq!(std::fs::read(bin).unwrap(), b"old buffer");
+        assert_eq!(std::fs::read(dir.0.join("textures")).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3);
     }
 
     #[test]

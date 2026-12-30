@@ -6,7 +6,7 @@ says how it was verified. Newest first inside each section.
 ## UE1–UE5 conversion audit (2026-12-29)
 
 Checked the December 29 research revision 1 against the code at `495cd34`
-and the v0.3.38 changes reviewed at `6a85b74`. All 97 archive checksums matched.
+and the v0.3.38 changes in PR #187. All 97 archive checksums matched.
 The UE1 compact-index cases passed in both directions. The Seam fixture
 kept all six corners in both frames, including the UV split and material slots.
 
@@ -45,13 +45,15 @@ can also remove influences.
 - A PSK wedge has one material byte. Split shared wedges before choosing
   the face width. Round trips at 65,535 and 65,536 wedges used `FACE0000`.
   At 65,537 they used `FACE3200`. The Tilt mesh kept its four points, six
-  wedges, two slots and smoothing masks 1 and 2. A topology change invalidates
-  the saved masks.
+  wedges, two slots and smoothing masks 1 and 2. After edits, masks
+  follow matching triangle indices. New triangles and ambiguous matches
+  with conflicting masks default to 1.
 - Legacy files can leave every face material at zero. Their wedges index
   the material table, whose texture IDs are signed 32-bit values. In a
   two-material transfer, IDs 256 and 257 used to become one ID of 255.
-  Weight transfer now keeps both names and IDs. It also preserves distinct
-  flags on a shared texture. Merging duplicate bone weights before the
+  Weight transfer now keeps both names and IDs. Two slots that share a
+  texture keep their distinct names and flags. Missing names can still
+  fall back to `material_1` when the mesh has no material table. Merging duplicate bone weights before the
   eight-influence import limit saved a secondary weight of 0.08.
 - Same-index bone names can repeat. A shifted, ambiguous match used to
   combine two tracks and duplicate every timestamp. The reader now reports
@@ -77,7 +79,18 @@ can also remove influences.
   aligned with their material slots. A missing glow mask no longer applies
   its tint to a whole UE4/5 surface. A failed joint check leaves an existing
   slot PNG untouched. Tests also cover manual material replacement, packed
-  roughness and metallic channels, and glow on unlit surfaces.
+  roughness and metallic channels, and separate glow images on UE3
+  unlit surfaces.
+- Direct UE4/5 glTF conversion and viewer scene export now stage the
+  document, buffer and texture files before replacing existing files.
+  A blocked buffer path used to leave a new document beside an old
+  buffer. The same UE4 sample now leaves the original document intact.
+  Tests also cover a failed replacement halfway through a batch. The
+  writer rolls back earlier replacements on error. Power loss and
+  concurrent edits by another process can still interrupt recovery.
+  These paths need writable parent directories. For UE4/5 glTF, give
+  `--report` a regular file path. Pipes, devices such as `/dev/null`
+  and dangling links cannot participate in rollback.
 - A UE4/5 unlit sign can use the same image for its base and glow, or
   provide only a glow image. With a default white base, the viewer used
   to add the light twice or wash out the sign. Both cases now use one
@@ -92,13 +105,14 @@ can also remove influences.
 - A 512 × 512 offscreen render of a four-colour glow map on UV1 with
   constant UV0 matched the UV0 control byte for byte. The viewer still
   uses one UV set per primitive. When maps disagree it warns and gives
-  the base colour priority. Full multi-UV fidelity and external editor
+  the base colour priority. Without a base image, it prefers UV0 when
+  any secondary map uses it. Full multi-UV fidelity and external editor
   round trips remain **in testing**.
 
 ### Verification limits
 
 The five-engine precision pilot passed on one character per generation.
-Cargo ran 2,246 tests successfully with zero failures and eight ignored.
+Cargo ran 2,256 tests successfully with zero failures and eight ignored.
 Optional sample tests can return early when files are missing. Formatting,
 the locked all-target build and Clippy with warnings denied passed.
 Seven targeted Windows viewer checks passed. The native file and folder

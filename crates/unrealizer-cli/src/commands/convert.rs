@@ -12,7 +12,7 @@ use anyhow::{bail, Context};
 use std::io::Write;
 
 use unrealizer_core::export::{fbx, gltf};
-use unrealizer_core::files::{write_atomic, OutputGuard};
+use unrealizer_core::files::{write_atomic, OutputGuard, StagedFiles};
 use unrealizer_core::ir::scale::ExportScaleMode;
 use unrealizer_core::{convert_material, convert_texture, ConvertedPackage, Provenance};
 
@@ -79,17 +79,38 @@ impl<'a> Outputs<'a> {
         asset: &str,
         output: &Path,
     ) -> anyhow::Result<serde_json::Value> {
-        self.summary_with_warnings(source, target, asset, output, &[])
+        let summary = self.summary_value(source, target, asset, output, &[]);
+        if let Some(path) = self.report {
+            super::write_json_atomic(path, &summary)?;
+        }
+        Ok(summary)
     }
 
-    pub fn summary_with_warnings(
+    pub fn stage_gltf_summary(
+        &self,
+        files: &mut StagedFiles,
+        source: &Path,
+        asset: &str,
+        output: &Path,
+        warnings: &[String],
+    ) -> anyhow::Result<serde_json::Value> {
+        let summary = self.summary_value(source, "gltf", asset, output, warnings);
+        if let Some(path) = self.report {
+            files
+                .stage(path, &serde_json::to_vec_pretty(&summary)?)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        Ok(summary)
+    }
+
+    fn summary_value(
         &self,
         source: &Path,
         target: &str,
         asset: &str,
         output: &Path,
         warnings: &[String],
-    ) -> anyhow::Result<serde_json::Value> {
+    ) -> serde_json::Value {
         let mut summary = serde_json::json!({
             "source": source.display().to_string(), "target": target, "asset": asset,
             "output": output.display().to_string(), "status": "ok",
@@ -97,10 +118,7 @@ impl<'a> Outputs<'a> {
         if !warnings.is_empty() {
             summary["warnings"] = serde_json::json!(warnings);
         }
-        if let Some(path) = self.report {
-            super::write_json_atomic(path, &summary)?;
-        }
-        Ok(summary)
+        summary
     }
 }
 
@@ -1891,10 +1909,19 @@ mod tests {
     use super::*;
 
     fn test_dir(label: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("unrealizer-convert-{label}-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        dir
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "unrealizer-convert-{label}-{}-{n}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot reserve test folder: {e}"),
+            }
+        }
     }
 
     #[test]
@@ -2183,7 +2210,7 @@ mod tests {
 
     #[test]
     fn auto_skins_finds_the_install_skin_package() {
-        let root = std::env::temp_dir().join(format!("autoskins-{}", std::process::id()));
+        let root = test_dir("autoskins");
         std::fs::create_dir_all(root.join("Animations")).unwrap();
         std::fs::create_dir_all(root.join("Textures")).unwrap();
         std::fs::write(root.join("Textures/PlayerSkins.utx"), b"").unwrap();
@@ -2428,7 +2455,7 @@ mod tests {
                 weight,
             })
             .collect();
-        let out = std::env::temp_dir().join(format!("unrealizer-loss-{}", std::process::id()));
+        let out = test_dir("loss");
         let source = Path::new("RiggedGuy.psk");
         let report = out.join("report.json");
         write_gltf_closure_dir(
@@ -2466,8 +2493,7 @@ mod tests {
     fn write_gltf_closure_dir_skips_bake_skeletal_on_already_rigged_mesh() {
         use unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset;
         let closure = rigged_closure();
-        let out_dir = std::env::temp_dir().join("unrealizer-cli-skip-rigged-test");
-        let _ = std::fs::remove_dir_all(&out_dir);
+        let out_dir = test_dir("skip-rigged");
         let options = ConvertOptions {
             scale: ExportScaleMode::Physical,
             preset: Some(SkeletalBakePreset::GameReady),
@@ -2518,10 +2544,11 @@ mod tests {
         mesh.materials.push(IrMeshMaterial::default());
 
         let bytes = export_psk(&mesh, &["Mat0".into()]).expect("write test psk");
-        let psk_path = std::env::temp_dir().join("unrealizer-one-bone-ref-test.psk");
+        let dir = test_dir("one-bone");
+        let psk_path = dir.join("reference.psk");
         std::fs::write(&psk_path, bytes).unwrap();
         let err = load_reference_rig(&psk_path).unwrap_err();
-        let _ = std::fs::remove_file(&psk_path);
+        std::fs::remove_dir_all(dir).unwrap();
         assert!(err.to_string().contains("at least 2 bones"), "{err:#}");
     }
 }

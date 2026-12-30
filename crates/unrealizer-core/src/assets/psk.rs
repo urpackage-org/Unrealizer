@@ -92,9 +92,15 @@ fn read_chunks(bytes: &[u8]) -> Result<Vec<Chunk<'_>>> {
     Ok(chunks)
 }
 
-fn read_fixed_name(bytes: &[u8]) -> String {
+fn fixed_name_bytes(bytes: &[u8]) -> &[u8] {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+    &bytes[..end]
+}
+
+fn read_fixed_name(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(fixed_name_bytes(bytes))
+        .trim()
+        .to_string()
 }
 
 fn find_chunk<'a>(chunks: &'a [Chunk<'a>], id: &str) -> Option<&'a Chunk<'a>> {
@@ -368,8 +374,8 @@ pub fn read_psk_with_material_names(
         });
     }
     // A wedge indexes MATT with one byte, but MATT's TextureIndex is an i32.
-    // If it cannot serve as a slot, keep the original table and wedge indices.
-    let remap_by_texture = use_wedge_mats
+    // Keep the original table and wedge indices if remapping would lose IDs or names.
+    let mut remap_by_texture = use_wedge_mats
         && matt_records
             .iter()
             .all(|&(_, index, _)| u8::try_from(index).is_ok());
@@ -379,7 +385,11 @@ pub fn read_psk_with_material_names(
         for &(name, texture_index, flags) in &matt_records {
             let slot = texture_index as u8;
             slot_flags[slot as usize].get_or_insert(flags);
-            legacy_names.entry((slot, flags)).or_insert(name);
+            let name = fixed_name_bytes(name);
+            if *legacy_names.entry((slot, flags)).or_insert(name) != name {
+                remap_by_texture = false;
+                break;
+            }
         }
     }
     let legacy_name = |slot, flags| {
@@ -974,6 +984,11 @@ mod tests {
         let merged = read_psk("Same", &psk).unwrap();
         assert_eq!(merged.materials.len(), 1);
         assert_eq!(merged.sections[0].index_count, 6);
+        let padding = psk.len() - 88 + 1;
+        psk[padding] = b'X';
+        let merged = read_psk("Padded", &psk).unwrap();
+        assert_eq!(merged.materials.len(), 1);
+        assert_eq!(merged.sections[0].index_count, 6);
         let flags = psk.len() - 88 + 68;
         psk[flags..flags + 4].copy_from_slice(&PF_MASKED.to_le_bytes());
         let mesh = read_psk("Mixed", &psk).unwrap();
@@ -986,9 +1001,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_texture_indices_outside_a_byte_stay_distinct() {
+    fn legacy_materials_stay_distinct_when_texture_remapping_would_lose_data() {
         use crate::export::psk::export_psk_preserving_texture_indices;
-        for indices in [[256_i32, 257], [-1, 0]] {
+        for indices in [[256_i32, 257], [-1, 0], [0, 0]] {
             let mut psk = Vec::new();
             push_chunk(&mut psk, "ACTRHEAD", 0, &[]);
             push_chunk(&mut psk, "PNTS0000", 12, &[0; 36]);
@@ -1013,9 +1028,13 @@ mod tests {
             assert_eq!(names, ["A", "B"]);
             assert_eq!(mesh.sections.len(), 2);
             let rewritten = export_psk_preserving_texture_indices(&mesh, &names).unwrap();
-            let back = read_psk("Rewritten", &rewritten).unwrap();
+            let (back, names) = read_psk_with_material_names("Rewritten", &rewritten).unwrap();
+            assert_eq!(names, ["A", "B"]);
+            assert_eq!(back.sections.len(), 2);
             for (slot, index) in indices.iter().enumerate() {
                 assert_eq!(back.sections[slot].material_index, slot as i32);
+                assert_eq!(back.sections[slot].first_index, slot as u32 * 3);
+                assert_eq!(back.sections[slot].index_count, 3);
                 assert_eq!(back.materials[slot].skin_index, *index);
             }
         }

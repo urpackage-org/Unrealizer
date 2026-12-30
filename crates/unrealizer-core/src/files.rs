@@ -7,10 +7,11 @@
 //! another file it has just written.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::diagnose::is_package_path;
 
@@ -91,17 +92,221 @@ fn write_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-fn create_temp(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
+fn temp_path(dir: &Path, kind: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".unrealizer-{}-{n}.{kind}", std::process::id()))
+}
+
+fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File)> {
     loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".unrealizer-{}-{n}.tmp", std::process::id()));
+        let tmp = temp_path(dir, "tmp");
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Stages related output files before replacing any of their destinations.
+/// Dropping an uncommitted batch removes its staged files.
+#[derive(Debug, Default)]
+pub struct StagedFiles {
+    entries: Vec<StagedFile>,
+    outputs: OutputGuard,
+}
+
+#[derive(Debug)]
+struct StagedFile {
+    target: PathBuf,
+    original: Option<FileId>,
+    temporary: Option<PathBuf>,
+    backup: Option<PathBuf>,
+}
+
+impl StagedFiles {
+    /// Writes and syncs a temporary file beside the resolved destination.
+    /// Its parent must exist, and a symbolic link must resolve to a file.
+    pub fn stage(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let target = match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(e),
+                }
+                let name = path.file_name().ok_or(e)?;
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                fs::canonicalize(parent)?.join(name)
+            }
+            Err(e) => return Err(e),
+        };
+        let existing = writable_file(&target)?;
+        let original = output_id(&target, existing.is_some())?;
+        let (temporary, mut file) = create_temp(target.parent().unwrap())?;
+        let entry = StagedFile {
+            target,
+            original,
+            temporary: Some(temporary),
+            backup: None,
+        };
+        let written = (|| {
+            if let Some(meta) = existing {
+                file.set_permissions(meta.permissions())?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()
+        })();
+        drop(file);
+        written?;
+        self.outputs.claim(entry.target.clone())?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Installs the files in staging order. On an install error, restores the
+    /// files it replaced and removes its new outputs. Any backup it cannot
+    /// restore is kept on disk and reported in the error.
+    pub fn commit(mut self) -> Result<()> {
+        // Keep overlapping batches in this process from interleaving their
+        // installs and rollbacks.
+        static COMMIT: Mutex<()> = Mutex::new(());
+        let _commit = COMMIT
+            .lock()
+            .map_err(|_| Error::other("another output batch failed during commit"))?;
+        for index in 0..self.entries.len() {
+            if let Err(error) = self.entries[index].install() {
+                let target = self.entries[index].target.display();
+                let mut message = format!("could not write {target}: {error}");
+                for entry in self.entries[..=index].iter_mut().rev() {
+                    if let Err(rollback) = entry.restore() {
+                        use std::fmt::Write as _;
+                        let _ = write!(message, "; {rollback}");
+                    }
+                }
+                return Err(Error::new(error.kind(), message));
+            }
+        }
+
+        let mut cleanup = Ok(());
+        for entry in &self.entries {
+            if let Some(backup) = &entry.backup {
+                if let Err(e) = fs::remove_file(backup).and_then(|()| remove_backup_dir(backup)) {
+                    cleanup = Err(Error::new(
+                        e.kind(),
+                        format!(
+                            "outputs were written but could not remove backup of {} at {}: {e}",
+                            entry.target.display(),
+                            backup.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        cleanup
+    }
+}
+
+impl StagedFile {
+    fn install(&mut self) -> Result<()> {
+        let existing = writable_file(&self.target)?.is_some();
+        if output_id(&self.target, existing)? != self.original {
+            return Err(refuse(
+                "destination changed while staging the output".into(),
+            ));
+        }
+        if existing {
+            let parent = self.target.parent().unwrap();
+            let backup = loop {
+                let dir = temp_path(parent, "backup");
+                match fs::create_dir(&dir) {
+                    Ok(()) => break dir.join("original"),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            if let Err(e) = fs::rename(&self.target, &backup) {
+                let _ = remove_backup_dir(&backup);
+                return Err(e);
+            }
+            self.backup = Some(backup);
+        }
+        fs::rename(self.temporary.as_ref().unwrap(), &self.target)?;
+        self.temporary = None;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if let Some(backup) = self.backup.take() {
+            fs::rename(&backup, &self.target).map_err(|e| {
+                Error::new(
+                    e.kind(),
+                    format!(
+                        "could not restore {} from {}: {e}",
+                        self.target.display(),
+                        backup.display()
+                    ),
+                )
+            })?;
+            let _ = remove_backup_dir(&backup);
+        } else if self.temporary.is_none() {
+            fs::remove_file(&self.target).map_err(|e| {
+                Error::new(
+                    e.kind(),
+                    format!("could not remove new file {}: {e}", self.target.display()),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(temporary) = &self.temporary {
+            let _ = fs::remove_file(temporary);
+        }
+    }
+}
+
+fn remove_backup_dir(backup: &Path) -> Result<()> {
+    fs::remove_dir(backup.parent().unwrap())
+}
+
+fn writable_file(path: &Path) -> Result<Option<fs::Metadata>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.permissions().readonly() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{} is read-only", path.display()),
+        ));
+    }
+    OpenOptions::new().write(true).open(path)?;
+    Ok(Some(meta))
+}
+
+fn output_id(path: &Path, exists: bool) -> Result<Option<FileId>> {
+    if exists {
+        return file_id(path).map(Some).ok_or_else(|| {
+            Error::other(format!("could not identify output file {}", path.display()))
+        });
+    }
+    Ok(None)
 }
 
 /// Device and file number, or the real path where the system has none.
@@ -390,11 +595,15 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("unrealizer-files-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
+            let root = std::env::temp_dir();
+            loop {
+                let dir = temp_path(&root, name);
+                match fs::create_dir(&dir) {
+                    Ok(()) => return TempDir(dir),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("could not create {}: {e}", dir.display()),
+                }
+            }
         }
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let path = self.0.join(name);
@@ -414,6 +623,59 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn staged_files_keep_old_outputs_if_staging_fails() {
+        let dir = TempDir::new("staging-failure");
+        let existing = dir.file("old.json", b"old");
+        let mut files = StagedFiles::default();
+        files.stage(&existing, b"replacement").unwrap();
+        assert!(files
+            .stage(&dir.0.join("missing/new.json"), b"new")
+            .is_err());
+        assert!(files.stage(&dir.0, b"directory").is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        drop(files);
+        assert_eq!(dir.names(), ["old.json"]);
+    }
+
+    #[test]
+    fn staged_files_restore_old_outputs_if_install_fails() {
+        let dir = TempDir::new("install-failure");
+        let existing = dir.file("old.json", b"old");
+        let new = dir.0.join("new.json");
+        let last = dir.file("last.json", b"last");
+        let sibling = dir.file("old.json.bak", b"keep");
+        let mut files = StagedFiles::default();
+        files.stage(&existing, b"replacement").unwrap();
+        files.stage(&new, b"new").unwrap();
+        files.stage(&last, b"replacement").unwrap();
+        fs::remove_file(files.entries[2].temporary.as_ref().unwrap()).unwrap();
+
+        assert!(files.commit().is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert_eq!(fs::read(&last).unwrap(), b"last");
+        assert_eq!(fs::read(&sibling).unwrap(), b"keep");
+        assert_eq!(dir.names(), ["last.json", "old.json", "old.json.bak"]);
+    }
+
+    #[test]
+    fn staged_files_write_new_and_existing_outputs() {
+        let dir = TempDir::new("install-success");
+        let existing = dir.file("old.json", b"old");
+        let new = dir.0.join("new.json");
+        let mut files = StagedFiles::default();
+        files.stage(&existing, b"replacement").unwrap();
+        files.stage(&new, b"new").unwrap();
+        assert!(files.stage(&existing, b"duplicate").is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert!(!new.exists());
+
+        files.commit().unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"replacement");
+        assert_eq!(fs::read(&new).unwrap(), b"new");
+        assert_eq!(dir.names(), ["new.json", "old.json"]);
     }
 
     #[test]

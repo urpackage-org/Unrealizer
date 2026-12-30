@@ -1052,7 +1052,7 @@ fn ue45_slot_material(
         .and_then(Option::as_ref)
         .and_then(ViewImage::from_ir)
         .map(Arc::new);
-    if slot.material.surface.emissive_map.is_none() {
+    if slot.material.surface.emissive_map.is_none() && m.emissive_map.is_none() {
         slot.material
             .surface
             .emissive
@@ -3140,18 +3140,22 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let normal = m.normal_texture();
             let metal_rough = pbr.metallic_roughness_texture();
             let emissive = m.emissive_texture();
-            // The renderer has one UV set per vertex. Preserve the base map's
-            // coordinates first, or another bound map's when there is no base map.
-            let mut uv_sets = [
-                base_color.as_ref().map(|t| t.tex_coord()),
+            // The renderer has one UV set per vertex. Prefer the base map's UVs,
+            // then UV0 if a secondary map uses it, then the first secondary set.
+            let base_uv = base_color.as_ref().map(|t| t.tex_coord());
+            let secondary_uvs = [
                 normal.as_ref().map(|t| t.tex_coord()),
                 metal_rough.as_ref().map(|t| t.tex_coord()),
                 emissive.as_ref().map(|t| t.tex_coord()),
-            ]
-            .into_iter()
-            .flatten();
-            let uv_set = uv_sets.next().unwrap_or(0);
-            if uv_sets.any(|set| set != uv_set) {
+            ];
+            let uv_set = base_uv.unwrap_or_else(|| {
+                if secondary_uvs.contains(&Some(0)) {
+                    0
+                } else {
+                    secondary_uvs.into_iter().flatten().next().unwrap_or(0)
+                }
+            });
+            if secondary_uvs.into_iter().flatten().any(|set| set != uv_set) {
                 tracing::warn!(
                     file = %path.display(),
                     material = i,
@@ -3890,6 +3894,32 @@ mod tests {
     }
 
     #[test]
+    fn ue45_manual_material_slot_distinguishes_constant_glow_from_a_missing_mask() {
+        let mut mat = IrMaterial::new("M_Sign");
+        mat.unlit = true;
+        mat.base_color_tint = [0.25, 0.5, 0.75, 0.6];
+        mat.emissive_color = [2.0, 0.25, 0.125, 1.0];
+        let mut resolved = ResolvedMeshMaterials {
+            materials: vec![mat],
+            diffuse_textures: vec![Some(pixel([10, 20, 30, 255]))],
+            emissive_textures: vec![None],
+            ..Default::default()
+        };
+
+        let constant = ue45_slot_material("Sign", &resolved).unwrap().material;
+        assert!(constant.surface.emissive_map.is_none());
+        assert_eq!(constant.surface.emissive, [2.0, 0.25, 0.125]);
+
+        resolved.materials[0].emissive_map = Some("T_Mask".into());
+        let missing_mask = ue45_slot_material("Sign", &resolved).unwrap().material;
+        assert!(missing_mask.surface.emissive_map.is_none());
+        assert_eq!(missing_mask.surface.emissive, [0.0; 3]);
+        assert!(missing_mask.unlit);
+        assert_eq!(missing_mask.base_color, [0.25, 0.5, 0.75, 0.6]);
+        assert_eq!(missing_mask.texture, constant.texture);
+    }
+
+    #[test]
     fn a23_ue3_slot_keeps_normal_and_glow() {
         let res = unrealizer_core::convert::map::ResolvedUe3Material {
             material: unrealizer_core::ir::material::IrMaterial::new("Wall"),
@@ -4130,6 +4160,22 @@ mod tests {
             let mesh = import_fixture(doc).unwrap();
             assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
         }
+    }
+
+    #[test]
+    fn gltf_prefers_uv0_with_mixed_secondary_channels() {
+        let mut doc = triangle();
+        doc["images"] = json!([{"uri":"base.png"}]);
+        doc["textures"] = json!([{"source":0}]);
+        doc["materials"] = json!([{
+            "normalTexture":{"index":0,"texCoord":1},
+            "pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},
+            "emissiveTexture":{"index":0}
+        }]);
+        doc["meshes"][0]["primitives"] =
+            json!([{"attributes":{"POSITION":0,"TEXCOORD_0":2,"TEXCOORD_1":8},"material":0}]);
+        let mesh = import_fixture(doc).unwrap();
+        assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
     }
 
     #[test]

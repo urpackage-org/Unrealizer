@@ -128,8 +128,8 @@ fn export_mesh(
         return Err(invalid("PSK exceeds the ActorX chunk item limit"));
     }
 
-    let mut slot_count = mesh.materials.len().max(1);
-    let material_table_len = mesh.materials.len().max(material_names.len());
+    let material_table_len = mesh.materials.len();
+    let mut slot_count = material_table_len.max(1);
     let mut tri_slots = vec![None; triangles.len()];
     for s in &mesh.sections {
         let slot = u8::try_from(s.material_index)
@@ -275,6 +275,20 @@ fn export_mesh(
             .iter()
             .zip(triangles)
             .all(|((original, _), tri)| original == tri);
+    let mut smoothing_by_triangle = HashMap::new();
+    if !keep_smoothing_groups {
+        // Duplicate triangles with conflicting masks cannot be matched by their indices.
+        for &(tri, mask) in original_faces {
+            smoothing_by_triangle
+                .entry(tri)
+                .and_modify(|saved| {
+                    if *saved != Some(mask) {
+                        *saved = None;
+                    }
+                })
+                .or_insert(Some(mask));
+        }
+    }
     for (i, (tri, slot)) in faces.into_iter().enumerate() {
         for w in [tri[1], tri[0], tri[2]] {
             if wide {
@@ -288,7 +302,11 @@ fn export_mesh(
         let smoothing_groups = if keep_smoothing_groups {
             original_faces[i].1
         } else {
-            1
+            smoothing_by_triangle
+                .get(&triangles[i])
+                .copied()
+                .flatten()
+                .unwrap_or(1)
         };
         out.extend_from_slice(&smoothing_groups.to_le_bytes());
     }
@@ -378,6 +396,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn supplied_names_label_slots_without_defining_the_material_table() {
+        let mut mesh = mesh_with_shared_wedge();
+        mesh.materials.clear();
+        let bytes = export_psk(&mesh, &["Body".into()]).unwrap();
+        let info = crate::assets::psk::inspect_psk(&bytes).unwrap();
+        assert_eq!(info.materials, ["Body", "material_1"]);
+
+        mesh.materials.push(IrMeshMaterial::default());
+        let err = export_psk(&mesh, &["Body".into(), "Trim".into()]).unwrap_err();
+        assert!(err.to_string().contains("missing material slot"), "{err}");
+    }
+
+    #[test]
     fn splits_shared_wedge_and_picks_face_format_after_splitting() {
         for (vertices, expected_face_id, width) in [
             (5, "FACE0000", 2),
@@ -412,6 +443,18 @@ pub(crate) mod tests {
         }
     }
 
+    fn read_smoothing_masks(mesh: &IrSkeletalMesh) -> Vec<u32> {
+        let chunks = read_chunks(&export_psk(mesh, &[]).unwrap());
+        assert_eq!(chunks[3].0, "FACE0000");
+        chunks[3]
+            .3
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|face| u32::from_le_bytes(face[8..12].try_into().unwrap()))
+            .collect()
+    }
+
     #[test]
     fn smoothing_groups_follow_triangles_through_material_sorting() {
         let mut mesh = mesh_with_shared_wedge();
@@ -430,17 +473,41 @@ pub(crate) mod tests {
         assert_eq!(mesh.sections[0].material_index, 0);
         assert_eq!(mesh.sections[1].material_index, 1);
 
-        let read_masks = |mesh: &IrSkeletalMesh| {
-            let chunks = read_chunks(&export_psk(mesh, &[]).unwrap());
-            let faces = &chunks[3].3;
-            [
-                u32::from_le_bytes(faces[8..12].try_into().unwrap()),
-                u32::from_le_bytes(faces[20..24].try_into().unwrap()),
-            ]
-        };
-        assert_eq!(read_masks(&mesh), [2, 1]);
+        assert_eq!(read_smoothing_masks(&mesh), [2, 1]);
         mesh.indices.swap(1, 4);
-        assert_eq!(read_masks(&mesh), [1, 1]);
+        assert_eq!(read_smoothing_masks(&mesh), [1, 1]);
+    }
+
+    #[test]
+    fn smoothing_groups_follow_surviving_triangles_after_edits() {
+        let mut mesh = mesh_with_shared_wedge();
+        mesh.actorx_faces = vec![([0, 1, 2], 2), ([0, 3, 4], 4)];
+        let mut added = mesh.clone();
+        added.indices.extend([1, 2, 4]);
+        added.sections[1].index_count = 6;
+        assert_eq!(read_smoothing_masks(&added), [2, 4, 1]);
+
+        let mut removed = mesh.clone();
+        removed.indices.drain(..3);
+        removed.sections.remove(0);
+        removed.sections[0].first_index = 0;
+        assert_eq!(read_smoothing_masks(&removed), [4]);
+
+        mesh.indices.rotate_left(3);
+        assert_eq!(read_smoothing_masks(&mesh), [4, 2]);
+    }
+
+    #[test]
+    fn conflicting_duplicate_triangles_keep_masks_only_when_topology_matches() {
+        let mut mesh = mesh_with_shared_wedge();
+        mesh.actorx_faces = vec![([0, 1, 2], 2), ([0, 3, 4], 4), ([0, 1, 2], 8)];
+        mesh.indices.extend([0, 1, 2]);
+        mesh.sections[1].index_count = 6;
+        assert_eq!(read_smoothing_masks(&mesh), [2, 4, 8]);
+
+        mesh.indices.truncate(6);
+        mesh.sections[1].index_count = 3;
+        assert_eq!(read_smoothing_masks(&mesh), [1, 4]);
     }
 
     #[test]

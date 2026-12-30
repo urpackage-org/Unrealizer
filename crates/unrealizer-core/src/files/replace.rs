@@ -120,7 +120,21 @@ mod platform {
         if status == 0 {
             Ok(())
         } else {
-            Err(Error::last_os_error())
+            let error = Error::last_os_error();
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::InvalidInput
+            ) {
+                let operation = if flags == EXCHANGE {
+                    "exchange"
+                } else {
+                    "move without replacement"
+                };
+                return Err(Error::new(error.kind(), format!(
+                    "filesystem rejected atomic {operation}, use a local volume that supports it: {error}"
+                )));
+            }
+            Err(error)
         }
     }
 

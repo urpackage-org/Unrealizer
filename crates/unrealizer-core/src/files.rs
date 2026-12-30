@@ -111,6 +111,7 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File)> {
 
 mod journal;
 mod replace;
+mod staging;
 
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +121,8 @@ use serde::{Deserialize, Serialize};
 pub struct StagedFiles {
     entries: Vec<StagedFile>,
     outputs: OutputGuard,
+    tracker: Option<staging::Tracker>,
+    isolated_root: Option<PathBuf>,
 }
 
 /// Keep the old and new files on the destination volume. The journal records
@@ -131,11 +134,30 @@ struct StagedFile {
     target: PathBuf,
     #[serde(with = "native_path")]
     dir: PathBuf,
+    parent_id: FileId,
     original: Option<FileState>,
     staged: FileState,
 }
 
 impl StagedFiles {
+    /// Allocate a fresh private registry for tests in dependent crates.
+    #[doc(hidden)]
+    pub fn for_test() -> Result<Self> {
+        Ok(Self {
+            entries: Vec::new(),
+            outputs: OutputGuard::default(),
+            tracker: None,
+            isolated_root: Some(private_dir(&std::env::temp_dir())?),
+        })
+    }
+
+    fn registry(&self) -> Result<journal::Registry> {
+        match &self.isolated_root {
+            Some(root) => journal::Registry::open_in(root),
+            None => journal::Registry::open(),
+        }
+    }
+
     /// Writes and syncs a temporary file beside the resolved destination.
     /// Its parent must exist, and a symbolic link must resolve to a file.
     pub fn stage(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
@@ -158,28 +180,38 @@ impl StagedFiles {
         };
         // Recovery must precede the snapshot, even when this is the first
         // export after restarting the application.
-        journal::Registry::open()?.recover(&[&target])?;
+        {
+            let registry = self.registry()?;
+            registry.recover(&[&target])?;
+            if self.tracker.is_none() {
+                self.tracker = Some(staging::Tracker::start(&registry)?);
+            }
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| refuse("missing output parent".into()))?;
+        let parent_id = directory_id(parent)?;
         writable_file(&target)?;
         let original = FileState::read(&target)?;
-        let dir = private_dir(
-            target
-                .parent()
-                .ok_or_else(|| refuse("missing output parent".into()))?,
-        )?;
+        let dir = private_dir(parent)?;
         let temporary = scratch(&target, &dir, "incoming");
         let written = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
+            let id = open_file_id(&file, &temporary)
+                .ok_or_else(|| Error::other("cannot identify staged output"))?;
+            self.tracker
+                .as_mut()
+                .unwrap()
+                .record(&temporary, &parent_id, &id)?;
             if original.is_some() {
                 set_permissions_if_different(&file, &fs::metadata(&target)?.permissions())?;
             }
             file.write_all(bytes)?;
             file.sync_all()?;
             // Windows finalizes the last-write time when the writer closes.
-            let id = open_file_id(&file, &temporary)
-                .ok_or_else(|| Error::other("cannot identify staged output"))?;
             drop(file);
             let file = fs::File::open(&temporary)?;
             let staged = FileState::from_bytes(id, &file, bytes)?;
@@ -199,6 +231,7 @@ impl StagedFiles {
         self.entries.push(StagedFile {
             target,
             dir,
+            parent_id,
             original,
             staged,
         });
@@ -211,7 +244,7 @@ impl StagedFiles {
         if self.entries.is_empty() {
             return Ok(());
         }
-        let registry = journal::Registry::open()?;
+        let registry = self.registry()?;
         registry.recover(
             &self
                 .entries
@@ -222,6 +255,7 @@ impl StagedFiles {
         // A damaged staging file isn't a displaced original. Leave it in
         // place and report it without creating an ambiguous recovery record.
         for entry in &self.entries {
+            entry.check_parent()?;
             let path = entry.temporary();
             if !entry.staged.matches(&path)? {
                 return Err(refuse(format!(
@@ -236,6 +270,8 @@ impl StagedFiles {
         // After the journal is durable it owns the files, including on panic.
         let entries = std::mem::take(&mut self.entries);
         let installed: Result<()> = (|| {
+            // The durable pending record takes over before any rename.
+            self.tracker.take().unwrap().finish()?;
             for entry in &entries {
                 entry.install().map_err(|error| {
                     Error::new(
@@ -256,6 +292,16 @@ impl StagedFiles {
             checkpoint("committed", &entries[0].target);
             Ok(())
         })();
+        // If the commit marker rename succeeded but its directory sync
+        // failed, leave every backup in place until a successful retry.
+        if installed.is_err() && path.extension().is_some_and(|ext| ext == "committed") {
+            return installed.map_err(|e| {
+                Error::new(
+                    e.kind(),
+                    format!("outputs written, commit sync failed, backups retained: {e}"),
+                )
+            });
+        }
         match (installed, registry.finish(&path, &entries)) {
             (Err(e), Err(cleanup)) => Err(Error::new(e.kind(), format!("{e}; {cleanup}"))),
             (r, Ok(())) => r,
@@ -275,6 +321,23 @@ fn finish_batch(entries: &[StagedFile], committed: bool) -> Result<()> {
             entry.restore()
         };
         if let Err(error) = result {
+            if error.get_ref().is_some_and(|e| e.is::<SaveConflict>()) {
+                // Preserve both versions without making every future export
+                // rediscover the same conflict at this journal path.
+                let saved = temp_path(entry.target.parent().unwrap(), "conflict");
+                if replace::no_replace(&entry.dir, &saved).is_ok() {
+                    let sync = sync_dir(saved.parent().unwrap());
+                    errors.push(format!(
+                        "{} changed during rollback, kept competing save and recovery files at {}",
+                        entry.target.display(),
+                        saved.display()
+                    ));
+                    if let Err(err) = sync {
+                        errors.push(err.to_string());
+                    }
+                    continue;
+                }
+            }
             errors.push(format!(
                 "{} (recovery files at {}): {error}",
                 entry.target.display(),
@@ -289,17 +352,62 @@ fn finish_batch(entries: &[StagedFile], committed: bool) -> Result<()> {
     }
 }
 
+#[derive(Debug)]
+struct SaveConflict(String);
+
+impl std::fmt::Display for SaveConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SaveConflict {}
+
 impl Drop for StagedFiles {
     fn drop(&mut self) {
+        let mut retry = false;
         for entry in &self.entries {
             if let Err(error) = entry.cleanup(false) {
+                // Retry unavailable volumes but leave changed bytes alone.
+                retry |= error.kind() != ErrorKind::AlreadyExists || entry.check_parent().is_err();
                 tracing::warn!(
                     "could not remove staged output {}: {error}",
                     entry.dir.display()
                 );
             }
         }
+        if let Some(tracker) = self.tracker.take().filter(|_| !retry) {
+            if let Err(error) = tracker.finish() {
+                tracing::warn!("could not retire staging record: {error}");
+            }
+        }
+        if let Some(root) = &self.isolated_root {
+            let _ = fs::remove_file(root.join("lock"));
+            let _ = fs::remove_dir(root);
+        }
     }
+}
+
+fn directory_id(path: &Path) -> Result<FileId> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(refuse(format!(
+            "{} is no longer a directory",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    let id = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        open_file_id(&directory, path)
+    };
+    #[cfg(not(windows))]
+    let id = file_id(path);
+    id.ok_or_else(|| Error::other(format!("cannot identify directory {}", path.display())))
 }
 
 fn private_dir(parent: &Path) -> Result<PathBuf> {
@@ -364,7 +472,22 @@ impl StagedFile {
         scratch(&self.target, &self.dir, "removed")
     }
 
+    fn check_parent(&self) -> Result<()> {
+        let parent = self
+            .target
+            .parent()
+            .ok_or_else(|| Error::other("missing output parent"))?;
+        if directory_id(parent)? != self.parent_id {
+            return Err(refuse(format!(
+                "output folder or volume changed at {}",
+                parent.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn install(&self) -> Result<()> {
+        self.check_parent()?;
         writable_file(&self.target)?;
         if FileState::read(&self.target)? != self.original {
             return Err(refuse(
@@ -386,6 +509,7 @@ impl StagedFile {
     }
 
     fn verify_install(&self) -> Result<()> {
+        self.check_parent()?;
         if !self.staged.matches(&self.target)? {
             return Err(refuse(format!(
                 "installed output changed at {}",
@@ -404,11 +528,12 @@ impl StagedFile {
     }
 
     fn restore(&self) -> Result<()> {
+        self.check_parent()?;
         let temporary = self.temporary();
         let backup = self.backup();
         let removed = self.removed();
         // A completed rollback can be replayed after its directory is gone.
-        if !self.dir.try_exists()? {
+        if !present(&self.dir)? {
             return Ok(());
         }
         if fs::symlink_metadata(&self.dir)?.file_type().is_symlink() {
@@ -445,10 +570,10 @@ impl StagedFile {
                             self.rescue(&removed, source)?;
                         }
                     } else {
-                        return Err(refuse(format!(
+                        return Err(Error::other(SaveConflict(format!(
                             "output changed before rollback, backup at {}",
                             source.display()
-                        )));
+                        ))));
                     }
                 }
             } else if !incoming && self.is_output(&self.target)? {
@@ -490,6 +615,12 @@ impl StagedFile {
         } else if let Some(original) = &self.original {
             if original.matches(&self.target)? && !present(spare)? {
                 replace::replace(displaced, &self.target, spare)?;
+                if original.matches(spare)? {
+                    return Err(Error::other(SaveConflict(format!(
+                        "competing save during rollback, backup at {}",
+                        spare.display()
+                    ))));
+                }
             }
         }
         Err(refuse(format!(
@@ -500,7 +631,8 @@ impl StagedFile {
     }
 
     fn cleanup(&self, committed: bool) -> Result<()> {
-        if !self.dir.try_exists()? {
+        self.check_parent()?;
+        if !present(&self.dir)? {
             return Ok(());
         }
         if !fs::symlink_metadata(&self.dir)?.is_dir() {
@@ -1057,6 +1189,135 @@ mod tests {
         }
     }
 
+    #[test]
+    fn abandoned_staging_is_reclaimed_without_touching_live_exports() {
+        let dir = TempDir::new("abandoned");
+        let doc = dir.file("mesh.gltf", b"old document");
+        let mut live = StagedFiles::for_test().unwrap();
+        live.stage(&doc, b"live export").unwrap();
+        let live_path = live.entries[0].temporary();
+        let root = live.isolated_root.as_ref().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "files::tests::interrupted_writer"])
+            .env("UNREALIZER_TEST_CRASH_ROOT", &dir.0)
+            .env("UNREALIZER_TEST_JOURNALS", root)
+            .env("UNREALIZER_TEST_STAGING", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(72),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(dir.names().len(), 5);
+        {
+            let registry = live.registry().unwrap();
+            staging::Tracker::start(&registry)
+                .unwrap()
+                .finish()
+                .unwrap();
+        }
+        assert_eq!(dir.names().len(), 2);
+        assert_eq!(fs::read(&live_path).unwrap(), b"live export");
+        assert_eq!(fs::read(&doc).unwrap(), b"old document");
+        live.commit().unwrap();
+        assert_eq!(fs::read(doc).unwrap(), b"live export");
+        assert_eq!(dir.names(), ["mesh.gltf"]);
+    }
+
+    #[test]
+    fn recovery_retries_after_the_original_volume_returns() {
+        let dir = TempDir::new("disconnected");
+        let parent = dir.0.join("volume");
+        fs::create_dir(&parent).unwrap();
+        let bin = parent.join("mesh.bin");
+        fs::write(&bin, b"previous").unwrap();
+        let doc = dir.file("mesh.gltf", b"old");
+        let mut batch = StagedFiles::for_test().unwrap();
+        batch.stage(&bin, b"replacement").unwrap();
+        batch.stage(&doc, b"new").unwrap();
+        let registry = batch.registry().unwrap();
+        let log = registry.begin(&batch.entries).unwrap();
+        batch.tracker.take().unwrap().finish().unwrap();
+        for entry in &batch.entries {
+            entry.install().unwrap();
+        }
+        let elsewhere = dir.0.join("disconnected");
+        fs::rename(&parent, &elsewhere).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let key = batch.entries[1].target.as_path();
+        assert!(registry.recover(&[key]).is_err());
+        assert!(log.is_file());
+        assert_eq!(fs::read(&doc).unwrap(), b"old");
+        assert!(!bin.exists());
+        fs::remove_dir(&parent).unwrap();
+        fs::rename(elsewhere, &parent).unwrap();
+        registry.recover(&[key]).unwrap();
+        assert_eq!(fs::read(bin).unwrap(), b"previous");
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn failed_marker_sync_retains_the_original_until_recovery() {
+        let dir = TempDir::new("marker-sync");
+        let doc = dir.file("mesh.gltf", b"old");
+        let mut batch = StagedFiles::default();
+        batch.stage(&doc, b"new").unwrap();
+        let original = batch.entries[0].backup();
+        journal::Registry::fail_next_marker_sync();
+        let error = batch.commit().unwrap_err();
+        assert!(error.to_string().contains("backups retained"), "{error}");
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert_eq!(fs::read(&doc).unwrap(), b"new");
+        let mut retry = StagedFiles::default();
+        retry.stage(&doc, b"next").unwrap();
+        assert!(!original.exists());
+        assert_eq!(fs::read(&doc).unwrap(), b"new");
+    }
+
+    #[test]
+    fn existing_file_conflict_preserves_both_versions_and_allows_retry() {
+        for during_rollback in [false, true] {
+            let dir = TempDir::new("competing-editor");
+            let doc = dir.file("mesh.gltf", b"old");
+            let mut batch = StagedFiles::default();
+            batch.stage(&doc, b"new").unwrap();
+            if during_rollback {
+                let bin = dir.file("mesh.bin", b"old buffer");
+                batch.stage(&bin, b"new buffer").unwrap();
+                fs::write(bin, b"changed").unwrap();
+                HOOK.set(Some(|step, target| {
+                    if step == "restoring" {
+                        save_concurrently(target);
+                    }
+                }));
+            } else {
+                HOOK.set(Some(|step, target| {
+                    if step == "installed" {
+                        save_concurrently(target);
+                    }
+                }));
+            }
+            let error = batch.commit().unwrap_err().to_string();
+            HOOK.set(None);
+            let backup = dir
+                .names()
+                .into_iter()
+                .find(|name| name.ends_with(".conflict"))
+                .unwrap_or_else(|| panic!("{error}"));
+            assert!(error.contains(&backup));
+            let saved = dir.0.join(&backup).join("mesh.gltf");
+            assert_eq!(fs::read(&saved).unwrap(), b"old");
+            assert_eq!(fs::read(&doc).unwrap(), b"saved in editor");
+            let mut retry = StagedFiles::default();
+            retry.stage(&doc, b"next").unwrap();
+            drop(retry);
+            assert_eq!(fs::read(saved).unwrap(), b"old");
+            assert_eq!(fs::read(doc).unwrap(), b"saved in editor");
+        }
+    }
+
     // Exit without running any destructors, as if the exporter had crashed.
     // The parent uses a separate test process so OS locks actually go away.
     #[test]
@@ -1071,6 +1332,9 @@ mod tests {
         batch
             .stage(&root.join("mesh.gltf"), b"new document")
             .unwrap();
+        if std::env::var_os("UNREALIZER_TEST_STAGING").is_some() {
+            std::process::exit(72);
+        }
         HOOK.set(Some(|step, target| {
             if target.ends_with("mesh.bin")
                 && step == "installed"

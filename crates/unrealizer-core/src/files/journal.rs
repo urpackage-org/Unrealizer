@@ -4,31 +4,48 @@
 //! Durable export batch records in the user's state directory.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Error, ErrorKind, Result};
+use std::io::{BufReader, Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::{finish_batch, replace, temp_path, StagedFile};
 
 pub(super) struct Registry {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     _lock: File,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TargetPath(#[serde(with = "super::native_path")] PathBuf);
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_MARKER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Registry {
     pub(super) fn open() -> Result<Self> {
         #[cfg(test)]
-        let root = test_root();
+        {
+            Self::open_in(&test_root())
+        }
         #[cfg(not(test))]
-        let root = {
-            let state = state_dir()?;
-            fs::create_dir_all(&state)?;
-            let app = state.join("unrealizer");
-            // The viewer may already have created this directory for logs.
-            // Only the journal subdirectory needs to be owner-readable.
-            create_state_dir(&app, 0o022)?;
-            app.join("exports")
-        };
-        create_state_dir(&root, 0o077)?;
+        {
+            Self::open_state(&state_dir()?)
+        }
+    }
+
+    fn open_state(state: &Path) -> Result<Self> {
+        private_dir_builder().recursive(true).create(state)?;
+        #[cfg(unix)]
+        check_permissions(state, &fs::metadata(state)?, 0o022)?;
+        // The viewer's existing log directory can be writable by a group.
+        Self::open_in(&state.join("unrealizer-exports"))
+    }
+
+    pub(super) fn open_in(root: &Path) -> Result<Self> {
+        create_state_dir(root, 0o077)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -36,7 +53,10 @@ impl Registry {
             .truncate(false)
             .open(root.join("lock"))?;
         lock.lock()?;
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root: fs::canonicalize(root)?,
+            _lock: lock,
+        })
     }
 
     pub(super) fn recover(&self, targets: &[&Path]) -> Result<()> {
@@ -46,14 +66,45 @@ impl Registry {
             if journal_state(&path).is_none() || !record.file_type()?.is_file() {
                 continue;
             }
-            let entries: Vec<StagedFile> = File::open(&path)
-                .and_then(|file| serde_json::from_reader(file).map_err(Error::from))
-                .map_err(|err| journal_error(&path, err))?;
-            if entries.iter().any(|entry| {
-                targets
-                    .iter()
-                    .any(|target| same_target(&entry.target, target))
-            }) {
+            let index_path = path.with_extension("index");
+            let index = read_index(&index_path);
+            let entries = match (read_record::<Vec<StagedFile>>(&path), index) {
+                (Ok(entries), Ok(index)) if !index_matches(&index, &entries) => {
+                    let err = journal_error(
+                        &path,
+                        Error::new(ErrorKind::InvalidData, "target index and journal disagree"),
+                    );
+                    let known_targets = entries
+                        .iter()
+                        .map(|entry| entry.target.as_path())
+                        .chain(index.iter().map(|target| target.0.as_path()));
+                    if overlaps(known_targets, targets) {
+                        return Err(err);
+                    }
+                    tracing::warn!("{err}. Recovery is blocked for the journal's targets");
+                    continue;
+                }
+                (Ok(entries), _) => entries,
+                (Err(err), Ok(index)) => {
+                    let err = journal_error(&path, err);
+                    if overlaps(index.iter().map(|target| target.0.as_path()), targets) {
+                        return Err(err);
+                    }
+                    tracing::warn!("{err}. Recovery is blocked for the journal's targets");
+                    continue;
+                }
+                (Err(err), Err(index_err)) => {
+                    let err = journal_error(&path, err);
+                    return Err(Error::new(
+                        err.kind(),
+                        format!(
+                            "{err}. Cannot determine affected targets from {}: {index_err}",
+                            index_path.display()
+                        ),
+                    ));
+                }
+            };
+            if overlaps(entries.iter().map(|entry| entry.target.as_path()), targets) {
                 self.finish(&path, &entries)?;
             }
         }
@@ -61,24 +112,41 @@ impl Registry {
     }
 
     pub(super) fn begin(&self, entries: &[StagedFile]) -> Result<PathBuf> {
-        let (temp, mut file, pending) = loop {
-            let temp = temp_path(&self.root, "tmp");
-            let pending = temp.with_extension("pending");
-            if pending.try_exists()? || temp.with_extension("committed").try_exists()? {
+        let pending = loop {
+            let path = temp_path(&self.root, "pending");
+            if path.try_exists()?
+                || path.with_extension("committed").try_exists()?
+                || path.with_extension("index").try_exists()?
+            {
                 continue;
             }
+            break path;
+        };
+        let targets: Vec<_> = entries
+            .iter()
+            .map(|entry| TargetPath(entry.target.clone()))
+            .collect();
+        // Durable target information must exist before the batch can become visible.
+        self.publish(&pending.with_extension("index"), &targets)?;
+        self.publish(&pending, entries)?;
+        Ok(pending)
+    }
+
+    fn publish(&self, path: &Path, data: &(impl Serialize + ?Sized)) -> Result<()> {
+        let (temp, mut file) = loop {
+            let temp = temp_path(&self.root, "tmp");
             match OpenOptions::new().write(true).create_new(true).open(&temp) {
-                Ok(file) => break (temp, file, pending),
+                Ok(file) => break (temp, file),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(journal_error(&temp, err)),
             }
         };
-        let written = serde_json::to_vec(entries)
+        let written = serde_json::to_vec(data)
             .map_err(Error::from)
             .and_then(|bytes| std::io::Write::write_all(&mut file, &bytes))
             .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(err) = written.and_then(|()| replace::no_replace(&temp, &pending)) {
+        if let Err(err) = written.and_then(|()| replace::no_replace(&temp, path)) {
             if let Err(cleanup) = fs::remove_file(&temp) {
                 if cleanup.kind() != ErrorKind::NotFound {
                     return Err(journal_error(
@@ -90,17 +158,28 @@ impl Registry {
                     ));
                 }
             }
-            return Err(journal_error(&pending, err));
+            return Err(journal_error(path, err));
         }
-        sync_directory(&self.root).map_err(|err| journal_error(&pending, err))?;
-        Ok(pending)
+        sync_directory(&self.root).map_err(|err| journal_error(path, err))
     }
 
     pub(super) fn mark_complete(&self, path: &mut PathBuf) -> Result<()> {
         let committed = path.with_extension("committed");
         replace::no_replace(path, &committed).map_err(|err| journal_error(path, err))?;
         *path = committed;
+        #[cfg(test)]
+        if FAIL_MARKER_SYNC.with(|fail| fail.replace(false)) {
+            return Err(journal_error(
+                path,
+                Error::other("injected commit marker sync failure"),
+            ));
+        }
         sync_directory(&self.root).map_err(|err| journal_error(path, err))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_marker_sync() {
+        FAIL_MARKER_SYNC.with(|fail| fail.set(true));
     }
 
     pub(super) fn finish(&self, path: &Path, entries: &[StagedFile]) -> Result<()> {
@@ -110,11 +189,52 @@ impl Registry {
                 Error::new(ErrorKind::InvalidInput, "unrecognized journal state"),
             )
         })?;
-        finish_batch(entries, committed)
-            .and_then(|()| fs::remove_file(path))
-            .and_then(|()| sync_directory(&self.root))
-            .map_err(|err| journal_error(path, err))
+        (|| {
+            // A previous process may have renamed the marker but failed to sync it.
+            if committed {
+                sync_directory(&self.root)?;
+            }
+            finish_batch(entries, committed)?;
+            fs::remove_file(path)?;
+            // Keep the index until journal removal is durable.
+            sync_directory(&self.root)?;
+            match fs::remove_file(path.with_extension("index")) {
+                Ok(()) => sync_directory(&self.root),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        })()
+        .map_err(|err| journal_error(path, err))
     }
+}
+
+fn overlaps<'a>(paths: impl IntoIterator<Item = &'a Path>, targets: &[&Path]) -> bool {
+    paths
+        .into_iter()
+        .any(|path| targets.iter().any(|target| same_target(path, target)))
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    serde_json::from_reader(BufReader::new(File::open(path)?)).map_err(Error::from)
+}
+
+fn read_index(path: &Path) -> Result<Vec<TargetPath>> {
+    let targets: Vec<TargetPath> = read_record(path)?;
+    if targets.is_empty() || targets.iter().any(|target| !target.0.is_absolute()) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid journal target index",
+        ));
+    }
+    Ok(targets)
+}
+
+fn index_matches(index: &[TargetPath], entries: &[StagedFile]) -> bool {
+    index.len() == entries.len()
+        && index
+            .iter()
+            .zip(entries)
+            .all(|(target, entry)| same_target(&target.0, &entry.target))
 }
 
 fn journal_state(path: &Path) -> Option<bool> {
@@ -180,19 +300,27 @@ fn create_state_dir(path: &Path, _forbidden: u32) -> Result<()> {
         ));
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & _forbidden != 0 {
-            return Err(Error::new(
-                ErrorKind::PermissionDenied,
-                format!("{} must be private to the current user", path.display()),
-            ));
-        }
-    }
+    check_permissions(path, &meta, _forbidden)?;
     if created {
         if let Some(parent) = path.parent() {
             sync_directory(parent)?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_permissions(path: &Path, meta: &fs::Metadata, forbidden: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if meta.permissions().mode() & forbidden != 0 {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{} has unsafe permissions for export journals",
+                path.display()
+            ),
+        ));
     }
     Ok(())
 }
@@ -244,4 +372,120 @@ pub(super) fn test_root() -> PathBuf {
         }
     })
     .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::StagedFiles;
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = temp_path(&test_root(), "registry-test");
+            private_dir_builder().create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn existing_viewer_logs_do_not_control_journal_directory_permissions() {
+        let dir = TestDir::new();
+        let logs = dir.0.join("unrealizer/logs");
+        fs::create_dir_all(&logs).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(logs.parent().unwrap(), fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let registry = Registry::open_state(&dir.0).unwrap();
+        assert_eq!(
+            registry.root,
+            fs::canonicalize(dir.0.join("unrealizer-exports")).unwrap()
+        );
+        assert!(logs.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(logs.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o775
+            );
+            assert_eq!(
+                fs::metadata(&registry.root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_journal_blocks_only_its_indexed_targets() {
+        let dir = TestDir::new();
+        let output = dir.0.join("output.gltf");
+        let mut batch = StagedFiles::default();
+        batch.stage(&output, b"new").unwrap();
+        let registry = Registry::open_in(&dir.0.join("journals")).unwrap();
+        let journal = registry.begin(&batch.entries).unwrap();
+        fs::write(&journal, b"[{").unwrap();
+
+        let unrelated = dir.0.join("other.gltf");
+        registry.recover(&[&unrelated]).unwrap();
+        let err = registry.recover(&[&batch.entries[0].target]).unwrap_err();
+        assert!(err.to_string().contains(&journal.display().to_string()));
+        assert!(journal.exists());
+        assert!(journal.with_extension("index").exists());
+
+        fs::remove_file(journal.with_extension("index")).unwrap();
+        let err = registry.recover(&[&unrelated]).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Cannot determine affected targets"));
+        assert!(journal.exists());
+    }
+
+    #[test]
+    fn successful_recovery_removes_the_index_and_only_replays_matching_batches() {
+        let dir = TestDir::new();
+        let registry = Registry::open_in(&dir.0.join("journals")).unwrap();
+        for committed in [false, true] {
+            let output = dir.0.join(format!("output-{committed}.gltf"));
+            fs::write(&output, b"old").unwrap();
+            let mut batch = StagedFiles::default();
+            batch.stage(&output, b"new").unwrap();
+            let mut journal = registry.begin(&batch.entries).unwrap();
+            batch.entries[0].install().unwrap();
+            if committed {
+                Registry::fail_next_marker_sync();
+                let err = registry.mark_complete(&mut journal).unwrap_err();
+                assert!(err
+                    .to_string()
+                    .contains("injected commit marker sync failure"));
+                assert_eq!(journal.extension().unwrap(), "committed");
+            }
+
+            registry.recover(&[&dir.0.join("other.gltf")]).unwrap();
+            assert!(journal.exists());
+            let index = journal.with_extension("index");
+            assert!(index.exists());
+
+            registry.recover(&[&batch.entries[0].target]).unwrap();
+            assert!(!journal.exists());
+            assert!(!index.exists());
+            assert_eq!(
+                fs::read(&output).unwrap(),
+                if committed { b"new" } else { b"old" }
+            );
+        }
+    }
 }

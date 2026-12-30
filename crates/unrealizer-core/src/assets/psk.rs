@@ -219,7 +219,7 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
 }
 
 /// Read an ActorX mesh and its material names in IR material table order.
-/// Reject non-UTF-8 names and unsupported material record sizes on rewrite.
+/// Reject material and face data that the ActorX writer cannot preserve.
 pub fn read_psk_with_material_names(
     name: &str,
     data: &[u8],
@@ -303,6 +303,12 @@ fn read_psk_mesh(
     }
 
     let matt = find_chunk(&chunks, "MATT0000");
+    if let Some(matt) = matt.filter(|m| strict_materials && m.elem_count > 0 && m.elem_size > 88) {
+        return Err(ParseError::Unsupported(format!(
+            "MATT0000 element size {} > 88 cannot be preserved",
+            matt.elem_size
+        )));
+    }
     let mut matt_records = Vec::new();
     if let Some(matt) = matt.filter(|matt| matt.elem_size >= 88) {
         for (slot, rec) in matt.data.chunks_exact(matt.elem_size).enumerate() {
@@ -315,6 +321,11 @@ fn read_psk_mesh(
             }
             let texture_index = r.read_i32()?;
             let poly_flags = r.read_u32()?;
+            if strict_materials && r.read_bytes(16)?.iter().any(|&byte| byte != 0) {
+                return Err(ParseError::Unsupported(format!(
+                    "MATT0000 material slot {slot} has nonzero auxiliary fields that cannot be preserved"
+                )));
+            }
             matt_records.push((name, texture_index, poly_flags));
         }
     }
@@ -369,7 +380,13 @@ fn read_psk_mesh(
             }
         }
         let mat_index = r.read_u8()?;
-        r.skip(1)?; // AuxMatIndex
+        let aux_mat_index = r.read_u8()?;
+        if strict_materials && aux_mat_index != 0 {
+            return Err(ParseError::Unsupported(format!(
+                "{} face {i} has nonzero AuxMatIndex that cannot be preserved",
+                faces_chunk.id
+            )));
+        }
         let smoothing_groups = r.read_u32()?;
         if mat_index != 0 {
             any_nonzero_face_mat = true;
@@ -652,6 +669,70 @@ pub fn load_psk_character(
     Ok(character)
 }
 
+fn duplicate_siblings_reordered(
+    source: &IrSkeleton,
+    target: &IrSkeleton,
+    indices: &[usize],
+    source_children: &[Vec<usize>],
+    target_children: &[Vec<usize>],
+) -> bool {
+    fn unique_positions<K: Eq + std::hash::Hash>(
+        indices: &[usize],
+        key: impl Fn(usize) -> K,
+    ) -> HashMap<K, Option<usize>> {
+        let mut positions = HashMap::new();
+        for &index in indices {
+            positions
+                .entry(key(index))
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(index));
+        }
+        positions
+    }
+
+    fn reordered<K: Eq + std::hash::Hash>(
+        indices: &[usize],
+        source: impl Fn(usize) -> K,
+        target: impl Fn(usize) -> K,
+    ) -> bool {
+        let target = unique_positions(indices, target);
+        unique_positions(indices, source)
+            .into_iter()
+            .any(|(key, index)| {
+                index.is_some()
+                    && target
+                        .get(&key)
+                        .is_some_and(|at| at.is_some() && *at != index)
+            })
+    }
+
+    let bind_key = |skeleton: &IrSkeleton, index: usize| {
+        let bone = &skeleton.bones[index];
+        (
+            bone.parent,
+            bone.bind_translation.map(f32::to_bits),
+            bone.bind_rotation.map(f32::to_bits),
+        )
+    };
+    let child_key = |skeleton: &IrSkeleton, children: &[Vec<usize>], index: usize| {
+        let mut names: Vec<_> = children[index]
+            .iter()
+            .map(|&child| skeleton.bones[child].name.clone())
+            .collect();
+        names.sort_unstable();
+        (skeleton.bones[index].parent, names)
+    };
+
+    // A unique bind pose or child-name set found at another sibling's index
+    // is evidence of a swap. Indistinguishable duplicates keep positional order.
+    reordered(indices, |i| bind_key(source, i), |i| bind_key(target, i))
+        || reordered(
+            indices,
+            |i| child_key(source, source_children, i),
+            |i| child_key(target, target_children, i),
+        )
+}
+
 /// Read an ActorX `.psa` animation archive, remapping tracks onto
 /// `target_skeleton` by bone name if given. Ambiguous matches are errors.
 pub fn read_psa(
@@ -714,6 +795,7 @@ pub fn read_psa(
                 }
             }
             let mut bone_map = vec![None; psa_skel.bones.len()];
+            let children = std::cell::OnceCell::new();
             for bone in &psa_skel.bones {
                 let Some((source, targets)) = by_name.remove(bone.name.as_str()) else {
                     continue;
@@ -734,6 +816,17 @@ pub fn read_psa(
                                 && psa_skel.bones.get(parent as usize).map(|b| &b.name)
                                     != target.bones.get(parent as usize).map(|b| &b.name))
                     })
+                    || {
+                        let (source_children, target_children) = children
+                            .get_or_init(|| (psa_skel.child_indices(), target.child_indices()));
+                        duplicate_siblings_reordered(
+                            &psa_skel,
+                            target,
+                            &source,
+                            source_children,
+                            target_children,
+                        )
+                    }
                 {
                     return Err(ParseError::InvalidData {
                         offset: 0,
@@ -1100,6 +1193,38 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_face_and_material_fields_only_block_rewriting() {
+        for (stride, material_aux, face_aux, expected) in [
+            (92, 0, 0, "MATT0000 element size 92"),
+            (88, 1, 0, "nonzero auxiliary fields"),
+            (88, 0, 1, "nonzero AuxMatIndex"),
+        ] {
+            let mut psk = Vec::new();
+            push_chunk(&mut psk, "ACTRHEAD", 0, &[]);
+            push_chunk(&mut psk, "PNTS0000", 12, &[0; 36]);
+            let mut wedges = [0; 48];
+            for (i, wedge) in wedges.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                wedge[0] = i as u8;
+            }
+            push_chunk(&mut psk, "VTXW0000", 16, &wedges);
+            push_chunk(
+                &mut psk,
+                "FACE0000",
+                12,
+                &[0, 0, 1, 0, 2, 0, 0, face_aux, 0, 0, 0, 0],
+            );
+            let mut material = vec![0; stride];
+            material[0] = b'A';
+            material[72] = material_aux;
+            push_chunk(&mut psk, "MATT0000", stride, &material);
+
+            assert_eq!(read_psk("Editable", &psk).unwrap().indices.len(), 3);
+            let error = read_psk_with_material_names("Editable", &psk).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn legacy_materials_stay_distinct_when_texture_remapping_would_lose_data() {
         use crate::export::psk::export_psk_preserving_texture_indices;
         for indices in [[256_i32, 257], [-1, 0], [0, 0]] {
@@ -1318,6 +1443,32 @@ mod tests {
         assert!(err
             .to_string()
             .contains("ambiguous PSA bone mapping for `Spine`"));
+    }
+
+    #[test]
+    fn psa_rejects_swapped_siblings_with_distinguishable_identity() {
+        let mut psa = two_frame_psa(&["Root", "Helper", "Helper", "Child"], 0, 2);
+        // BONENAMES starts after the two chunk headers. Give one sibling a
+        // distinct bind translation and parent the child to that sibling.
+        let bones = &mut psa[64..][..4 * 120];
+        bones[120 + 92..120 + 96].copy_from_slice(&1.0f32.to_le_bytes());
+        bones[360 + 72..360 + 76].copy_from_slice(&1i32.to_le_bytes());
+        let (source, _) = read_psa(&psa, None).unwrap();
+        assert!(read_psa(&psa, Some(&source)).is_ok());
+
+        let mut target = source.clone();
+        target.bones.swap(1, 2);
+        let error = read_psa(&psa, Some(&target)).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("ambiguous PSA bone mapping for `Helper`"));
+
+        let mut target = source;
+        target.bones[3].parent = 2;
+        let error = read_psa(&psa, Some(&target)).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("ambiguous PSA bone mapping for `Helper`"));
     }
 
     #[test]

@@ -326,7 +326,10 @@ fn stage_slot_textures(
     for (name, _) in &files {
         guard.export(&tex_dir.join(name))?;
     }
+    #[cfg(not(test))]
     let mut staged = StagedFiles::default();
+    #[cfg(test)]
+    let mut staged = StagedFiles::for_test()?;
     for (file_name, tex) in &files {
         let png = encode_texture_png(tex).context("failed to encode texture PNG")?;
         let path = tex_dir.join(file_name);
@@ -1243,7 +1246,7 @@ mod tests {
                 let reports = output.join("report.json");
                 let source = Path::new("Sign.uasset");
                 let warnings = [doc.stats.skin_loss_message().unwrap()];
-                let mut staged = StagedFiles::default();
+                let mut staged = StagedFiles::for_test().unwrap();
                 Outputs::new(source, Some(&reports))
                     .unwrap()
                     .stage_gltf_summary(

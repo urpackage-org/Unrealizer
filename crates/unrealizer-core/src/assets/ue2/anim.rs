@@ -734,12 +734,12 @@ fn build_sequence(
             offset: 0,
             message: format!("ambiguous UE2 bone mapping for `{name}` in `{}`", seq.name),
         };
-        if group.targets.len() > group.source_count {
-            return Err(ambiguous());
-        }
         let bone = if same_position(j, name) {
             j
         } else {
+            if group.targets.len() > group.source_count {
+                return Err(ambiguous());
+            }
             let mut available = group
                 .targets
                 .iter()
@@ -889,7 +889,7 @@ mod tests {
                 _parent: 0,
             })
             .collect();
-        let build = |names: &[&str], motion: &RawMotionChunk| {
+        let build = |names: &[&str], motion: &RawMotionChunk, source: &[RawNamedBone]| {
             let mut skeleton = IrSkeleton::new();
             for name in names {
                 skeleton.add_bone(IrBone::new(*name, -1));
@@ -897,9 +897,9 @@ mod tests {
             build_sequence(
                 &seq,
                 motion,
-                &source,
+                source,
                 &skeleton,
-                &index_bones_by_name(&skeleton, &source),
+                &index_bones_by_name(&skeleton, source),
             )
         };
         let bones = |clip: IrAnimSequence| {
@@ -909,37 +909,44 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            bones(build(&["Root", "Spine", "spine"], &motion).unwrap()),
+            bones(build(&["Root", "Spine", "spine"], &motion, &source).unwrap()),
             [0, 1, 2]
         );
         assert_eq!(
-            bones(build(&["Root", "Spine", "Extra", "spine"], &motion).unwrap()),
+            bones(build(&["Root", "Spine", "Extra", "spine"], &motion, &source).unwrap()),
             [0, 1, 3]
         );
         assert_eq!(
-            bones(build(&["Root", "Extra", "Spine", "spine"], &motion).unwrap()),
+            bones(build(&["Root", "Extra", "Spine", "spine"], &motion, &source).unwrap()),
             [0, 3, 2]
         );
         for target in [
             &["Root", "ExtraA", "ExtraB", "Spine", "Spine"][..],
-            &["Root", "Spine", "Spine", "Spine"],
+            &["Root", "Extra", "Spine", "Spine", "Spine"],
             &["Root", "Extra", "Spine"],
         ] {
-            let err = build(target, &motion).unwrap_err();
+            let err = build(target, &motion, &source).unwrap_err();
             assert!(err
                 .to_string()
                 .contains("ambiguous UE2 bone mapping for `Spine`"));
         }
+        assert_eq!(
+            bones(build(&["Root", "Spine", "Spine"], &motion, &source[..2]).unwrap()),
+            [0, 1]
+        );
         let first_spine = std::mem::replace(&mut motion.anim_tracks[1], empty_track());
         assert_eq!(
-            bones(build(&["Root", "Spine", "Extra", "spine"], &motion).unwrap()),
+            bones(build(&["Root", "Spine", "Extra", "spine"], &motion, &source).unwrap()),
             [0, 3]
         );
-        assert_eq!(bones(build(&["Root", "Spine"], &motion).unwrap()), [0, 1]);
+        assert_eq!(
+            bones(build(&["Root", "Spine"], &motion, &source).unwrap()),
+            [0, 1]
+        );
         motion.anim_tracks[1] = first_spine;
         motion.anim_tracks[2] = empty_track();
         assert_eq!(
-            bones(build(&["Extra", "Root", "spine"], &motion).unwrap()),
+            bones(build(&["Extra", "Root", "spine"], &motion, &source).unwrap()),
             [1, 2]
         );
     }

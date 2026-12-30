@@ -2,7 +2,7 @@
 
 Every Unrealizer release, newest first, from its release notes. Downloads are on [Releases](https://github.com/urpackage-org/Unrealizer/releases).
 
-## v0.3.38 (2026-12-29)
+## v0.3.38 (2026-12-30)
 
 Unrealizer v0.3.38 fixes missing or mismatched materials, animation errors and skin-weight reporting across UE1–UE5 conversions.
 
@@ -10,7 +10,7 @@ Unrealizer v0.3.38 fixes missing or mismatched materials, animation errors and s
 - UC2 imports find companion animation files relative to the source package. A damaged optional Common set now produces a warning and leaves the character usable.
 - The viewer and glTF exporter keep UE3–UE5 normal and glow maps on the right material slots. Unlit signs keep their colour, brightness and cutouts when the same image supplies the base and glow. For separate maps, glTF embeds a combined image for external viewers and keeps the originals.
 - For glTF, `convert`, `batch`, `export-mesh` and the UE4/5 level exporter report how many vertices lost weight at the four-joint limit and the largest share discarded. Invalid joint references fail before the exporter can overwrite an existing texture.
-- Direct UE4/5 glTF conversion and viewer scene export now finish writing temporary files before replacing an existing export. The next export to the same files recovers an interrupted batch. The writer checks for competing saves during replacement and reports any backups it cannot safely restore. Use a regular file for `--report` on these conversions.
+- Direct UE4/5 glTF conversion and viewer scene export now finish writing temporary files before replacing an existing export. The next export to the same files recovers an interrupted batch. If another program saves during rollback, Unrealizer keeps the edit and reports where it saved the backup. Use a filesystem that supports atomic moves and replacements. Use a regular file for `--report` on these conversions.
 - UE1 meshes keep more of their original surface flags. This release also fixes loose weapon triangles and fallback textures for wet and ice surfaces.
 
 Rust callers using full struct literals need to supply the new fields on `IrSkeletalMesh`, `GltfStats`, `MapClosure` and `StaticMeshClosure`. See [the conversion notes](https://github.com/urpackage-org/Unrealizer/blob/v0.3.38/docs/findings.md#ue1ue5-conversion-audit-2026-12-29) for measured limits and examples.

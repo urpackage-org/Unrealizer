@@ -961,35 +961,50 @@ fn hdr_channel(v: f32, fallback: f32) -> f32 {
     }
 }
 
+fn unlit_axis_samples(
+    pixel: u32,
+    source_size: u32,
+    output_size: u32,
+    nearest: bool,
+) -> impl Iterator<Item = (usize, f64)> + Clone {
+    let scale = f64::from(source_size) / f64::from(output_size);
+    let center = (f64::from(pixel) + 0.5) * scale;
+    let (start, end) = if source_size > output_size {
+        // Average the full output pixel footprint in linear colour.
+        (f64::from(pixel) * scale, f64::from(pixel + 1) * scale)
+    } else if nearest {
+        (center.floor(), center.floor() + 1.0)
+    } else {
+        (center - 0.5, center + 0.5)
+    };
+    (start.floor() as i64..end.ceil() as i64).map(move |texel| {
+        let weight = (end.min((texel + 1) as f64) - start.max(texel as f64)) / (end - start);
+        (texel.rem_euclid(i64::from(source_size)) as usize, weight)
+    })
+}
+
 fn sample_unlit_rgb(
     mip: &IrTextureMip,
-    uv: [f64; 2],
+    [x, y]: [u32; 2],
+    [width, height]: [u32; 2],
     nearest: bool,
     srgb: &[f64; 256],
 ) -> [f64; 3] {
-    let [x, y] = [uv[0] * f64::from(mip.width), uv[1] * f64::from(mip.height)];
-    let texel = |x: i64, y: i64| {
-        let x = x.rem_euclid(i64::from(mip.width)) as usize;
-        let y = y.rem_euclid(i64::from(mip.height)) as usize;
-        let offset = (y * mip.width as usize + x) * 4;
-        std::array::from_fn(|c| srgb[mip.pixels[offset + c] as usize])
-    };
-    if nearest {
-        return texel(x.floor() as i64, y.floor() as i64);
+    if [mip.width, mip.height] == [width, height] {
+        let offset = (y as usize * width as usize + x as usize) * 4;
+        return std::array::from_fn(|c| srgb[mip.pixels[offset + c] as usize]);
     }
-    let [x, y] = [x - 0.5, y - 0.5];
-    let [left, top] = [x.floor(), y.floor()];
-    let [dx, dy] = [x - left, y - top];
-    let [left, top] = [left as i64, top as i64];
-    let a: [f64; 3] = texel(left, top);
-    let b = texel(left + 1, top);
-    let c = texel(left, top + 1);
-    let d = texel(left + 1, top + 1);
-    std::array::from_fn(|i| {
-        let upper = a[i] + (b[i] - a[i]) * dx;
-        let lower = c[i] + (d[i] - c[i]) * dx;
-        upper + (lower - upper) * dy
-    })
+    let columns = unlit_axis_samples(x, mip.width, width, nearest);
+    let mut rgb = [0.0; 3];
+    for (row, wy) in unlit_axis_samples(y, mip.height, height, nearest) {
+        for (column, wx) in columns.clone() {
+            let offset = (row * mip.width as usize + column) * 4;
+            for (c, result) in rgb.iter_mut().enumerate() {
+                *result += srgb[mip.pixels[offset + c] as usize] * wx * wy;
+            }
+        }
+    }
+    rgb
 }
 
 fn compose_unlit_png(
@@ -1007,6 +1022,12 @@ fn compose_unlit_png(
                 offset: 0,
                 message: format!("unlit texture {} has no usable base mip", texture.name),
             })?;
+        if u64::from(mip.width) * u64::from(mip.height) > (usize::MAX / 4) as u64 {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: "texture dimensions overflow".into(),
+            });
+        }
         mip.validate()?;
         Ok(mip)
     }
@@ -1020,12 +1041,6 @@ fn compose_unlit_png(
     let height = base
         .map_or(glow.height, |b| b.height.max(glow.height))
         .min(4096);
-    let strength = base_rgb
-        .into_iter()
-        .zip(glow_rgb)
-        .map(|(base, glow)| f64::from(base) + f64::from(glow))
-        .fold(1.0_f64, f64::max)
-        .min(f64::from(f32::MAX)) as f32;
     let srgb = std::array::from_fn(|i| {
         let c = i as f64 / 255.0;
         if c <= 0.04045 {
@@ -1034,19 +1049,34 @@ fn compose_unlit_png(
             ((c + 0.055) / 1.055).powf(2.4)
         }
     });
+    let composed_rgb = |x, y| {
+        let sample = |mip| sample_unlit_rgb(mip, [x, y], [width, height], nearest, &srgb);
+        let base = base.map_or([1.0; 3], sample);
+        let glow = sample(glow);
+        std::array::from_fn::<_, 3, _>(|c| {
+            base[c] * f64::from(base_rgb[c]) + glow[c] * f64::from(glow_rgb[c])
+        })
+    };
+    let mut strength = 1.0_f64;
+    if base_rgb
+        .into_iter()
+        .zip(glow_rgb)
+        .any(|(base, glow)| f64::from(base) + f64::from(glow) > 1.0)
+    {
+        // Only a potentially HDR image needs a peak pass. Recompute the pixels
+        // below to avoid holding a second full-size image during quantization.
+        for y in 0..height {
+            for x in 0..width {
+                strength = composed_rgb(x, y).into_iter().fold(strength, f64::max);
+            }
+        }
+    }
+    let strength = strength.min(f64::from(f32::MAX)) as f32;
     let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
         for x in 0..width {
-            let uv = [
-                (f64::from(x) + 0.5) / f64::from(width),
-                (f64::from(y) + 0.5) / f64::from(height),
-            ];
-            let base = base.map_or([1.0; 3], |m| sample_unlit_rgb(m, uv, nearest, &srgb));
-            let glow = sample_unlit_rgb(glow, uv, nearest, &srgb);
-            for i in 0..3 {
-                let c = ((base[i] * f64::from(base_rgb[i]) + glow[i] * f64::from(glow_rgb[i]))
-                    / f64::from(strength))
-                .clamp(0.0, 1.0);
+            for c in composed_rgb(x, y) {
+                let c = (c / f64::from(strength)).clamp(0.0, 1.0);
                 let srgb = if c <= 0.0031308 {
                     12.92 * c
                 } else {
@@ -1213,7 +1243,7 @@ struct GltfMaterial {
 }
 
 /// Original slot settings of an Unrealizer unlit glTF material whose RGB is
-/// composed into emission for external viewers.
+/// represented as emission for external viewers.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GltfMaterialExtras {
@@ -1225,9 +1255,18 @@ pub struct GltfMaterialExtras {
 pub struct GltfUnlitSource {
     pub base_rgb: [f32; 3],
     pub glow_rgb: [f32; 3],
-    pub glow_texture: u32,
+    pub glow_texture: Option<u32>,
+    pub exported_emission: GltfUnlitEmission,
     pub metallic_factor: f32,
     pub metal_rough_texture: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GltfUnlitEmission {
+    pub texture: u32,
+    pub factor: [f32; 3],
+    pub strength: f32,
 }
 
 #[derive(Serialize)]
@@ -2119,7 +2158,7 @@ impl Document {
                 let [r, g, b, _] = m.base_color_tint;
                 [r, g, b].map(|c| hdr_channel(c, 1.0))
             });
-            let mut extras = None;
+            let mut unlit_source = None;
             let (emissive_texture, emissive_factor) = if let Some(tex) = glow_texture {
                 let glow_rgb = if has_tint { emissive_color } else { [1.0; 3] };
                 if unlit
@@ -2155,17 +2194,7 @@ impl Document {
                         composed_textures.insert(key, (index, strength));
                         (index, strength)
                     };
-                    extras = Some(GltfMaterialExtras {
-                        unrealizer_unlit: GltfUnlitSource {
-                            base_rgb,
-                            glow_rgb,
-                            glow_texture: tex.index,
-                            metallic_factor,
-                            metal_rough_texture: metallic_roughness_texture.take().map(|t| t.index),
-                        },
-                    });
-                    base_color_factor[..3].fill(0.0);
-                    metallic_factor = 1.0;
+                    unlit_source = Some((base_rgb, glow_rgb, Some(tex.index)));
                     (Some(GltfTextureRef { index }), Some([strength; 3]))
                 } else {
                     (Some(tex), Some(glow_rgb))
@@ -2178,10 +2207,7 @@ impl Document {
                 } else {
                     base_rgb
                 };
-                // Retain texture alpha and put the visible colour in emission.
-                base_color_factor[..3].fill(0.0);
-                metallic_factor = 1.0;
-                metallic_roughness_texture = None;
+                unlit_source = Some((factor, [0.0; 3], None));
                 (Some(GltfTextureRef { index: base.index }), Some(factor))
             } else if has_tint && !has_emissive_map {
                 (None, Some(emissive_color))
@@ -2191,18 +2217,36 @@ impl Document {
 
             // glTF caps emissiveFactor at 1: brighter (HDR) glow colours,
             // as UT3 uses, go in KHR_materials_emissive_strength.
-            let mut extensions = None;
-            let emissive_factor = emissive_factor.map(|f| {
-                let peak = f[0].max(f[1]).max(f[2]);
-                if peak > 1.0 {
-                    extensions = Some(serde_json::json!({
-                        "KHR_materials_emissive_strength": { "emissiveStrength": peak }
-                    }));
-                    f.map(|c| c / peak)
-                } else {
-                    f
-                }
+            let strength = emissive_factor.map_or(1.0, |f| f[0].max(f[1]).max(f[2]).max(1.0));
+            let extensions = (strength > 1.0).then(|| {
+                serde_json::json!({
+                    "KHR_materials_emissive_strength": { "emissiveStrength": strength }
+                })
             });
+            let emissive_factor = emissive_factor.map(|f| f.map(|c| c / strength));
+            let extras = unlit_source
+                .zip(emissive_texture.as_ref())
+                .zip(emissive_factor)
+                .map(|(((base_rgb, glow_rgb, glow_texture), emitted), factor)| {
+                    let extras = GltfMaterialExtras {
+                        unrealizer_unlit: GltfUnlitSource {
+                            base_rgb,
+                            glow_rgb,
+                            glow_texture,
+                            metallic_factor,
+                            metal_rough_texture: metallic_roughness_texture.take().map(|t| t.index),
+                            exported_emission: GltfUnlitEmission {
+                                texture: emitted.index,
+                                factor,
+                                strength,
+                            },
+                        },
+                    };
+                    // Retain base alpha while the visible colour comes from emission.
+                    base_color_factor[..3].fill(0.0);
+                    metallic_factor = 1.0;
+                    extras
+                });
             if extensions.is_some()
                 && !self
                     .extensions_used
@@ -3606,6 +3650,7 @@ mod tests {
         sign.unlit = true;
         sign.blend_mode = BlendMode::Masked;
         sign.base_color_tint = [0.5, 2.0, 0.25, 0.75];
+        sign.metallic = 0.25;
         let doc = export_mesh_with_pbr_maps(
             &two_slot_character().mesh,
             &[Some(sign)],
@@ -3633,6 +3678,57 @@ mod tests {
             2.0
         );
         assert_eq!(mat["alphaMode"], "MASK");
+        assert_eq!(
+            mat["extras"]["unrealizerUnlit"],
+            serde_json::json!({
+                "baseRgb": [0.5, 2.0, 0.25],
+                "glowRgb": [0.0, 0.0, 0.0],
+                "glowTexture": null,
+                "metallicFactor": 0.25,
+                "metalRoughTexture": 1,
+                "exportedEmission": {
+                    "texture": 0,
+                    "factor": [0.25, 1.0, 0.125],
+                    "strength": 2.0
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn composed_unlit_strength_uses_the_visible_pixel_peak() {
+        let mut base = IrTexture::new("White");
+        base.push_mip(IrTextureMip::new(1, 1, vec![255; 4]).unwrap())
+            .unwrap();
+        let mut glow = IrTexture::new("Black");
+        glow.push_mip(IrTextureMip::new(1, 1, vec![0, 0, 0, 255]).unwrap())
+            .unwrap();
+        let (png, strength) =
+            compose_unlit_png(Some(&base), &glow, [1.0; 3], [10000.0; 3], true).unwrap();
+        assert_eq!(strength, 1.0);
+        assert_eq!(
+            crate::export::png::decode_png_rgba(&png).unwrap(),
+            (1, 1, vec![255; 4])
+        );
+    }
+
+    #[test]
+    fn composed_unlit_downsamples_nearest_sources_in_linear_colour() {
+        let mut base = IrTexture::new("Stripes");
+        base.push_mip(
+            IrTextureMip::new(8192, 1, [255, 255, 255, 255, 0, 0, 0, 255].repeat(4096)).unwrap(),
+        )
+        .unwrap();
+        let mut glow = IrTexture::new("Black");
+        glow.push_mip(IrTextureMip::new(1, 1, vec![0, 0, 0, 255]).unwrap())
+            .unwrap();
+        let (png, strength) =
+            compose_unlit_png(Some(&base), &glow, [1.0; 3], [1.0; 3], true).unwrap();
+        assert_eq!(strength, 1.0);
+        assert_eq!(
+            crate::export::png::decode_png_rgba(&png).unwrap(),
+            (4096, 1, [188, 188, 188, 255].repeat(4096))
+        );
     }
 
     #[test]

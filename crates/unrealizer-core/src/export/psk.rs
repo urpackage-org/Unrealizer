@@ -12,7 +12,7 @@
 //! rotations first recover Unreal's legacy child orientation from Standard IR,
 //! then apply the ActorX Y/W sign change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::assets::psk::MAX_CHUNK_ITEMS;
 use crate::error::{ParseError, Result};
@@ -179,16 +179,33 @@ fn export_mesh(
     if slot_count > 256 {
         return Err(invalid("PSK supports at most 256 material slots"));
     }
+    let name_capacity = if preserve_texture_indices { 64 } else { 63 };
+    let stored_key = |name: &str| {
+        encoded_name(name, name_capacity)
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let mut used_names: HashSet<_> = material_names
+        .iter()
+        .take(slot_count)
+        .filter(|name| !name.is_empty())
+        .map(|name| stored_key(name))
+        .collect();
     let names: Vec<_> = (0..slot_count)
         .map(|i| {
-            material_names
-                .get(i)
-                .filter(|n| !n.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("material_{i}"))
+            if let Some(name) = material_names.get(i).filter(|n| !n.is_empty()) {
+                return name.clone();
+            }
+            let stem = format!("material_{i}");
+            let mut name = stem.clone();
+            let mut suffix = 1;
+            while !used_names.insert(stored_key(&name)) {
+                name = format!("{stem}_{suffix}");
+                suffix += 1;
+            }
+            name
         })
         .collect();
-    let name_capacity = if preserve_texture_indices { 64 } else { 63 };
     let encoded_names = names.iter().map(String::as_str);
     if preserve_texture_indices {
         validate_encoded_names("material", encoded_names, |name| {
@@ -444,6 +461,23 @@ pub(crate) mod tests {
         mesh.materials.push(IrMeshMaterial::default());
         let err = export_psk(&mesh, &["Body".into(), "Trim".into()]).unwrap_err();
         assert!(err.to_string().contains("missing material slot"), "{err}");
+    }
+
+    #[test]
+    fn fallback_material_names_avoid_supplied_names_case_insensitively() {
+        let mut mesh = mesh_with_shared_wedge();
+        mesh.materials.push(IrMeshMaterial::default());
+        let names = ["Material_1".into(), String::new(), "MATERIAL_1_1".into()];
+        let bytes = export_psk(&mesh, &names).unwrap();
+        let info = crate::assets::psk::inspect_psk(&bytes).unwrap();
+        assert_eq!(
+            info.materials,
+            ["Material_1", "material_1_2", "MATERIAL_1_1"]
+        );
+
+        let bytes = export_psk(&mesh, &["Shared".into(), "Shared".into()]).unwrap();
+        let info = crate::assets::psk::inspect_psk(&bytes).unwrap();
+        assert_eq!(info.materials, ["Shared", "Shared", "material_2"]);
     }
 
     #[test]

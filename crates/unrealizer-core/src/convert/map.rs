@@ -1103,9 +1103,14 @@ impl Ue3SlotTable {
         if self.used_names.insert(key) {
             return safe;
         }
-        let suffixed = format!("{safe}_{slot}");
-        self.used_names.insert(suffixed.to_ascii_lowercase());
-        suffixed
+        let stem = format!("{safe}_{slot}");
+        let mut name = stem.clone();
+        let mut suffix = 1;
+        while !self.used_names.insert(name.to_ascii_lowercase()) {
+            name = format!("{stem}_{suffix}");
+            suffix += 1;
+        }
+        name
     }
 
     fn slot(
@@ -1130,18 +1135,27 @@ impl Ue3SlotTable {
     }
 
     fn push_resolved(&mut self, res: ResolvedUe3Material, fallback_name: String) -> usize {
-        let mut diffuse = res.diffuse;
         let slot = self.materials.len();
-        if let Some(tex) = diffuse.as_mut() {
-            tex.name = self.unique_name(&tex.name, slot);
+        let mut material = res.material;
+        let mut diffuse = res.diffuse;
+        let mut normal = res.normal.and_then(|n| n.to_gltf_normal());
+        let mut emissive = res.emissive;
+        for (image, reference) in [
+            (&mut diffuse, &mut material.base_color_map),
+            (&mut normal, &mut material.normal_map),
+            (&mut emissive, &mut material.emissive_map),
+        ] {
+            *reference = image.as_mut().map(|tex| {
+                tex.name = self.unique_name(&tex.name, slot);
+                tex.name.clone()
+            });
         }
         let label = res.tex_label.unwrap_or(fallback_name);
         self.status.push((label, diffuse.is_some()));
-        self.materials.push(Some(res.material));
+        self.materials.push(Some(material));
         self.textures.push(diffuse);
-        self.normal_textures
-            .push(res.normal.and_then(|n| n.to_gltf_normal()));
-        self.emissive_textures.push(res.emissive);
+        self.normal_textures.push(normal);
+        self.emissive_textures.push(emissive);
         slot
     }
 
@@ -3377,8 +3391,77 @@ mod tests {
             assert_eq!(normal.name, name);
             assert_eq!(normal.base().unwrap().pixels[1], green);
             let glow = slots.emissive_textures[slot].as_ref().unwrap();
-            assert_eq!(glow.name, name);
+            assert_eq!(glow.name, format!("{name}_{slot}"));
             assert_eq!(&glow.base().unwrap().pixels[..4], &[110, 20, 30, 255]);
+            let material = slots.materials[slot].as_ref().unwrap();
+            assert_eq!(material.normal_map.as_deref(), Some(normal.name.as_str()));
+            assert_eq!(material.emissive_map.as_deref(), Some(glow.name.as_str()));
+        }
+    }
+
+    #[test]
+    fn ue3_map_slot_names_and_references_avoid_generated_collisions() {
+        let mut slots = Ue3SlotTable::default();
+        let textures = |[diffuse, normal, emissive]: [&str; 3], red| {
+            let mut normal_texture = IrTexture::new(normal);
+            normal_texture.push_mip(solid([127, 125, 240])).unwrap();
+            let mut diffuse_texture = IrTexture::new(diffuse);
+            diffuse_texture.push_mip(solid([red, 20, 30])).unwrap();
+            let mut emissive_texture = IrTexture::new(emissive);
+            emissive_texture.push_mip(solid([red, 30, 40])).unwrap();
+            let mut material = IrMaterial::new(diffuse);
+            material.base_color_map = Some(diffuse.into());
+            material.normal_map = Some(normal.into());
+            material.emissive_map = Some(emissive.into());
+            ResolvedUe3Material {
+                material,
+                diffuse: Some(diffuse_texture),
+                normal: Some(normal_texture),
+                emissive: Some(emissive_texture),
+                tex_label: None,
+                summary: String::new(),
+            }
+        };
+        for (names, red) in [
+            (["Panel_2", "Normal_2", "Glow_2"], 60),
+            (["Panel", "Normal", "Glow"], 90),
+            (["panel", "normal", "glow"], 120),
+        ] {
+            slots.push_resolved(textures(names, red), String::new());
+        }
+
+        for (slot, names) in [
+            ["Panel_2", "Normal_2", "Glow_2"],
+            ["Panel", "Normal", "Glow"],
+            ["panel_2_1", "normal_2_1", "glow_2_1"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let material = slots.materials[slot].as_ref().unwrap();
+            let images = [
+                &slots.textures[slot],
+                &slots.normal_textures[slot],
+                &slots.emissive_textures[slot],
+            ];
+            let references = [
+                &material.base_color_map,
+                &material.normal_map,
+                &material.emissive_map,
+            ];
+            for ((image, reference), name) in images.into_iter().zip(references).zip(names) {
+                assert_eq!(image.as_ref().unwrap().name, name);
+                assert_eq!(reference.as_deref(), Some(name));
+            }
+            assert_eq!(
+                slots.textures[slot]
+                    .as_ref()
+                    .unwrap()
+                    .base()
+                    .unwrap()
+                    .pixels[0],
+                60 + 30 * slot as u8
+            );
         }
     }
 

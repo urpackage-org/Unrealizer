@@ -57,15 +57,17 @@ can also remove influences.
   texture keep their distinct names and flags. Missing names can still
   fall back to `material_1` when the mesh has no material table. If texture
   remapping would need slot 256, the transfer keeps the original table.
-  A target with non-UTF-8 material names or short material records can
-  still open for preview, but rewriting it would lose data and fails.
+  Weight transfer rejects non-UTF-8 names, unexpected record widths
+  and auxiliary fields it cannot preserve. Preview still accepts these
+  files. Generated material names avoid collisions with existing names.
   Merging duplicate bone weights before the eight-influence import limit
   saved a secondary weight of 0.08.
 - Same-index bone names can repeat. A shifted, ambiguous match used to
   combine two tracks and duplicate every timestamp. The reader now reports
   the ambiguity. PSA checks duplicate groups against the target positions
-  and parents. For UE2 animation tracks, an empty duplicate keeps its
-  matching position when the two rigs have the same number of copies.
+  and parents. Distinct bind poses or child names can reveal a sibling
+  swap. Identical siblings keep their original order. UE2 checks for a
+  match at the same index before trying to match a track by name.
   Active tracks take priority on a shorter rig. The animation writers
   reject distinct names that collide after
   encoding, truncation or case folding.
@@ -95,20 +97,30 @@ can also remove influences.
   document, buffer and texture files before replacing existing files.
   A blocked buffer path used to leave a new document beside an old
   buffer. The same UE4 sample now leaves the original document intact.
-  Before installing a batch, the writer syncs a recovery log under
-  `unrealizer/exports` in the user's state directory. It uses
+  The writer records temporary files before filling them and syncs
+  a recovery log before the first replacement. The private folder
+  `unrealizer-exports` lives in the user's state directory. It uses
   `LOCALAPPDATA` on Windows and `XDG_STATE_HOME` or `~/.local/state`
   on Linux. The next staged export that touches a file from an interrupted
   batch restores the earlier files or finishes cleanup after a commit.
   In a child process test, stopping after the buffer replacement restored
   the old document and buffer on retry. Stopping after commit kept both
-  new files. A reader can still see a mixed batch during replacement.
+  new files. A stopped writer's temporary files are reclaimed on the
+  next export. Recovery waits for a disconnected volume to return.
+  A damaged log blocks the affected paths. If its separate list of
+  destinations is also unreadable, all staged exports stop until the
+  records can be checked. A reader can see a mixed batch during replacement.
 - For existing files, the writer checks the file that the operating
   system actually displaced. A test replaced the document after the
   last check. The writer restored the other program's save and rolled
   back the buffer. If it cannot restore a backup safely, it reports
-  where it kept it. These paths need readable files, writable parent
-  and state directories and filesystem support for atomic replacement.
+  where it kept it. If another program saves during rollback, the writer
+  keeps the edit and sets the backup aside in a `.conflict` folder.
+  A later export can then use the same destination. Staging needs
+  readable files, writable parent and state directories and a private
+  recovery folder (mode 0700 on Unix). The filesystem must support
+  atomic moves without replacement for new files and atomic replacement
+  with backup for existing files. Some network shares lack these operations.
   Power loss and writes through handles that remain open past backup
   cleanup are **in testing**.
   For UE4/5 glTF, give
@@ -119,9 +131,12 @@ can also remove influences.
   to add the light twice or wash out the sign. Both cases now use one
   image. For distinct base and glow maps on unlit surfaces, glTF now
   embeds their combined light in the buffer and keeps the source maps.
-  The viewer restores the original maps and tints on import. The base
-  supplies alpha. The combined PNG uses 8-bit channels and at most
-  4,096 pixels per side. If the glow mask is missing,
+  The viewer restores the original maps, tints and metallic settings
+  when the exported emission values and texture index still match.
+  The base supplies alpha. The combined PNG uses 8-bit channels and at
+  most 4,096 pixels per side. The exporter averages pixels in linear
+  colour when shrinking images and sets the strength from the brightest
+  result. If the glow mask is missing,
   glTF uses the unlit base image and tint, even after a failed decode
   clears the mask name. In single-image unlit exports, the base texture
   supplies alpha and the emissive texture supplies visible colour. Both
@@ -144,7 +159,7 @@ can also remove influences.
 ### Verification limits
 
 The five-engine precision pilot passed on one character per generation.
-Cargo ran 2,280 tests successfully with zero failures and eight ignored.
+Cargo ran 2,293 tests successfully with zero failures and eight ignored.
 Optional sample tests can return early when files are missing. Formatting,
 the locked all-target build and Clippy with warnings denied passed.
 Seven targeted Windows viewer checks passed. The native file and folder

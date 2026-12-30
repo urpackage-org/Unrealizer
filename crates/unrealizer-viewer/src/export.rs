@@ -272,7 +272,10 @@ pub fn export_scene_gltf(
         .with_context(|| format!("create export folder {}", out_dir.display()))?;
     let gltf_path = out_dir.join(format!("{stem}.gltf"));
     let bin_path = out_dir.join(&bin_name);
+    #[cfg(not(test))]
     let mut files = unrealizer_core::files::StagedFiles::default();
+    #[cfg(test)]
+    let mut files = unrealizer_core::files::StagedFiles::for_test()?;
     files
         .stage(&bin_path, &doc.bin)
         .with_context(|| format!("write {}", bin_path.display()))?;

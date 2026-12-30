@@ -3168,18 +3168,17 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             }
             material_uv_sets.push(uv_set);
             let mut base_color_factor = pbr.base_color_factor();
-            let mut emissive_factor = m
-                .emissive_factor()
-                .map(|c| c * m.emissive_strength().unwrap_or(1.0));
-            // Unrealizer's single-image unlit export keeps the base map for
-            // alpha and sends the same image's visible colour through emission.
+            let raw_emissive_factor = m.emissive_factor();
+            let emissive_strength = m.emissive_strength().unwrap_or(1.0);
+            let mut emissive_factor = raw_emissive_factor.map(|c| c * emissive_strength);
+            // Unrealizer keeps the base map for alpha and sends the visible
+            // colour through emission. Restore the saved slots for unedited exports.
             let unlit_layout = unrealizer_export
                 && base_color_factor[..3] == [0.0; 3]
                 && pbr.metallic_factor() == 1.0
-                && metal_rough.is_none()
-                && emissive_factor != [0.0; 3];
-            let unlit_single_image = unlit_layout
-                && base_color
+                && metal_rough.is_none();
+            let same_image =
+                base_color
                     .as_ref()
                     .zip(emissive.as_ref())
                     .is_some_and(|(base, glow)| {
@@ -3189,14 +3188,18 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let image_of = |i: usize| images.get(i).cloned().flatten();
             let image_for_texture =
                 |i: u32| texture_sources.get(i as usize).copied().and_then(image_of);
-            let unlit_source = if unlit_layout && !unlit_single_image && uv_set == 0 {
+            let unlit_source = if unlit_layout && uv_set == 0 {
                 m.extras().as_ref().and_then(|extras| {
                     let extras: unrealizer_core::export::gltf::GltfMaterialExtras =
                         serde_json::from_str(extras.get()).ok()?;
                     let source = extras.unrealizer_unlit;
+                    let exported = &source.exported_emission;
                     let glow = emissive.as_ref()?;
                     if glow.tex_coord() != 0
-                        || glow.texture().index() == source.glow_texture as usize
+                        || glow.texture().index() != exported.texture as usize
+                        || raw_emissive_factor != exported.factor
+                        || emissive_strength != exported.strength
+                        || same_image != source.glow_texture.is_none()
                         || !(0.0..=1.0).contains(&source.metallic_factor)
                         || source
                             .base_rgb
@@ -3206,17 +3209,23 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     {
                         return None;
                     }
-                    let original_glow = image_for_texture(source.glow_texture)?;
+                    let original_glow = match source.glow_texture {
+                        Some(index) if index != exported.texture => Some(image_for_texture(index)?),
+                        Some(_) => return None,
+                        None => None,
+                    };
                     Some((source, original_glow))
                 })
             } else {
                 None
             };
-            let unlit = unlit_single_image || unlit_source.is_some();
+            let legacy_unlit =
+                unlit_layout && same_image && m.extras().is_none() && emissive_factor != [0.0; 3];
+            let unlit = legacy_unlit || unlit_source.is_some();
             if let Some((source, _)) = &unlit_source {
                 base_color_factor[..3].copy_from_slice(&source.base_rgb);
                 emissive_factor = source.glow_rgb;
-            } else if unlit_single_image {
+            } else if legacy_unlit {
                 base_color_factor[..3].copy_from_slice(&emissive_factor);
                 emissive_factor = [0.0; 3];
             }
@@ -3234,7 +3243,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 },
                 emissive: emissive_factor,
                 emissive_map: if let Some((_, original_glow)) = unlit_source {
-                    Some(original_glow)
+                    original_glow
                 } else {
                     emissive
                         .filter(|_| !unlit)
@@ -4271,6 +4280,36 @@ mod tests {
         assert_eq!(material.surface.emissive, [0.0; 3]);
         assert!(material.surface.emissive_map.is_none());
 
+        let mut packed = doc.clone();
+        packed["images"] = json!([
+            {"uri":"base.png", "name":"panel"},
+            {"uri":"base.png", "name":"orm"}
+        ]);
+        packed["textures"] = json!([{"source":0}, {"source":1}]);
+        packed["materials"][0]["extras"] = json!({"unrealizerUnlit": {
+            "baseRgb": [0.5, 2.0, 0.25],
+            "glowRgb": [0.0, 0.0, 0.0],
+            "metallicFactor": 0.25,
+            "metalRoughTexture": 1,
+            "exportedEmission": {"texture":0, "factor":[0.25, 1.0, 0.125], "strength":2.0}
+        }});
+        let mesh = import_fixture(packed.clone()).unwrap();
+        let material = &mesh.materials[0];
+        assert!(material.unlit && material.masked);
+        assert_eq!(material.base_color, [0.5, 2.0, 0.25, 0.75]);
+        assert_eq!(material.surface.metallic, 0.25);
+        assert_eq!(
+            material.surface.metal_rough_map.as_ref().unwrap().name,
+            "orm"
+        );
+
+        packed["materials"][0]["emissiveFactor"] = json!([0.5, 1.0, 0.125]);
+        let mesh = import_fixture(packed).unwrap();
+        let material = &mesh.materials[0];
+        assert!(!material.unlit);
+        assert_eq!(material.surface.emissive, [1.0, 2.0, 0.25]);
+        assert!(material.surface.emissive_map.is_some());
+
         doc["asset"]["generator"] = json!("third-party exporter");
         let mesh = import_fixture(doc).unwrap();
         let material = &mesh.materials[0];
@@ -4287,6 +4326,7 @@ mod tests {
         doc["images"] = json!([{"uri":"base.png", "name":"panel"}, {"uri":"base.png", "name":"mask"},
             {"uri":"base.png", "name":"composed"}, {"uri":"base.png", "name":"orm"}]);
         doc["textures"] = json!([{"source":0}, {"source":1}, {"source":2}, {"source":3}]);
+        doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
         doc["materials"] = json!([{
             "pbrMetallicRoughness": {
                 "baseColorFactor": [0.0, 0.0, 0.0, 0.75],
@@ -4301,7 +4341,8 @@ mod tests {
                 "glowRgb": [2.0, 0.0, 0.0],
                 "glowTexture": 1,
                 "metallicFactor": 0.25,
-                "metalRoughTexture": 3
+                "metalRoughTexture": 3,
+                "exportedEmission": {"texture":2, "factor":[1.0, 1.0, 1.0], "strength":1.0}
             }}
         }]);
         doc["meshes"][0]["primitives"][0]["material"] = json!(0);
@@ -4317,6 +4358,26 @@ mod tests {
             material.surface.metal_rough_map.as_ref().unwrap().name,
             "orm"
         );
+
+        let mut edited_strength = doc.clone();
+        edited_strength["materials"][0]["extensions"] =
+            json!({"KHR_materials_emissive_strength":{"emissiveStrength":2.0}});
+        let mesh = import_fixture(edited_strength).unwrap();
+        let material = &mesh.materials[0];
+        assert!(!material.unlit);
+        assert_eq!(material.surface.emissive, [2.0; 3]);
+        assert_eq!(
+            material.surface.emissive_map.as_ref().unwrap().name,
+            "composed"
+        );
+
+        let mut edited_texture = doc.clone();
+        edited_texture["materials"][0]["emissiveTexture"]["index"] = json!(1);
+        let mesh = import_fixture(edited_texture).unwrap();
+        let material = &mesh.materials[0];
+        assert!(!material.unlit);
+        assert_eq!(material.surface.emissive, [1.0; 3]);
+        assert_eq!(material.surface.emissive_map.as_ref().unwrap().name, "mask");
 
         let mut incompatible = doc.clone();
         incompatible["materials"][0]["emissiveTexture"]["texCoord"] = json!(1);

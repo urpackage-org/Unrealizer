@@ -165,11 +165,13 @@ pub fn resolve_ue2_slots_from_search(
             if let Some((anim_pkg, anim_name)) = ext.split_once('.') {
                 let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
                 if let Some((apkg, adata)) = search.get(anim_pkg) {
-                    match ue2::read_animation_set(
+                    let dropped = closure.report.dropped.len();
+                    match ue2::read_animation_set_reporting(
                         apkg,
                         adata,
                         anim_name,
                         &closure.character.skeleton,
+                        &mut closure.report,
                     ) {
                         Ok(sequences) => closure.character.animations = sequences,
                         Err(ParseError::Uc2ExternalAnimation) => {
@@ -178,6 +180,14 @@ pub fn resolve_ue2_slots_from_search(
                         Err(ParseError::Uc2ExternalAnimationUnreadable(reason)) => {
                             note_skipped_xpr_animation(&mut closure.report, ext, Some(&reason));
                         }
+                        Err(err) if closure.report.dropped.len() == dropped => {
+                            closure.report.loss(
+                                FidelitySeverity::Lossy,
+                                "animation",
+                                format!("Skipped {ext}: {err}"),
+                            );
+                        }
+                        // If every clip was ambiguous, each already has a warning.
                         Err(_) => {}
                     }
                 }

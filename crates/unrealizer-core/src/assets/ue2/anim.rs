@@ -1003,6 +1003,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
+        pkg.imports[0].object_name = "MeshAnimation".into();
         pkg.exports[0].object_name = "TestAnim".into();
         let mut skeleton = IrSkeleton::new();
         skeleton.add_bone(IrBone::new("Root", -1));
@@ -1060,6 +1061,23 @@ mod tests {
         );
         assert!(matches!(
             parse_animations(&pkg, export, &data, &skeleton),
+            Err(ParseError::InvalidData { message, .. }) if message.contains("`Left`")
+        ));
+
+        let mut linked = FidelityReport::default();
+        let clips = super::super::read_animation_set_reporting(
+            &pkg,
+            &data,
+            "TestAnim",
+            &skeleton,
+            &mut linked,
+        )
+        .unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name, "Idle");
+        assert_eq!(linked.dropped, report.dropped);
+        assert!(matches!(
+            super::super::read_animation_set(&pkg, &data, "TestAnim", &skeleton),
             Err(ParseError::InvalidData { message, .. }) if message.contains("`Left`")
         ));
 

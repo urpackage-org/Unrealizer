@@ -31,7 +31,8 @@ use crate::error::{ParseError, Result};
 use crate::ir::IrCharacter;
 use crate::package::{ExportEntry, ObjectRef, Package};
 
-pub(crate) use anim::parse_animations;
+use anim::parse_animations;
+pub(crate) use anim::parse_animations_reporting;
 
 /// Find the first export whose class name matches (exact, case-insensitive).
 fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {

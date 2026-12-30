@@ -15,6 +15,7 @@ use crate::assets::common::{
     export_class_name, export_reader, read_property_list_ue12, skip_state_frame, FQuat, PkgReader,
 };
 use crate::error::{ParseError, Result};
+use crate::ir::fidelity::{FidelityReport, FidelitySeverity};
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::FVector;
 use crate::package::{ExportEntry, ObjectRef, Package};
@@ -59,6 +60,26 @@ pub(crate) fn parse_animations(
     data: &[u8],
     skeleton: &IrSkeleton,
 ) -> Result<Vec<IrAnimSequence>> {
+    parse_animations_inner(pkg, export, data, skeleton, None)
+}
+
+pub(crate) fn parse_animations_reporting(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    skeleton: &IrSkeleton,
+    report: &mut FidelityReport,
+) -> Result<Vec<IrAnimSequence>> {
+    parse_animations_inner(pkg, export, data, skeleton, Some(report))
+}
+
+fn parse_animations_inner(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    skeleton: &IrSkeleton,
+    mut report: Option<&mut FidelityReport>,
+) -> Result<Vec<IrAnimSequence>> {
     let mut r = export_reader(pkg, export, data)?;
     skip_property_list(&mut r, pkg)?;
 
@@ -74,17 +95,35 @@ pub(crate) fn parse_animations(
     let bones_by_name = index_bones_by_name(skeleton, &ref_bones);
 
     let mut sequences = Vec::with_capacity(anim_seqs.len());
+    let mut first_ambiguous = None;
     for (i, seq) in anim_seqs.iter().enumerate() {
         let Some(motion) = moves.get(i) else {
             continue;
         };
-        sequences.push(build_sequence(
-            seq,
-            motion,
-            &ref_bones,
-            skeleton,
-            &bones_by_name,
-        )?);
+        match build_sequence(seq, motion, &ref_bones, skeleton, &bones_by_name) {
+            Ok(clip) => sequences.push(clip),
+            Err(AmbiguousBoneMapping(bone)) => {
+                let message = format!("ambiguous UE2 bone mapping for `{bone}` in `{}`", seq.name);
+                let Some(report) = report.as_deref_mut() else {
+                    return Err(ParseError::InvalidData { offset: 0, message });
+                };
+                report.loss(
+                    FidelitySeverity::Lossy,
+                    "animation",
+                    format!(
+                        "Skipped {} sequence {}: {message}",
+                        export.object_name,
+                        i + 1
+                    ),
+                );
+                first_ambiguous.get_or_insert(ParseError::InvalidData { offset: 0, message });
+            }
+        }
+    }
+    if sequences.is_empty() {
+        if let Some(err) = first_ambiguous {
+            return Err(err);
+        }
     }
     Ok(sequences)
 }
@@ -667,13 +706,16 @@ fn index_bones_by_name(
     by_name
 }
 
+#[derive(Debug)]
+struct AmbiguousBoneMapping(String);
+
 fn build_sequence(
     seq: &RawAnimSeq,
     motion: &RawMotionChunk,
     ref_bones: &[RawNamedBone],
     skeleton: &IrSkeleton,
     bones_by_name: &HashMap<String, BoneCandidates>,
-) -> Result<IrAnimSequence> {
+) -> std::result::Result<IrAnimSequence, AmbiguousBoneMapping> {
     let mut out = IrAnimSequence::new(seq.name.clone());
     out.rate = seq.rate;
     out.num_frames = seq.num_frames;
@@ -730,15 +772,11 @@ fn build_sequence(
         let Some(group) = bones_by_name.get(&name.to_ascii_lowercase()) else {
             continue;
         };
-        let ambiguous = || ParseError::InvalidData {
-            offset: 0,
-            message: format!("ambiguous UE2 bone mapping for `{name}` in `{}`", seq.name),
-        };
         let bone = if same_position(j, name) {
             j
         } else {
             if group.targets.len() > group.source_count {
-                return Err(ambiguous());
+                return Err(AmbiguousBoneMapping(name.clone()));
             }
             let mut available = group
                 .targets
@@ -746,10 +784,10 @@ fn build_sequence(
                 .copied()
                 .filter(|idx| !used.contains(idx));
             let Some(index) = available.next() else {
-                return Err(ambiguous());
+                return Err(AmbiguousBoneMapping(name.clone()));
             };
             if available.next().is_some() {
-                return Err(ambiguous());
+                return Err(AmbiguousBoneMapping(name.clone()));
             }
             used.insert(index);
             index
@@ -925,10 +963,10 @@ mod tests {
             &["Root", "Extra", "Spine", "Spine", "Spine"],
             &["Root", "Extra", "Spine"],
         ] {
-            let err = build(target, &motion, &source).unwrap_err();
-            assert!(err
-                .to_string()
-                .contains("ambiguous UE2 bone mapping for `Spine`"));
+            assert!(matches!(
+                build(target, &motion, &source),
+                Err(AmbiguousBoneMapping(bone)) if bone == "Spine"
+            ));
         }
         assert_eq!(
             bones(build(&["Root", "Spine", "Spine"], &motion, &source[..2]).unwrap()),
@@ -949,6 +987,103 @@ mod tests {
             bones(build(&["Extra", "Root", "spine"], &motion, &source).unwrap()),
             [1, 2]
         );
+    }
+
+    #[test]
+    fn ue2_animation_reporting_keeps_unambiguous_clips() {
+        use crate::package::{build_minimal_ue1_package, EngineGeneration, NameTableEntry};
+
+        let mut pkg = Package::parse(&build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue2;
+        pkg.header.version = 128;
+        pkg.names = ["None", "Root", "Spine", "Left", "Idle", "Right"]
+            .into_iter()
+            .map(|name| NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        pkg.exports[0].object_name = "TestAnim".into();
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("Root", -1));
+        skeleton.add_bone(IrBone::new("Spine", 0));
+
+        let fixture = |ambiguous: &[bool]| {
+            let mut data = vec![0; 5]; // None property terminator and animation version
+            data.push(3); // reference bone count
+            for name in [1, 2, 2] {
+                data.push(name);
+                data.extend([0; 8]); // flags and parent
+            }
+            data.push(ambiguous.len() as u8); // move count
+            for &has_duplicate in ambiguous {
+                data.extend([0; 24]); // root speed, track time, start bone, flags
+                data.extend([0, 3]); // no bone indices, three tracks
+                for active in [true, true, has_duplicate] {
+                    data.extend([0; 5]); // flags and no rotations
+                    data.push(u8::from(active));
+                    if active {
+                        data.extend([0; 12]); // one position key
+                    }
+                    data.push(0); // no key times
+                }
+                data.extend([0; 7]); // empty root track
+            }
+            data.push(ambiguous.len() as u8); // sequence count
+            for name in 3..(3 + ambiguous.len() as u8) {
+                data.extend([0; 4]); // f28
+                data.extend([name, 0]); // sequence name and no groups
+                data.extend(0i32.to_le_bytes()); // start frame
+                data.extend(1i32.to_le_bytes()); // frame count
+                data.push(0); // no notifies
+                data.extend(30f32.to_le_bytes()); // rate
+            }
+            data
+        };
+
+        let data = fixture(&[true, false, true]);
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        let export = &pkg.exports[0];
+        let mut report = FidelityReport::default();
+        let clips =
+            parse_animations_reporting(&pkg, export, &data, &skeleton, &mut report).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name, "Idle");
+        assert_eq!(clips[0].tracks.len(), 2);
+        assert_eq!(
+            report.dropped,
+            [
+                "Skipped TestAnim sequence 1: ambiguous UE2 bone mapping for `Spine` in `Left`",
+                "Skipped TestAnim sequence 3: ambiguous UE2 bone mapping for `Spine` in `Right`",
+            ]
+        );
+        assert!(matches!(
+            parse_animations(&pkg, export, &data, &skeleton),
+            Err(ParseError::InvalidData { message, .. }) if message.contains("`Left`")
+        ));
+
+        let data = fixture(&[true, true]);
+        pkg.exports[0].serial_size = data.len() as i64;
+        let mut report = FidelityReport::default();
+        assert!(matches!(
+            parse_animations_reporting(&pkg, &pkg.exports[0], &data, &skeleton, &mut report),
+            Err(ParseError::InvalidData { message, .. }) if message.contains("`Left`")
+        ));
+        assert_eq!(report.dropped.len(), 2);
+
+        let truncated = &data[..data.len() - 1];
+        pkg.exports[0].serial_size = truncated.len() as i64;
+        let mut report = FidelityReport::default();
+        assert!(parse_animations_reporting(
+            &pkg,
+            &pkg.exports[0],
+            truncated,
+            &skeleton,
+            &mut report,
+        )
+        .is_err());
+        assert!(report.dropped.is_empty());
     }
 
     struct TempDir(std::path::PathBuf);

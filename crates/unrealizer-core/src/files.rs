@@ -472,6 +472,57 @@ impl StagedFile {
         scratch(&self.target, &self.dir, "removed")
     }
 
+    // Unix can assign a different device number after a remount. Only
+    // accept it when the original parent inode and a recorded file still
+    // agree, including the file's inode, bytes, time and permissions.
+    #[cfg(unix)]
+    fn rebind_volume(&mut self) {
+        let FileId::Inode(old_device, parent_number) = self.parent_id else {
+            return;
+        };
+        let Some(parent) = self.target.parent() else {
+            return;
+        };
+        let Ok(FileId::Inode(device, number)) = directory_id(parent) else {
+            return;
+        };
+        if device == old_device || parent_number != number {
+            return;
+        }
+        let mut paths = vec![self.target.clone()];
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => {
+                paths.extend([self.backup(), self.temporary(), self.removed()])
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return,
+        }
+        let remap = |state: &mut FileState| {
+            if let FileId::Inode(dev, _) = &mut state.id {
+                if *dev == old_device {
+                    *dev = device;
+                }
+            }
+        };
+        let mut staged = self.staged.clone();
+        let mut original = self.original.clone();
+        remap(&mut staged);
+        if let Some(state) = &mut original {
+            remap(state);
+        }
+        for path in paths {
+            let Ok(Some(found)) = FileState::read(&path) else {
+                continue;
+            };
+            if found == staged || original.as_ref() == Some(&found) {
+                self.parent_id = FileId::Inode(device, number);
+                self.staged = staged;
+                self.original = original;
+                return;
+            }
+        }
+    }
+
     fn check_parent(&self) -> Result<()> {
         let parent = self
             .target
@@ -751,7 +802,7 @@ fn writable_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileState {
     id: FileId,
     size: u64,
@@ -1255,6 +1306,44 @@ mod tests {
         fs::rename(elsewhere, &parent).unwrap();
         registry.recover(&[key]).unwrap();
         assert_eq!(fs::read(bin).unwrap(), b"previous");
+        assert!(!log.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rechecks_file_identity_when_the_mount_number_changes() {
+        let dir = TempDir::new("remount");
+        let path = dir.file("mesh.gltf", b"old");
+        let mut batch = StagedFiles::for_test().unwrap();
+        batch.stage(&path, b"new").unwrap();
+        let registry = batch.registry().unwrap();
+        batch.tracker.take().unwrap().finish().unwrap();
+        let entry = &mut batch.entries[0];
+        entry.install().unwrap();
+        let backup = entry.backup();
+        for id in [
+            &mut entry.parent_id,
+            &mut entry.staged.id,
+            &mut entry.original.as_mut().unwrap().id,
+        ] {
+            let FileId::Inode(dev, _) = id else {
+                unreachable!()
+            };
+            *dev = dev.wrapping_add(1);
+        }
+        let log = registry.begin(&batch.entries).unwrap();
+        // A matching parent inode alone is insufficient.
+        let copy = dir.0.join("keep");
+        fs::rename(&backup, &copy).unwrap();
+        fs::write(&path, b"something else").unwrap();
+        let key = batch.entries[0].target.as_path();
+        assert!(registry.recover(&[key]).is_err());
+        assert!(log.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"something else");
+        fs::rename(copy, &backup).unwrap();
+        fs::remove_file(&path).unwrap();
+        registry.recover(&[key]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
         assert!(!log.exists());
     }
 

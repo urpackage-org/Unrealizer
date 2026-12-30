@@ -66,8 +66,13 @@ can also remove influences.
   combine two tracks and duplicate every timestamp. The reader now reports
   the ambiguity. PSA checks duplicate groups against the target positions
   and parents. Distinct bind poses or child names can reveal a sibling
-  swap. Identical siblings keep their original order. UE2 checks for a
-  match at the same index before trying to match a track by name.
+  swap. Identical siblings keep their original order. If the PSA
+  supplies only zero parent indices, a hierarchy mismatch needs matching
+  bone order and unique matching bind poses to resolve duplicate names.
+  UE2 checks for a match at the same index before looking up a track by
+  name. Character conversions with a loss report keep the usable clips
+  in a mixed set and name each skipped clip. Readers without a report
+  reject the set when any clip is ambiguous.
   Active tracks take priority on a shorter rig. The animation writers
   reject distinct names that collide after
   encoding, truncation or case folding.
@@ -107,6 +112,10 @@ can also remove influences.
   the old document and buffer on retry. Stopping after commit kept both
   new files. A stopped writer's temporary files are reclaimed on the
   next export. Recovery waits for a disconnected volume to return.
+  If Unix gives it a new device number, the writer checks the parent
+  inode and a recorded file before replay. A missing or recreated
+  output folder can require manual recovery. Keep the log and backup
+  until you have checked the original volume.
   A damaged log blocks the affected paths. If its separate list of
   destinations is also unreadable, all staged exports stop until the
   records can be checked. A reader can see a mixed batch during replacement.
@@ -118,7 +127,10 @@ can also remove influences.
   keeps the edit and sets the backup aside in a `.conflict` folder.
   A later export can then use the same destination. Staging needs
   readable files, writable parent and state directories and a private
-  recovery folder (mode 0700 on Unix). The filesystem must support
+  recovery folder. On Unix, the user must own the state directory
+  and the private folder. The state directory can allow group writes
+  but must deny writes by others. The recovery folder uses mode 0700.
+  The filesystem must support
   atomic moves without replacement for new files and atomic replacement
   with backup for existing files. Some network shares lack these operations.
   Power loss and writes through handles that remain open past backup
@@ -159,7 +171,7 @@ can also remove influences.
 ### Verification limits
 
 The five-engine precision pilot passed on one character per generation.
-Cargo ran 2,293 tests successfully with zero failures and eight ignored.
+Cargo ran 2,297 tests successfully with zero failures and eight ignored.
 Optional sample tests can return early when files are missing. Formatting,
 the locked all-target build and Clippy with warnings denied passed.
 Seven targeted Windows viewer checks passed. The native file and folder

@@ -39,7 +39,7 @@ impl Registry {
     fn open_state(state: &Path) -> Result<Self> {
         private_dir_builder().recursive(true).create(state)?;
         #[cfg(unix)]
-        check_permissions(state, &fs::metadata(state)?, 0o022)?;
+        check_permissions(state, &fs::metadata(state)?, 0o002)?;
         // The viewer's existing log directory can be writable by a group.
         Self::open_in(&state.join("unrealizer-exports"))
     }
@@ -105,6 +105,12 @@ impl Registry {
                 }
             };
             if overlaps(entries.iter().map(|entry| entry.target.as_path()), targets) {
+                #[cfg(unix)]
+                let mut entries = entries;
+                #[cfg(unix)]
+                for entry in &mut entries {
+                    entry.rebind_volume();
+                }
                 self.finish(&path, &entries)?;
             }
         }
@@ -311,9 +317,15 @@ fn create_state_dir(path: &Path, _forbidden: u32) -> Result<()> {
 
 #[cfg(unix)]
 fn check_permissions(path: &Path, meta: &fs::Metadata, forbidden: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
 
-    if meta.permissions().mode() & forbidden != 0 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and returns the effective uid_t,
+    // an unsigned 32-bit integer on the supported Unix platforms.
+    let owner = unsafe { geteuid() };
+    if meta.uid() != owner || meta.mode() & forbidden != 0 {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
             format!(
@@ -396,13 +408,14 @@ mod tests {
     }
 
     #[test]
-    fn existing_viewer_logs_do_not_control_journal_directory_permissions() {
+    fn group_writable_state_and_viewer_logs_keep_a_private_journal_directory() {
         let dir = TestDir::new();
         let logs = dir.0.join("unrealizer/logs");
         fs::create_dir_all(&logs).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o775)).unwrap();
             fs::set_permissions(logs.parent().unwrap(), fs::Permissions::from_mode(0o775)).unwrap();
         }
         let registry = Registry::open_state(&dir.0).unwrap();
@@ -413,20 +426,37 @@ mod tests {
         assert!(logs.is_dir());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::MetadataExt;
+            let state = fs::metadata(&dir.0).unwrap();
+            let root = fs::metadata(&registry.root).unwrap();
+            assert_eq!(state.mode() & 0o777, 0o775);
+            assert_eq!(root.uid(), state.uid());
+            assert_eq!(root.mode() & 0o777, 0o700);
             assert_eq!(
-                fs::metadata(logs.parent().unwrap())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
+                fs::metadata(logs.parent().unwrap()).unwrap().mode() & 0o777,
                 0o775
             );
-            assert_eq!(
-                fs::metadata(&registry.root).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_state_and_group_writable_registry_are_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            matches!(Registry::open_state(&dir.0), Err(err) if err.kind() == ErrorKind::PermissionDenied)
+        );
+
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o775)).unwrap();
+        let root = dir.0.join("unrealizer-exports");
+        private_dir_builder().create(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(
+            matches!(Registry::open_state(&dir.0), Err(err) if err.kind() == ErrorKind::PermissionDenied)
+        );
     }
 
     #[test]

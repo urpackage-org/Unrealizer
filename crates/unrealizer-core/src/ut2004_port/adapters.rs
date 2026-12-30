@@ -713,7 +713,13 @@ fn merge_uc2_common_animations(
         return 0;
     };
     let character = &mut closure.character;
-    let common_seqs = match ue2::parse_animations(pkg, common_export, data, &character.skeleton) {
+    let common_seqs = match ue2::parse_animations_reporting(
+        pkg,
+        common_export,
+        data,
+        &character.skeleton,
+        &mut closure.report,
+    ) {
         Ok(seqs) => seqs,
         Err(ParseError::Uc2ExternalAnimation) => {
             note_skipped_xpr_animation(&mut closure.report, &common_export.object_name, None);

@@ -10,7 +10,7 @@
 //! corner un-swapping (`[w0, w1, w2]` -> `[w1, w0, w2]`). After un-mirroring,
 //! undo the child quaternion conjugation for Standard IR.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
@@ -669,6 +669,38 @@ pub fn load_psk_character(
     Ok(character)
 }
 
+fn bind_pose_key(bone: &IrBone) -> ([u32; 3], [u32; 4]) {
+    // The two signs of a quaternion describe the same orientation.
+    let rotation = bone.bind_rotation;
+    let negate = rotation
+        .iter()
+        .find(|&&value| value != 0.0)
+        .is_some_and(|value| value.is_sign_negative());
+    let bits = |value: f32| if value == 0.0 { 0 } else { value.to_bits() };
+    (
+        bone.bind_translation.map(bits),
+        rotation.map(|value| bits(if negate { -value } else { value })),
+    )
+}
+
+fn duplicate_poses_identify_slots(
+    source: &IrSkeleton,
+    target: &IrSkeleton,
+    indices: &[usize],
+) -> bool {
+    let mut poses = HashSet::new();
+    indices.iter().all(|&index| {
+        let bone = &source.bones[index];
+        let pose = bind_pose_key(bone);
+        bone.bind_translation
+            .iter()
+            .chain(&bone.bind_rotation)
+            .all(|value| value.is_finite())
+            && pose == bind_pose_key(&target.bones[index])
+            && poses.insert(pose)
+    })
+}
+
 fn duplicate_siblings_reordered(
     source: &IrSkeleton,
     target: &IrSkeleton,
@@ -708,11 +740,7 @@ fn duplicate_siblings_reordered(
 
     let bind_key = |skeleton: &IrSkeleton, index: usize| {
         let bone = &skeleton.bones[index];
-        (
-            bone.parent,
-            bone.bind_translation.map(f32::to_bits),
-            bone.bind_rotation.map(f32::to_bits),
-        )
+        (bone.parent, bind_pose_key(bone))
     };
     let child_key = |skeleton: &IrSkeleton, children: &[Vec<usize>], index: usize| {
         let mut names: Vec<_> = children[index]
@@ -796,6 +824,18 @@ pub fn read_psa(
             }
             let mut bone_map = vec![None; psa_skel.bones.len()];
             let children = std::cell::OnceCell::new();
+            // Some PSA writers fill every non-root parent field with zero.
+            // Only consider this fallback for a completely matching name order.
+            let flat_placeholder_order = bones_chunk
+                .data
+                .chunks_exact(bones_chunk.elem_size)
+                .skip(1)
+                .all(|record| record[72..76] == [0; 4])
+                && psa_skel
+                    .bones
+                    .iter()
+                    .map(|bone| &bone.name)
+                    .eq(target.bones.iter().map(|bone| &bone.name));
             for bone in &psa_skel.bones {
                 let Some((source, targets)) = by_name.remove(bone.name.as_str()) else {
                     continue;
@@ -807,27 +847,31 @@ pub fn read_psa(
                     bone_map[source[0]] = Some(targets[0]);
                     continue;
                 }
-                // Duplicate names only identify the same bones if the whole group lines up.
-                if source != targets
-                    || source.iter().any(|&i| {
+                let parents_match = || {
+                    source.iter().all(|&i| {
                         let parent = psa_skel.bones[i].parent;
-                        parent != target.bones[i].parent
-                            || (parent >= 0
-                                && psa_skel.bones.get(parent as usize).map(|b| &b.name)
-                                    != target.bones.get(parent as usize).map(|b| &b.name))
+                        parent == target.bones[i].parent
+                            && (parent < 0
+                                || psa_skel.bones.get(parent as usize).map(|b| &b.name)
+                                    == target.bones.get(parent as usize).map(|b| &b.name))
                     })
-                    || {
+                };
+                let matches = source == targets
+                    && if parents_match() {
                         let (source_children, target_children) = children
                             .get_or_init(|| (psa_skel.child_indices(), target.child_indices()));
-                        duplicate_siblings_reordered(
+                        !duplicate_siblings_reordered(
                             &psa_skel,
                             target,
                             &source,
                             source_children,
                             target_children,
                         )
-                    }
-                {
+                    } else {
+                        flat_placeholder_order
+                            && duplicate_poses_identify_slots(&psa_skel, target, &source)
+                    };
+                if !matches {
                     return Err(ParseError::InvalidData {
                         offset: 0,
                         message: format!("ambiguous PSA bone mapping for `{}`", bone.name),
@@ -1443,6 +1487,31 @@ mod tests {
         assert!(err
             .to_string()
             .contains("ambiguous PSA bone mapping for `Spine`"));
+    }
+
+    #[test]
+    fn psa_flat_placeholder_parents_require_independent_duplicate_identity() {
+        let mut psa = two_frame_psa(&["Root", "Group", "Helper", "Helper"], 0, 2);
+        let second_helper_x = 64 + 3 * 120 + 92;
+        psa[second_helper_x..second_helper_x + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        let (mut target, _) = read_psa(&psa, None).unwrap();
+        target.bones[2].parent = 1;
+        target.bones[3].parent = 1;
+
+        let (_, clips) = read_psa(&psa, Some(&target)).unwrap();
+        let tracks: Vec<_> = clips[0]
+            .tracks
+            .iter()
+            .map(|track| (track.bone, track.translations[0][0]))
+            .collect();
+        assert_eq!(tracks, [(0, 0.0), (1, 1.0), (2, 2.0), (3, 3.0)]);
+
+        target.bones.swap(2, 3);
+        assert!(read_psa(&psa, Some(&target)).is_err());
+        target.bones.swap(2, 3);
+        target.bones[3].bind_translation[0] = 0.0;
+        psa[second_helper_x..second_helper_x + 4].fill(0);
+        assert!(read_psa(&psa, Some(&target)).is_err());
     }
 
     #[test]

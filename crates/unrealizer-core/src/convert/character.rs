@@ -49,7 +49,13 @@ pub fn load_ue2_closure_at(
     });
 
     if let Some(export) = animation {
-        match ue2::parse_animations(pkg, export, data, &closure.character.skeleton) {
+        match ue2::parse_animations_reporting(
+            pkg,
+            export,
+            data,
+            &closure.character.skeleton,
+            &mut closure.report,
+        ) {
             Ok(sequences) => {
                 if let Some(first) = sequences.first() {
                     closure.manifest.entries.push(ClosureManifestEntry {

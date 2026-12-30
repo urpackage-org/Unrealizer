@@ -794,6 +794,11 @@ pub(super) fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
             *d = xf(*d, [0.0; 3]);
         }
     }
+    for tri in &mut mesh.weapon_triangle_frames {
+        for p in tri {
+            *p = xf(*p, sm.origin);
+        }
+    }
     face_outward(mesh);
 }
 
@@ -1534,5 +1539,36 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
         let m = load_loose_asset(&models.join("cow.mac"), Some("Cow")).unwrap();
         assert_eq!(m.mesh.name, "Cow");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn place_transforms_weapon_triangle_frames_like_vertices() {
+        let mut mesh = IrSkeletalMesh::new("PlacedWeapon");
+        mesh.vertices = vec![
+            crate::ir::IrVertex::new([1.0, 2.0, 3.0], [0.0, 0.0]),
+            crate::ir::IrVertex::new([4.0, 2.0, 3.0], [0.0, 0.0]),
+            crate::ir::IrVertex::new([1.0, 5.0, 3.0], [0.0, 0.0]),
+        ];
+        mesh.indices = vec![0, 1, 2];
+        mesh.weapon_triangle_frames = vec![[[1.0, 2.0, 3.0], [4.0, 2.0, 3.0], [1.0, 5.0, 3.0]]];
+        let sm = ScriptMesh {
+            name: "PlacedWeapon".into(),
+            data_file: String::new(),
+            anim_file: String::new(),
+            origin: [4.0, 8.0, 2.0],
+            rotation: [0, 16384, 0],
+            scale: Some([0.5, 0.5, 0.5]),
+            sequences: Vec::new(),
+            skins: Vec::new(),
+        };
+        place(&mut mesh, &sm);
+        assert_eq!(
+            mesh.weapon_triangle_frames[0],
+            [
+                mesh.vertices[0].position,
+                mesh.vertices[1].position,
+                mesh.vertices[2].position,
+            ]
+        );
     }
 }

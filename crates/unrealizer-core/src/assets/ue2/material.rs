@@ -118,6 +118,8 @@ pub fn is_ue2_material_class(class: &str) -> bool {
         "MaterialSequence",
         "FallbackMaterial",
         "ScriptedTexture",
+        "WetTexture",
+        "IceTexture",
         "Cubemap",
         "Texture",
     ];
@@ -381,7 +383,7 @@ fn eval_inner(
     index: usize,
     depth: usize,
 ) -> Option<ResolvedUe2Material> {
-    let obj = load_object(cx, owner, index)?;
+    let mut obj = load_object(cx, owner, index)?;
     let class = obj.class.to_ascii_lowercase();
     match class.as_str() {
         "texture" => eval_texture(cx, obj),
@@ -403,6 +405,19 @@ fn eval_inner(
             let res = child(cx, owner, &obj, "SourceTexture", depth)?;
             Some(rewrap(&obj, res))
         }
+        "wettexture" => child(cx, owner, &obj, "SourceTexture", depth)
+            .map(|res| rewrap(&obj, res))
+            .or_else(|| {
+                obj.texture = cx.resolver.texture(owner.as_deref(), index);
+                eval_texture(cx, obj)
+            }),
+        "icetexture" => child(cx, owner, &obj, "SourceTexture", depth)
+            .or_else(|| child(cx, owner, &obj, "GlassTexture", depth))
+            .map(|res| rewrap(&obj, res))
+            .or_else(|| {
+                obj.texture = cx.resolver.texture(owner.as_deref(), index);
+                eval_texture(cx, obj)
+            }),
         "shader" => eval_shader(cx, owner, &obj, depth),
         c if is_uc2_ps_shader(c) => eval_ps_shader(cx, owner, &obj, depth),
         c if is_uc2_ps_effect(c) => eval_ps_effect(cx, owner, &obj, depth),
@@ -611,7 +626,7 @@ fn eval_texture(cx: &mut Cx<'_>, obj: Obj) -> Option<ResolvedUe2Material> {
         emissive: None,
         opacity_texture: None,
         reflection: None,
-        summary: format!("Texture '{}'", obj.name),
+        summary: format!("{} '{}'", obj.class, obj.name),
         shader_class: obj.class,
         opaque: false,
     })
@@ -2752,5 +2767,61 @@ mod tests {
         let res = run(b, s, 0).unwrap();
         assert!(res.reflection.is_none());
         assert!(!res.summary.contains("sphere env"), "{}", res.summary);
+    }
+
+    #[test]
+    fn wet_and_ice_textures_resolve_source_and_glass_fallbacks() {
+        // WetTexture -> SourceTexture
+        let mut b = Builder::default();
+        let base = b.texture("PoolBase", [20, 80, 140, 255], false);
+        let wp = [b.obj("SourceTexture", base)];
+        let wet = b.mat("WetTexture", "PoolWet", &wp);
+        let res = run(b, wet, 0).unwrap();
+        assert_eq!(res.diffuse.as_ref().unwrap().name, "PoolBase");
+
+        // IceTexture with SourceTexture prefers SourceTexture over GlassTexture
+        let mut b2 = Builder::default();
+        let src = b2.texture("IceSrc", [180, 220, 255, 255], false);
+        let glass = b2.texture("IceGlass", [255, 255, 255, 255], false);
+        let ip = [b2.obj("SourceTexture", src), b2.obj("GlassTexture", glass)];
+        let ice = b2.mat("IceTexture", "FrozenWall", &ip);
+        let res2 = run(b2, ice, 0).unwrap();
+        assert_eq!(res2.diffuse.as_ref().unwrap().name, "IceSrc");
+
+        // IceTexture with only GlassTexture falls back to GlassTexture
+        let mut b3 = Builder::default();
+        let glass3 = b3.texture("IceGlassOnly", [210, 230, 255, 255], false);
+        let ip3 = [b3.obj("GlassTexture", glass3)];
+        let ice3 = b3.mat("IceTexture", "Glaze", &ip3);
+        let res3 = run(b3, ice3, 0).unwrap();
+        assert_eq!(res3.diffuse.as_ref().unwrap().name, "IceGlassOnly");
+
+        // WetTexture without SourceTexture falls back to its own pixels (no export regression)
+        let mut b4 = Builder::default();
+        let own_wet = b4.texture("OwnWet", [10, 20, 30, 255], false);
+        b4.classes.push("WetTexture".into());
+        let wet_cls = b4.classes.len() - 1;
+        b4.exports[own_wet as usize - 1].0 = wet_cls;
+        let res4 = run(b4, own_wet, 0).unwrap();
+        assert_eq!(res4.diffuse.as_ref().unwrap().name, "OwnWet");
+        assert!(res4.summary.contains("WetTexture"), "{}", res4.summary);
+
+        // Chained WetTexture -> IceTexture -> GlassTexture resolves to leaf texture
+        let mut b5 = Builder::default();
+        let leaf = b5.texture("ChainLeaf", [120, 180, 240, 255], false);
+        let ip5 = [b5.obj("GlassTexture", leaf)];
+        let ice5 = b5.mat("IceTexture", "ChainIce", &ip5);
+        let wp5 = [b5.obj("SourceTexture", ice5)];
+        let wet5 = b5.mat("WetTexture", "ChainWet", &wp5);
+        let res5 = run(b5, wet5, 0).unwrap();
+        assert_eq!(res5.diffuse.as_ref().unwrap().name, "ChainLeaf");
+
+        // Cyclic WetTexture <-> WetTexture terminates cleanly (no stack overflow)
+        let mut b6 = Builder::default();
+        let wp6_a = [b6.obj("SourceTexture", 2)];
+        let wet6_a = b6.mat("WetTexture", "CycleA", &wp6_a);
+        let wp6_b = [b6.obj("SourceTexture", wet6_a)];
+        let _wet6_b = b6.mat("WetTexture", "CycleB", &wp6_b);
+        assert!(run(b6, wet6_a, 0).is_none());
     }
 }

@@ -40,7 +40,9 @@
 
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
-use crate::ir::material::{PF_MASKED, PF_MODULATED, PF_TRANSLUCENT, PF_TWO_SIDED, PF_UNLIT};
+use crate::ir::material::{
+    PF_ENVIRONMENT, PF_MASKED, PF_MODULATED, PF_NO_SMOOTH, PF_TRANSLUCENT, PF_TWO_SIDED, PF_UNLIT,
+};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton,
     IrVertex,
@@ -59,8 +61,9 @@ struct RawPolygon {
 
 /// The `PolyFlags` a triangle's type byte stands for, as the engine's mesh
 /// import maps it: the low four bits are the kind (1 two-sided, 2 translucent,
-/// 3 masked, 4 modulated), `0x10` is unlit. `None` for type 8, the invisible
-/// triangle that only marks where a weapon attaches.
+/// 3 masked, 4 modulated), `0x10` is unlit, `0x40` is environment-mapped, and
+/// `0x80` disables bilinear magnification smoothing (`PF_NoSmooth`). `None`
+/// for type 8, the invisible triangle that only marks where a weapon attaches.
 fn poly_flags_for_type(tri_type: u8) -> Option<u32> {
     let kind = match tri_type & 0x0F {
         1 => PF_TWO_SIDED,
@@ -71,7 +74,17 @@ fn poly_flags_for_type(tri_type: u8) -> Option<u32> {
         _ => 0,
     };
     let unlit = if tri_type & 0x10 != 0 { PF_UNLIT } else { 0 };
-    Some(kind | unlit)
+    let env = if tri_type & 0x40 != 0 {
+        PF_ENVIRONMENT
+    } else {
+        0
+    };
+    let no_smooth = if tri_type & 0x80 != 0 {
+        PF_NO_SMOOTH
+    } else {
+        0
+    };
+    Some(kind | unlit | env | no_smooth)
 }
 
 /// Sign-extend the low `bits` bits of `v` to a signed integer.
@@ -108,6 +121,7 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
     r.skip(DATA_HEADER_SIZE - 4)?;
 
     let mut polys = Vec::with_capacity(poly_count.min(1_000_000));
+    let mut weapon_tri: Option<[u16; 3]> = None;
     for _ in 0..poly_count {
         let mut vertex_index = [0u16; 3];
         for v in &mut vertex_index {
@@ -123,6 +137,9 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
         let texture_index = r.read_u8()?;
         let _unused = r.read_u8()?;
         let Some(poly_flags) = poly_flags_for_type(tri_type) else {
+            if weapon_tri.is_none() {
+                weapon_tri = Some(vertex_index);
+            }
             continue;
         };
         polys.push(RawPolygon {
@@ -141,7 +158,7 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
     }
     let frames = read_frames(anim, vertex_count)?;
 
-    Ok(build_mesh(polys, frames))
+    Ok(build_mesh(polys, frames, weapon_tri))
 }
 
 /// Read every animation frame's base-vertex positions. Returns an empty vector
@@ -211,7 +228,11 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
 
 /// Build the canonical mesh: one render vertex per polygon corner (wedge), a
 /// single rigid root bone, and one morph target per extra animation frame.
-fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalMesh {
+fn build_mesh(
+    polys: Vec<RawPolygon>,
+    frames: Vec<Vec<[f32; 3]>>,
+    weapon_tri: Option<[u16; 3]>,
+) -> IrSkeletalMesh {
     let base_positions = frames.first().cloned().unwrap_or_default();
 
     // Material slots: one per texture index and set of flags, ordered by first
@@ -279,6 +300,21 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
     mesh.indices = indices;
     mesh.sections = sections;
     mesh.materials = materials;
+
+    if let Some([v0, v1, v2]) = weapon_tri {
+        let (i0, i1, i2) = (v0 as usize, v1 as usize, v2 as usize);
+        if !frames.is_empty()
+            && frames
+                .iter()
+                .all(|f| i0 < f.len() && i1 < f.len() && i2 < f.len())
+        {
+            mesh.weapon_triangle_frames.reserve(frames.len());
+            for frame in &frames {
+                mesh.weapon_triangle_frames
+                    .push([frame[i0], frame[i1], frame[i2]]);
+            }
+        }
+    }
 
     // Morph targets: every frame after the first becomes a delta target.
     for (i, frame) in frames.iter().enumerate().skip(1) {
@@ -376,5 +412,87 @@ mod tests {
         assert_eq!(mesh.vertices.len(), 3);
         assert_ne!(mesh.vertices[0].position[0], 0.0);
         assert_eq!(mesh.morph_targets.len(), 1);
+    }
+
+    #[test]
+    fn triangle_high_bits_map_environment_and_no_smooth() {
+        // Type 82 (2 + 16 + 64 = 0x52) = translucent two-sided + unlit + env-mapped;
+        // Type 0x81 (1 + 128) = two-sided + no-smooth.
+        let mut data = vec![0u8; DATA_HEADER_SIZE];
+        data[0] = 2;
+        data[2] = 3;
+        for tri_type in [82u8, 0x81u8] {
+            data.extend_from_slice(&[0, 0, 1, 0, 2, 0, tri_type, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let mesh = read_vertex_mesh(&data, &[]).unwrap();
+        let flags: Vec<u32> = mesh.materials.iter().map(|m| m.poly_flags).collect();
+        assert_eq!(
+            flags,
+            [
+                PF_TRANSLUCENT | PF_TWO_SIDED | PF_UNLIT | PF_ENVIRONMENT,
+                PF_TWO_SIDED | PF_NO_SMOOTH,
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_weapon_triangle_frames_and_guards_out_of_bounds() {
+        let pack = |x: i32, y: i32, z: i32| -> [u8; 4] {
+            let w = ((x * 8) as u32 & 0x7FF)
+                | (((y * 8) as u32 & 0x7FF) << 11)
+                | (((z * 4) as u32 & 0x3FF) << 22);
+            w.to_le_bytes()
+        };
+
+        // 2 polys (1 drawable + 1 weapon placeholder), 6 verts, 2 frames.
+        let mut data = vec![0u8; DATA_HEADER_SIZE];
+        data[0] = 2;
+        data[2] = 6;
+        // Drawable tri: verts 0, 1, 2
+        data.extend_from_slice(&[0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Weapon tri (type 8): verts 3, 4, 5
+        data.extend_from_slice(&[3, 0, 4, 0, 5, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut anim = Vec::new();
+        anim.extend_from_slice(&2u16.to_le_bytes()); // 2 frames
+        anim.extend_from_slice(&24u16.to_le_bytes()); // 6 * 4 bytes
+                                                      // Frame 0: verts 0..3 at origin, weapon verts 3..6 at (1,0,0), (2,0,0), (1,0,1)
+        for v in [
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [1, 0, 0],
+            [2, 0, 0],
+            [1, 0, 1],
+        ] {
+            anim.extend_from_slice(&pack(v[0], v[1], v[2]));
+        }
+        // Frame 1: weapon verts shifted +10 on X
+        for v in [
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [11, 0, 0],
+            [12, 0, 0],
+            [11, 0, 1],
+        ] {
+            anim.extend_from_slice(&pack(v[0], v[1], v[2]));
+        }
+
+        let mesh = read_vertex_mesh(&data, &anim).unwrap();
+        assert_eq!(mesh.weapon_triangle_frames.len(), 2);
+        assert_eq!(
+            mesh.weapon_triangle_frames[0],
+            [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 1.0]]
+        );
+        assert_eq!(
+            mesh.weapon_triangle_frames[1],
+            [[11.0, 0.0, 0.0], [12.0, 0.0, 0.0], [11.0, 0.0, 1.0]]
+        );
+
+        // Out-of-bounds weapon vertex index must not panic and leaves weapon_triangle_frames empty.
+        data[DATA_HEADER_SIZE + 16] = 99;
+        let mesh_oob = read_vertex_mesh(&data, &anim).unwrap();
+        assert!(mesh_oob.weapon_triangle_frames.is_empty());
     }
 }

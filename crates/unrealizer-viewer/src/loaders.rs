@@ -70,6 +70,8 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "TexCoordSource",
     "TexMatrix",
     "ScriptedTexture",
+    "WetTexture",
+    "IceTexture",
     "Sound",
     "SoundNodeWave",
     "SoundWave",
@@ -99,6 +101,106 @@ fn ue45_texture_label(pkg: &Package, exp: &unrealizer_core::package::ExportEntry
     };
     let class = export_class_name(pkg, exp);
     format!("{gen} {class}")
+}
+
+const MAX_UE1_WRAPPER_DEPTH: usize = 8;
+
+fn is_ue1_procedural_wrapper(class: &str) -> bool {
+    class.eq_ignore_ascii_case("ScriptedTexture")
+        || class.eq_ignore_ascii_case("WetTexture")
+        || class.eq_ignore_ascii_case("IceTexture")
+}
+
+/// Follow `SourceTexture` (and `GlassTexture` fallback for `IceTexture`) chains
+/// on a UE1 `ScriptedTexture`, `WetTexture`, or `IceTexture` export, stopping
+/// on cycles and returning the resolved backing texture and its display name.
+fn resolve_ue1_procedural_texture(
+    pkg: &Package,
+    data: &[u8],
+    start_idx: usize,
+) -> Option<(unrealizer_core::ir::IrTexture, String)> {
+    let mut visited = std::collections::HashSet::new();
+    resolve_ue1_procedural_inner(pkg, data, start_idx, 0, &mut visited)
+}
+
+fn resolve_ue1_procedural_inner(
+    pkg: &Package,
+    data: &[u8],
+    cur: usize,
+    hop: usize,
+    visited: &mut std::collections::HashSet<usize>,
+) -> Option<(unrealizer_core::ir::IrTexture, String)> {
+    use unrealizer_core::assets::common::{
+        export_reader, object_name, read_property_list_ue12, skip_state_frame,
+    };
+    use unrealizer_core::package::ObjectRef;
+
+    if hop >= MAX_UE1_WRAPPER_DEPTH || !visited.insert(cur) {
+        return None;
+    }
+    let exp = pkg.exports.get(cur)?;
+    let class = export_class_name(pkg, exp);
+    let result = if !is_ue1_procedural_wrapper(&class) {
+        if hop == 0 {
+            None
+        } else {
+            unrealizer_core::assets::read_texture(data, pkg, cur)
+                .ok()
+                .map(|tex| (tex, exp.object_name.clone()))
+        }
+    } else {
+        let mut refs = Vec::with_capacity(2);
+        if let Ok(mut r) = export_reader(pkg, exp, data) {
+            if skip_state_frame(&mut r, exp).is_ok() {
+                if let Ok(props) = read_property_list_ue12(&mut r, pkg) {
+                    let find_obj = |prop_name: &str| {
+                        props
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(prop_name))?
+                            .as_object()
+                            .filter(|o| !o.is_null())
+                    };
+                    if let Some(src) = find_obj("SourceTexture") {
+                        refs.push(src);
+                    }
+                    if class.eq_ignore_ascii_case("IceTexture") {
+                        if let Some(glass) = find_obj("GlassTexture") {
+                            refs.push(glass);
+                        }
+                    }
+                }
+            }
+        }
+        let has_refs = !refs.is_empty();
+        let resolved_child = refs.into_iter().find_map(|src| {
+            let next_idx = match src {
+                ObjectRef::Null => return None,
+                ObjectRef::Export(i) => i as usize,
+                ObjectRef::Import(_) => {
+                    let target_name = object_name(pkg, src);
+                    pkg.exports.iter().enumerate().position(|(i, e)| {
+                        !visited.contains(&i)
+                            && e.object_name.eq_ignore_ascii_case(&target_name)
+                            && export_class_name(pkg, e)
+                                .to_ascii_lowercase()
+                                .ends_with("texture")
+                    })?
+                }
+            };
+            resolve_ue1_procedural_inner(pkg, data, next_idx, hop + 1, visited)
+        });
+        resolved_child.or_else(|| {
+            if hop == 0 || has_refs {
+                None
+            } else {
+                unrealizer_core::assets::read_texture(data, pkg, cur)
+                    .ok()
+                    .map(|tex| (tex, exp.object_name.clone()))
+            }
+        })
+    };
+    visited.remove(&cur);
+    result
 }
 
 /// True when `class` is a UE2/UE3/UE4/UE5 shader or material export class.
@@ -1161,31 +1263,14 @@ pub fn load_slot_material(
             .with_context(|| format!("no texture or material export in {}", path.display()))?
     };
 
-    if generation == EngineGeneration::Ue1 && obj_class.eq_ignore_ascii_case("ScriptedTexture") {
-        use unrealizer_core::assets::common::{
-            export_reader, object_name, read_property_list_ue12, skip_state_frame,
-        };
-        let exp = &pkg.exports[idx];
-        let src_name = (|| -> Option<String> {
-            let mut r = export_reader(&pkg, exp, &data).ok()?;
-            skip_state_frame(&mut r, exp).ok()?;
-            let props = read_property_list_ue12(&mut r, &pkg).ok()?;
-            let src = props
-                .iter()
-                .find(|p| p.name == "SourceTexture")?
-                .as_object()
-                .filter(|o| !o.is_null())?;
-            Some(object_name(&pkg, src))
-        })();
-        if let Some(src_name) = src_name {
-            if let Ok(tex) = pkg.texture_by_name(&src_name, &data) {
-                let mut resolved = view_material_from_legacy_texture(
-                    &tex,
-                    Some(format!("UE1 ScriptedTexture -> {src_name}")),
-                )?;
-                resolved.material.name = obj_name;
-                return Ok(resolved);
-            }
+    if generation == EngineGeneration::Ue1 && is_ue1_procedural_wrapper(&obj_class) {
+        if let Some((tex, src_name)) = resolve_ue1_procedural_texture(&pkg, &data, idx) {
+            let mut resolved = view_material_from_legacy_texture(
+                &tex,
+                Some(format!("UE1 {obj_class} -> {src_name}")),
+            )?;
+            resolved.material.name = obj_name;
+            return Ok(resolved);
         }
     }
 
@@ -1235,7 +1320,9 @@ pub fn load_slot_material(
         return view_material_from_legacy_texture(&tex, Some(format!("{generation} {obj_class}")));
     }
 
-    if let Ok(tex) = pkg.texture_by_name(&obj_name, &data) {
+    if let Ok(tex) = unrealizer_core::assets::read_texture(&data, &pkg, idx)
+        .or_else(|_| pkg.texture_by_name(&obj_name, &data))
+    {
         return view_material_from_legacy_texture(&tex, Some(format!("{generation} {obj_class}")));
     }
 
@@ -1581,32 +1668,19 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 )));
             }
             c if is_material_class(c) => {
-                if generation == EngineGeneration::Ue1 && c == "scriptedtexture" {
-                    use unrealizer_core::assets::common::{
-                        export_reader, object_name, read_property_list_ue12, skip_state_frame,
-                    };
-                    if let Some(exp) = obj.find(&pkg).map(|i| &pkg.exports[i]) {
-                        if let Some(src_name) = (|| -> Option<String> {
-                            let mut r = export_reader(&pkg, exp, &data).ok()?;
-                            skip_state_frame(&mut r, exp).ok()?;
-                            let props = read_property_list_ue12(&mut r, &pkg).ok()?;
-                            let src = props
-                                .iter()
-                                .find(|p| p.name == "SourceTexture")?
-                                .as_object()
-                                .filter(|o| !o.is_null())?;
-                            Some(object_name(&pkg, src))
-                        })() {
-                            if let Ok(tex) = pkg.texture_by_name(&src_name, &data) {
-                                let mut vt = view_texture_from_ir(
-                                    &tex,
-                                    format!("{source} › {}", obj.name),
-                                    format!("{generation} ScriptedTexture"),
-                                )?;
-                                vt.shader_summary =
-                                    Some(format!("UE1 ScriptedTexture -> {src_name}"));
-                                return Ok(LoadedAsset::Texture(vt));
-                            }
+                if generation == EngineGeneration::Ue1 && is_ue1_procedural_wrapper(c) {
+                    if let Some(idx) = obj.find(&pkg) {
+                        let class_label = export_class_name(&pkg, &pkg.exports[idx]);
+                        if let Some((tex, src_name)) =
+                            resolve_ue1_procedural_texture(&pkg, &data, idx)
+                        {
+                            let mut vt = view_texture_from_ir(
+                                &tex,
+                                format!("{source} › {}", obj.name),
+                                format!("{generation} {class_label}"),
+                            )?;
+                            vt.shader_summary = Some(format!("UE1 {class_label} -> {src_name}"));
+                            return Ok(LoadedAsset::Texture(vt));
                         }
                     }
                 }
@@ -1694,7 +1768,11 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                         }
                     }
                 }
-                if let Ok(tex) = pkg.texture_by_name(&obj.name, &data) {
+                let fallback_tex = obj
+                    .find(&pkg)
+                    .and_then(|idx| unrealizer_core::assets::read_texture(&data, &pkg, idx).ok())
+                    .or_else(|| pkg.texture_by_name(&obj.name, &data).ok());
+                if let Some(tex) = fallback_tex {
                     return Ok(LoadedAsset::Texture(view_texture_from_ir(
                         &tex,
                         format!("{source} › {}", obj.name),
@@ -4783,5 +4861,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(mesh.morph_target_count, 0);
         assert!(mesh.skin.is_none());
+    }
+
+    #[test]
+    fn resolve_ue1_procedural_texture_follows_chains_same_names_and_breaks_cycles() {
+        use unrealizer_core::binary::BinaryWriter;
+        use unrealizer_core::package::compact_index::write_compact_index;
+        use unrealizer_core::package::fixtures::minimal_compact_package;
+        use unrealizer_core::package::{ImportEntry, NameTableEntry, ObjectRef};
+
+        let mut data = minimal_compact_package(69, false, "Texture", "Water");
+        *data.last_mut().unwrap() = 18;
+        let mut offset = BinaryWriter::new();
+        write_compact_index(&mut offset, data.len() as i32 + 2);
+        data.extend(offset.into_bytes());
+        data.extend([0, 1, 0, 0, 0, 0, 1, 200]);
+        data.extend(1_i32.to_le_bytes().repeat(2));
+        data.extend([0, 0]);
+
+        let mut pkg = Package::parse(&data).unwrap();
+        let base_export = pkg.exports[0].clone();
+        let base_mip = data[base_export.serial_offset as usize + 1..].to_vec();
+
+        let add_name = |p: &mut Package, s: &str| -> u8 {
+            let idx = p.names.len() as u8;
+            p.names.push(NameTableEntry {
+                name: s.to_string(),
+                ..p.names[0].clone()
+            });
+            idx
+        };
+        let src_prop = add_name(&mut pkg, "SourceTexture");
+        let glass_prop = add_name(&mut pkg, "GlassTexture");
+
+        let add_class = |p: &mut Package, cls: &str| -> ObjectRef {
+            let idx = p.imports.len() as u32;
+            p.imports.push(ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: cls.into(),
+            });
+            ObjectRef::Import(idx)
+        };
+        let wet_cls = add_class(&mut pkg, "WetTexture");
+        let ice_cls = add_class(&mut pkg, "IceTexture");
+
+        let mut push_wrapper = |cls: ObjectRef, name: &str, prop_idx: u8, target_ref: u8| {
+            let off = data.len() as i64;
+            data.extend([prop_idx, 5, target_ref, 0]);
+            let mut dummy_mip = base_mip.clone();
+            dummy_mip[6] = 0;
+            data.extend_from_slice(&dummy_mip);
+            let mut exp = base_export.clone();
+            exp.class = cls;
+            exp.object_name = name.into();
+            exp.serial_offset = off;
+            exp.serial_size = data.len() as i64 - off;
+            pkg.exports.push(exp);
+        };
+        // Export 1 (idx 1): WetTexture also named "Water" -> Export 1 (`Texture "Water"` at idx 0)
+        push_wrapper(wet_cls, "Water", src_prop, 1);
+        // Export 2 (idx 2): IceTexture -> Export 1 (`Texture "Water"`) via GlassTexture
+        push_wrapper(ice_cls, "Glaze", glass_prop, 1);
+        // Export 3 (idx 3): WetTexture -> IceTexture "Glaze" (3, 1-based) -> Texture "Water"
+        push_wrapper(wet_cls, "ChainWet", src_prop, 3);
+        // Exports 4 & 5 (idx 4, 5): CycleA (5) <-> CycleB (6)
+        push_wrapper(wet_cls, "CycleA", src_prop, 6);
+        push_wrapper(wet_cls, "CycleB", src_prop, 5);
+
+        let (same_tex, same_name) =
+            resolve_ue1_procedural_texture(&pkg, &data, 1).expect("same-name target resolves");
+        assert_eq!(same_name, "Water");
+        assert_eq!(same_tex.base().unwrap().pixels[0], 200);
+
+        let (chain_tex, chain_name) =
+            resolve_ue1_procedural_texture(&pkg, &data, 3).expect("2-hop chain resolves");
+        assert_eq!(chain_name, "Water");
+        assert_eq!(chain_tex.base().unwrap().pixels[0], 200);
+
+        assert!(resolve_ue1_procedural_texture(&pkg, &data, 4).is_none());
+
+        // Export 6 (idx 6): IceTexture whose SourceTexture points to a cycle (export 5)
+        // must still fall back to its valid GlassTexture (export 1 = Texture "Water").
+        let off = data.len() as i64;
+        data.extend([src_prop, 5, 5, glass_prop, 5, 1, 0]);
+        let mut dummy_mip = base_mip.clone();
+        dummy_mip[6] = 0;
+        data.extend_from_slice(&dummy_mip);
+        let mut exp = base_export.clone();
+        exp.class = ice_cls;
+        exp.object_name = "CyclicSrcIce".into();
+        exp.serial_offset = off;
+        exp.serial_size = data.len() as i64 - off;
+        pkg.exports.push(exp);
+        let (fallback_tex, fallback_name) = resolve_ue1_procedural_texture(&pkg, &data, 6)
+            .expect("ice falls back to GlassTexture when SourceTexture cycles");
+        assert_eq!(fallback_name, "Water");
+        assert_eq!(fallback_tex.base().unwrap().pixels[0], 200);
     }
 }

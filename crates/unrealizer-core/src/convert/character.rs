@@ -1671,12 +1671,20 @@ fn resolve_slot_textures(
             }
         } else if let ObjectRef::Export(index) = reference {
             let index = index as usize;
-            if pkg
-                .exports
-                .get(index)
-                .is_some_and(|e| export_class_name(pkg, e).eq_ignore_ascii_case("Texture"))
-            {
-                resolved = crate::assets::read_texture(data, pkg, index).ok();
+            if let Some(exp) = pkg.exports.get(index) {
+                let class = export_class_name(pkg, exp);
+                if class.eq_ignore_ascii_case("Texture") {
+                    resolved = crate::assets::read_texture(data, pkg, index).ok();
+                } else if is_ue1_procedural_wrapper(&class) {
+                    let packages: Vec<(&Package, &[u8])> = std::iter::once((pkg, data))
+                        .chain(skin_packages.iter().copied())
+                        .collect();
+                    let mut visited = std::collections::HashSet::new();
+                    resolved = match resolve_export_chain(&packages, 0, index, &mut visited) {
+                        ChainResolve::Found(tex) => Some(tex),
+                        ChainResolve::Cycled | ChainResolve::Missing => None,
+                    };
+                }
             }
         }
         if resolved.is_none() {
@@ -1731,6 +1739,7 @@ fn resolve_slot_textures(
             target_name: resolved.as_ref().map(|t| t.name.clone()),
             status: status.into(),
         });
+        let had_ue2_material = ue2_material.is_some();
         let mut material = ue2_material.unwrap_or_else(|| {
             translate_legacy_to_pbr(
                 &format!("slot_{i}_{tex_name}"),
@@ -1744,8 +1753,22 @@ fn resolve_slot_textures(
         if material.base_color_map.is_none() && !tex_name.starts_with('<') {
             material.base_color_map = Some(tex_name);
         }
-        closure.report.defaulted("roughness 0.8");
-        closure.report.defaulted("metallic 0.0");
+        if (material.metallic - 0.85).abs() < 1e-6
+            && (material.roughness - 0.2).abs() < 1e-6
+            && material
+                .fidelity_note
+                .as_deref()
+                .is_some_and(|n| n.contains("PF_Environment"))
+        {
+            closure
+                .report
+                .defaulted("chrome metallic 0.85 / roughness 0.2 (PF_Environment)");
+        } else if !had_ue2_material
+            || ((material.roughness - 0.8).abs() < 1e-6 && material.metallic.abs() < 1e-6)
+        {
+            closure.report.defaulted("roughness 0.8");
+            closure.report.defaulted("metallic 0.0");
+        }
         closure.materials.push(Some(material));
         closure.textures.push(resolved);
     }
@@ -1775,6 +1798,20 @@ fn resolve_named_ue2_material(
     ue2::material::resolve_ue2_material(owner.as_deref(), idx, &mut resolver, poly_flags)
 }
 
+const MAX_PROCEDURAL_WRAPPER_DEPTH: usize = 8;
+
+fn is_ue1_procedural_wrapper(class: &str) -> bool {
+    class.eq_ignore_ascii_case("ScriptedTexture")
+        || class.eq_ignore_ascii_case("WetTexture")
+        || class.eq_ignore_ascii_case("IceTexture")
+}
+
+enum ChainResolve {
+    Found(IrTexture),
+    Cycled,
+    Missing,
+}
+
 fn resolve_texture(
     name: &str,
     pkg: &Package,
@@ -1784,37 +1821,214 @@ fn resolve_texture(
     if name.starts_with('<') {
         return None;
     }
-    let packages = std::iter::once((pkg, data)).chain(extra.iter().copied());
-    for (p, bytes) in packages {
-        if let Ok(t) = p.texture_by_name(name, bytes) {
-            return Some(t);
-        }
-        // A ScriptedTexture (UT99 ammo counters) is drawn at run time over its
-        // SourceTexture; export that background.
-        if let Some(source) = scripted_source(p, bytes, name) {
-            if let Ok(t) = p.texture_by_name(&source, bytes) {
-                return Some(t);
-            }
-        }
+    let packages: Vec<(&Package, &[u8])> = std::iter::once((pkg, data))
+        .chain(extra.iter().copied())
+        .collect();
+    let mut visited = std::collections::HashSet::new();
+    match resolve_name_chain(&packages, name, None, None, &mut visited) {
+        ChainResolve::Found(tex) => Some(tex),
+        ChainResolve::Cycled | ChainResolve::Missing => None,
     }
-    None
 }
 
-/// The `SourceTexture` of the `ScriptedTexture` export `name`, if it is one.
-fn scripted_source(pkg: &Package, data: &[u8], name: &str) -> Option<String> {
-    use crate::assets::common::{export_reader, read_property_list_ue12, skip_state_frame};
-    let export = pkg.exports.iter().find(|e| {
-        e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "ScriptedTexture"
-    })?;
-    let mut r = export_reader(pkg, export, data).ok()?;
-    skip_state_frame(&mut r, export).ok()?;
-    let props = read_property_list_ue12(&mut r, pkg).ok()?;
-    let source = props
+/// Resolve a texture by name across `packages` in precedence order, following
+/// `ScriptedTexture`, `WetTexture`, and `IceTexture` backing chains before
+/// falling back to any wrapper's own mips. When `skip_pkg` is `Some(k)`, that
+/// package is skipped (used for external `ObjectRef::Import` lookups so an
+/// import never resolves to an unrelated local export in the importing
+/// package). When `prefer_outer` is `Some(group)`, an export whose outer group
+/// matches `group` is preferred.
+fn resolve_name_chain(
+    packages: &[(&Package, &[u8])],
+    name: &str,
+    skip_pkg: Option<usize>,
+    prefer_outer: Option<&str>,
+    visited: &mut std::collections::HashSet<(usize, usize)>,
+) -> ChainResolve {
+    let mut hit_cycle = false;
+    let try_pass = |require_outer: Option<&str>,
+                    visited: &mut std::collections::HashSet<(usize, usize)>,
+                    hit_cycle: &mut bool|
+     -> Option<IrTexture> {
+        for (p_idx, &(p, _)) in packages.iter().enumerate() {
+            if skip_pkg == Some(p_idx) {
+                continue;
+            }
+            if let Some(exp_idx) =
+                find_texture_export_in_pkg(p, name, p_idx, require_outer, visited)
+            {
+                match resolve_export_chain(packages, p_idx, exp_idx, visited) {
+                    ChainResolve::Found(tex) => return Some(tex),
+                    ChainResolve::Cycled => *hit_cycle = true,
+                    ChainResolve::Missing => {}
+                }
+            }
+        }
+        None
+    };
+    if let Some(group) = prefer_outer {
+        if let Some(tex) = try_pass(Some(group), visited, &mut hit_cycle) {
+            return ChainResolve::Found(tex);
+        }
+    }
+    if let Some(tex) = try_pass(None, visited, &mut hit_cycle) {
+        return ChainResolve::Found(tex);
+    }
+    if hit_cycle {
+        ChainResolve::Cycled
+    } else {
+        ChainResolve::Missing
+    }
+}
+
+fn find_texture_export_in_pkg(
+    pkg: &Package,
+    name: &str,
+    p_idx: usize,
+    require_outer: Option<&str>,
+    visited: &std::collections::HashSet<(usize, usize)>,
+) -> Option<usize> {
+    let matches_outer = |e: &crate::package::ExportEntry| match require_outer {
+        None => true,
+        Some(group) => !e.outer.is_null() && object_name(pkg, e.outer).eq_ignore_ascii_case(group),
+    };
+    let named = |i: usize, e: &crate::package::ExportEntry| {
+        !visited.contains(&(p_idx, i))
+            && e.object_name.eq_ignore_ascii_case(name)
+            && matches_outer(e)
+    };
+    pkg.exports
         .iter()
-        .find(|p| p.name == "SourceTexture")?
-        .as_object()
-        .filter(|o| !o.is_null())?;
-    Some(object_name(pkg, source))
+        .enumerate()
+        .position(|(i, e)| {
+            named(i, e)
+                && export_class_name(pkg, e)
+                    .to_ascii_lowercase()
+                    .ends_with("texture")
+        })
+        .or_else(|| {
+            pkg.exports.iter().enumerate().position(|(i, e)| {
+                named(i, e)
+                    && crate::diagnose::ExportKind::of_class(&export_class_name(pkg, e))
+                        == crate::diagnose::ExportKind::Texture
+            })
+        })
+}
+
+/// Immediate non-root outer group name of an import (if the import lives in
+/// `RootPkg.Group.Object` rather than directly under `RootPkg.Object`).
+fn import_outer_group(pkg: &Package, imp_idx: usize) -> Option<String> {
+    let imp = pkg.imports.get(imp_idx)?;
+    let ObjectRef::Import(parent_idx) = imp.outer else {
+        return None;
+    };
+    let parent = pkg.imports.get(parent_idx as usize)?;
+    (!parent.outer.is_null()).then(|| parent.object_name.clone())
+}
+
+fn resolve_export_chain(
+    packages: &[(&Package, &[u8])],
+    p_idx: usize,
+    exp_idx: usize,
+    visited: &mut std::collections::HashSet<(usize, usize)>,
+) -> ChainResolve {
+    let Some((p, bytes)) = packages.get(p_idx).copied() else {
+        return ChainResolve::Missing;
+    };
+    let Some(exp) = p.exports.get(exp_idx) else {
+        return ChainResolve::Missing;
+    };
+    if visited.len() >= MAX_PROCEDURAL_WRAPPER_DEPTH || !visited.insert((p_idx, exp_idx)) {
+        return ChainResolve::Cycled;
+    }
+    let is_root = visited.len() == 1;
+    let class = export_class_name(p, exp);
+    let result = if is_ue1_procedural_wrapper(&class) {
+        let refs = procedural_source_refs(p, bytes, exp, &class);
+        let mut hit_cycle = false;
+        let mut found = None;
+        for src in refs.iter().copied() {
+            let step = match src {
+                ObjectRef::Null => ChainResolve::Missing,
+                ObjectRef::Export(i) => resolve_export_chain(packages, p_idx, i as usize, visited),
+                ObjectRef::Import(imp_idx) => {
+                    let src_name = object_name(p, src);
+                    let outer_group = import_outer_group(p, imp_idx as usize);
+                    resolve_name_chain(
+                        packages,
+                        &src_name,
+                        Some(p_idx),
+                        outer_group.as_deref(),
+                        visited,
+                    )
+                }
+            };
+            match step {
+                ChainResolve::Found(tex) => {
+                    found = Some(tex);
+                    break;
+                }
+                ChainResolve::Cycled => hit_cycle = true,
+                ChainResolve::Missing => {}
+            }
+        }
+        if let Some(tex) = found {
+            ChainResolve::Found(tex)
+        } else if !hit_cycle || is_root {
+            match crate::assets::read_texture(bytes, p, exp_idx) {
+                Ok(tex) => ChainResolve::Found(tex),
+                Err(_) if hit_cycle => ChainResolve::Cycled,
+                Err(_) => ChainResolve::Missing,
+            }
+        } else {
+            ChainResolve::Cycled
+        }
+    } else {
+        match crate::assets::read_texture(bytes, p, exp_idx) {
+            Ok(tex) => ChainResolve::Found(tex),
+            Err(_) => ChainResolve::Missing,
+        }
+    };
+    visited.remove(&(p_idx, exp_idx));
+    result
+}
+
+/// Candidate static backing texture references (`SourceTexture`, and
+/// `GlassTexture` fallback for `IceTexture`) of a `ScriptedTexture`,
+/// `WetTexture`, or `IceTexture` export, in priority order.
+fn procedural_source_refs(
+    pkg: &Package,
+    data: &[u8],
+    export: &crate::package::ExportEntry,
+    class: &str,
+) -> Vec<ObjectRef> {
+    use crate::assets::common::{export_reader, read_property_list_ue12, skip_state_frame};
+    let Ok(mut r) = export_reader(pkg, export, data) else {
+        return Vec::new();
+    };
+    if skip_state_frame(&mut r, export).is_err() {
+        return Vec::new();
+    }
+    let Ok(props) = read_property_list_ue12(&mut r, pkg) else {
+        return Vec::new();
+    };
+    let find_obj = |prop_name: &str| {
+        props
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(prop_name))?
+            .as_object()
+            .filter(|o| !o.is_null())
+    };
+    let mut refs = Vec::with_capacity(2);
+    if let Some(src) = find_obj("SourceTexture") {
+        refs.push(src);
+    }
+    if class.eq_ignore_ascii_case("IceTexture") {
+        if let Some(glass) = find_obj("GlassTexture") {
+            refs.push(glass);
+        }
+    }
+    refs
 }
 
 /// Load an Unreal II Golem `.gem` (`LGEM`) character/weapon/creature closure:
@@ -2902,5 +3116,157 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(found.is_some());
         assert!(find_utx_ci(&[], "tcowmeshskins").is_none());
+    }
+
+    #[test]
+    fn resolve_texture_prefers_procedural_source_over_wrapper_pixels() {
+        // Start from a valid UE1 v69 P8 texture package (`RealBase`, pixel=200),
+        // then append a WetTexture (`PoolWet`, dummy pixel=0, SourceTexture -> RealBase)
+        // and an IceTexture (`FrostGlass`, dummy pixel=0, GlassTexture -> RealBase).
+        let mut data = p8_package("RealBase", 200);
+        let mut pkg = Package::parse(&data).unwrap();
+        let base_export = pkg.exports[0].clone();
+        let base_mip = data[base_export.serial_offset as usize + 1..].to_vec(); // after `None` byte
+
+        let add_name = |p: &mut Package, s: &str| -> u8 {
+            let idx = p.names.len() as u8;
+            p.names.push(crate::package::NameTableEntry {
+                name: s.to_string(),
+                ..p.names[0].clone()
+            });
+            idx
+        };
+        let src_prop_name = add_name(&mut pkg, "SourceTexture");
+        let glass_prop_name = add_name(&mut pkg, "GlassTexture");
+
+        let add_class = |p: &mut Package, cls: &str| -> ObjectRef {
+            let idx = p.imports.len() as u32;
+            p.imports.push(crate::package::ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: cls.into(),
+            });
+            ObjectRef::Import(idx)
+        };
+        let wet_cls = add_class(&mut pkg, "WetTexture");
+        let ice_cls = add_class(&mut pkg, "IceTexture");
+
+        let mut push_wrapper =
+            |cls: ObjectRef, name: &str, prop_name_idx: u8, target_ref: u8, px: u8| {
+                let off = data.len() as i64;
+                // ObjectProperty (type=5, size=0 -> 1 byte) pointing to 1-based export `target_ref`
+                data.extend([prop_name_idx, 5, target_ref]);
+                // `None` terminator (name index 0) + dummy P8 mip
+                data.push(0);
+                let mut dummy_mip = base_mip.clone();
+                dummy_mip[6] = px;
+                data.extend_from_slice(&dummy_mip);
+                let mut exp = base_export.clone();
+                exp.class = cls;
+                exp.object_name = name.into();
+                exp.serial_offset = off;
+                exp.serial_size = data.len() as i64 - off;
+                pkg.exports.push(exp);
+            };
+        // Export 2: PoolWet -> RealBase (1)
+        push_wrapper(wet_cls, "PoolWet", src_prop_name, 1, 0);
+        // Export 3: FrostGlass -> RealBase (1)
+        push_wrapper(ice_cls, "FrostGlass", glass_prop_name, 1, 0);
+        // Export 4: ChainedWet -> FrostGlass (3) -> RealBase (1)
+        push_wrapper(wet_cls, "ChainedWet", src_prop_name, 3, 0);
+        // Exports 5 & 6: CycleA (5) <-> CycleB (6), must terminate and fall back cleanly
+        push_wrapper(wet_cls, "CycleA", src_prop_name, 6, 42);
+        push_wrapper(wet_cls, "CycleB", src_prop_name, 5, 43);
+
+        let wet = resolve_texture("PoolWet", &pkg, &data, &[]).expect("wet resolves SourceTexture");
+        assert_eq!(wet.name, "RealBase");
+        assert_eq!(wet.base().unwrap().pixels[0], 200);
+
+        let ice =
+            resolve_texture("FrostGlass", &pkg, &data, &[]).expect("ice resolves GlassTexture");
+        assert_eq!(ice.name, "RealBase");
+        assert_eq!(ice.base().unwrap().pixels[0], 200);
+
+        let chained =
+            resolve_texture("ChainedWet", &pkg, &data, &[]).expect("follows 2-hop wrapper chain");
+        assert_eq!(chained.name, "RealBase");
+        assert_eq!(chained.base().unwrap().pixels[0], 200);
+
+        let cyclic =
+            resolve_texture("CycleA", &pkg, &data, &[]).expect("cycle breaks and falls back");
+        assert_eq!(cyclic.name, "CycleA");
+        assert_eq!(cyclic.base().unwrap().pixels[0], 42);
+
+        // Package precedence: a plain `Texture` in the primary package must NOT
+        // be hijacked by a same-named `WetTexture` in an extra skin package.
+        let primary_data = p8_package("PoolWet", 111);
+        let primary_pkg = Package::parse(&primary_data).unwrap();
+        let kept = resolve_texture("PoolWet", &primary_pkg, &primary_data, &[(&pkg, &data)])
+            .expect("primary plain texture wins");
+        assert_eq!(kept.name, "PoolWet");
+        assert_eq!(kept.base().unwrap().pixels[0], 111);
+
+        // IceTexture with broken/unresolved SourceTexture falls back to GlassTexture.
+        let _missing_imp = add_class(&mut pkg, "MissingTex");
+        let missing_ref = 0x80u8 | (pkg.imports.len() as u8);
+        let off = data.len() as i64;
+        // SourceTexture -> missing import (compact negative ref), GlassTexture -> Export 1 (`RealBase`)
+        data.extend([src_prop_name, 5, missing_ref, glass_prop_name, 5, 1, 0]);
+        let mut dummy_mip = base_mip.clone();
+        dummy_mip[6] = 0;
+        data.extend_from_slice(&dummy_mip);
+        let mut exp = base_export.clone();
+        exp.class = ice_cls;
+        exp.object_name = "BrokenSrcIce".into();
+        exp.serial_offset = off;
+        exp.serial_size = data.len() as i64 - off;
+        pkg.exports.push(exp);
+        let fallback_ice = resolve_texture("BrokenSrcIce", &pkg, &data, &[])
+            .expect("ice falls back to GlassTexture when SourceTexture fails");
+        assert_eq!(fallback_ice.name, "RealBase");
+        assert_eq!(fallback_ice.base().unwrap().pixels[0], 200);
+
+        // An external ObjectRef::Import("RealBase") must NOT resolve to the
+        // local `RealBase` inside the importing package when an external package
+        // provides `RealBase` (or must fall through to GlassTexture if none).
+        let _ext_imp = add_class(&mut pkg, "RealBase");
+        let ext_imp_ref = 0x80u8 | (pkg.imports.len() as u8);
+        let off = data.len() as i64;
+        data.extend([src_prop_name, 5, ext_imp_ref, 0]);
+        let mut dummy_mip = base_mip.clone();
+        dummy_mip[6] = 77;
+        data.extend_from_slice(&dummy_mip);
+        let mut exp = base_export.clone();
+        exp.class = wet_cls;
+        exp.object_name = "ExtImportWet".into();
+        exp.serial_offset = off;
+        exp.serial_size = data.len() as i64 - off;
+        pkg.exports.push(exp);
+
+        let ext_data = p8_package("RealBase", 155);
+        let ext_pkg = Package::parse(&ext_data).unwrap();
+        let from_ext = resolve_texture("ExtImportWet", &pkg, &data, &[(&ext_pkg, &ext_data)])
+            .expect("import resolves from external package, not local");
+        assert_eq!(from_ext.base().unwrap().pixels[0], 155);
+
+        // Nested wrapper with missing source and valid stored pixels falls back
+        // to its own pixels rather than failing its parent wrapper.
+        let nested_idx = pkg.exports.len() as u8; // 1-based ref to ExtImportWet
+        let off2 = data.len() as i64;
+        data.extend([src_prop_name, 5, nested_idx, 0]);
+        let mut outer_mip = base_mip.clone();
+        outer_mip[6] = 0;
+        data.extend_from_slice(&outer_mip);
+        let mut exp2 = base_export.clone();
+        exp2.class = wet_cls;
+        exp2.object_name = "OuterToNestedMissing".into();
+        exp2.serial_offset = off2;
+        exp2.serial_size = data.len() as i64 - off2;
+        pkg.exports.push(exp2);
+        let nested_own = resolve_texture("OuterToNestedMissing", &pkg, &data, &[])
+            .expect("nested wrapper with missing import falls back to own pixels");
+        assert_eq!(nested_own.name, "ExtImportWet");
+        assert_eq!(nested_own.base().unwrap().pixels[0], 77);
     }
 }

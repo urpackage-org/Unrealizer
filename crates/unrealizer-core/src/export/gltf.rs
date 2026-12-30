@@ -22,6 +22,7 @@ use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
 use crate::ir::scale::{gltf_scale_to_m, ExportScaleMode, METERS_PER_UU_UE45};
 use crate::ir::{IrCharacter, IrLevel, IrSkeletalMesh, IrSkeleton, IrTexture};
 
+const NEAREST: u32 = 9728;
 const LINEAR: u32 = 9729;
 const LINEAR_MIPMAP_LINEAR: u32 = 9987;
 const REPEAT: u32 = 10497;
@@ -1734,6 +1735,8 @@ impl Document {
                 self.textures.push(GltfTexture { sampler, source });
             }
         }
+        let mut nearest_sampler: Option<u32> = None;
+        let mut nearest_textures: HashMap<u32, u32> = HashMap::new();
         for (i, material) in slot_materials.iter().enumerate() {
             let name = material
                 .as_ref()
@@ -1748,6 +1751,7 @@ impl Document {
                 double_sided,
                 emissive_color,
                 unlit,
+                no_smooth,
                 has_emissive_map,
             ) = match material {
                 Some(m) => {
@@ -1765,6 +1769,7 @@ impl Document {
                             hdr_channel(m.emissive_color[2], 0.0),
                         ],
                         m.unlit,
+                        m.no_smooth,
                         m.emissive_map.is_some(),
                     )
                 }
@@ -1778,14 +1783,42 @@ impl Document {
                     [0.0, 0.0, 0.0],
                     false,
                     false,
+                    false,
                 ),
             };
 
-            let [base_color_texture, normal_texture, glow_texture] = images.indices[i].map(|idx| {
-                idx.map(|j| GltfTextureRef {
-                    index: first_texture + j,
-                })
-            });
+            let [mut base_color_texture, mut normal_texture, mut glow_texture] = images.indices[i]
+                .map(|idx| {
+                    idx.map(|j| GltfTextureRef {
+                        index: first_texture + j,
+                    })
+                });
+            if no_smooth {
+                let mut use_nearest = |slot_tex: &mut Option<GltfTextureRef>| {
+                    if let Some(tex_ref) = slot_tex.as_mut() {
+                        let source = self.textures[tex_ref.index as usize].source;
+                        let sampler = *nearest_sampler.get_or_insert_with(|| {
+                            let s = self.samplers.len() as u32;
+                            self.samplers.push(GltfSampler {
+                                mag_filter: NEAREST,
+                                min_filter: LINEAR_MIPMAP_LINEAR,
+                                wrap_s: REPEAT,
+                                wrap_t: REPEAT,
+                            });
+                            s
+                        });
+                        let nearest_idx = *nearest_textures.entry(source).or_insert_with(|| {
+                            let idx = self.textures.len() as u32;
+                            self.textures.push(GltfTexture { sampler, source });
+                            idx
+                        });
+                        tex_ref.index = nearest_idx;
+                    }
+                };
+                use_nearest(&mut base_color_texture);
+                use_nearest(&mut glow_texture);
+                use_nearest(&mut normal_texture);
+            }
             let (emissive_texture, emissive_factor) = if unlit {
                 let tex = base_color_texture
                     .as_ref()
@@ -3254,5 +3287,46 @@ mod tests {
                 "bone {i} IBM * bind_pos = ({ox}, {oy}, {oz})"
             );
         }
+    }
+
+    #[test]
+    fn no_smooth_material_uses_nearest_sampler_without_affecting_linear_peer() {
+        let mut closure = two_slot_closure();
+        let tex = one_pixel_texture("SharedSkin");
+        let glow = one_pixel_texture("CrispGlow");
+        let smooth_mat = IrMaterial::new("Smooth");
+        let mut crisp_mat = IrMaterial::new("Crisp");
+        crisp_mat.no_smooth = true;
+        crisp_mat.emissive_map = Some("CrispGlow".into());
+        closure.materials = vec![Some(smooth_mat), Some(crisp_mat)];
+        closure.textures = vec![Some(tex.clone()), Some(tex)];
+        closure.emissive_textures = vec![None, Some(glow)];
+
+        let out = export_closure(&closure, "sampler.bin", "textures").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out.json).unwrap();
+        let samplers = json["samplers"].as_array().unwrap();
+        let textures = json["textures"].as_array().unwrap();
+        let mats = json["materials"].as_array().unwrap();
+
+        let smooth_tex = mats[0]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            .as_u64()
+            .unwrap() as usize;
+        let crisp_tex = mats[1]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            .as_u64()
+            .unwrap() as usize;
+        let crisp_glow = mats[1]["emissiveTexture"]["index"].as_u64().unwrap() as usize;
+        assert_ne!(smooth_tex, crisp_tex);
+        assert_eq!(
+            textures[smooth_tex]["source"],
+            textures[crisp_tex]["source"]
+        );
+
+        let smooth_sampler = textures[smooth_tex]["sampler"].as_u64().unwrap() as usize;
+        let crisp_sampler = textures[crisp_tex]["sampler"].as_u64().unwrap() as usize;
+        let glow_sampler = textures[crisp_glow]["sampler"].as_u64().unwrap() as usize;
+        assert_eq!(samplers[smooth_sampler]["magFilter"].as_u64(), Some(9729));
+        assert_eq!(samplers[crisp_sampler]["magFilter"].as_u64(), Some(9728));
+        assert_eq!(samplers[crisp_sampler]["minFilter"].as_u64(), Some(9987));
+        assert_eq!(glow_sampler, crisp_sampler);
     }
 }

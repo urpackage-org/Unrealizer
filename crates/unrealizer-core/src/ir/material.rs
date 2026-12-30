@@ -94,6 +94,10 @@ pub struct IrMaterial {
     #[serde(default)]
     pub unlit: bool,
 
+    /// Disable bilinear magnification filtering (`PF_NoSmooth` in UE1/UE2).
+    #[serde(default)]
+    pub no_smooth: bool,
+
     /// Source asset name / object name this material was derived from.
     pub source_name: String,
 
@@ -125,6 +129,7 @@ impl IrMaterial {
             two_sided: false,
             alpha_cutoff: default_alpha_cutoff(),
             unlit: false,
+            no_smooth: false,
             source_name: String::new(),
             fidelity_note: None,
         }
@@ -195,11 +200,15 @@ impl MaterialTextureRole {
     }
 }
 
-/// UE1/UE2 `EPolyFlags` bits used to pick a PBR blend mode.
+/// UE1/UE2 `EPolyFlags` bits used to pick a PBR blend mode and surface hints.
 pub const PF_MASKED: u32 = 0x0000_0002;
 pub const PF_TRANSLUCENT: u32 = 0x0000_0004;
+/// Spherical/chrome environment mapping (`PF_Environment`).
+pub const PF_ENVIRONMENT: u32 = 0x0000_0010;
 pub const PF_MODULATED: u32 = 0x0000_0040;
 pub const PF_TWO_SIDED: u32 = 0x0000_0100;
+/// Disable bilinear magnification filtering (`PF_NoSmooth`).
+pub const PF_NO_SMOOTH: u32 = 0x0000_0800;
 /// UT2003+ alphablend (replaces the older `PF_DirtyShadows` bit).
 pub const PF_ALPHA_BLEND: u32 = 0x0002_0000;
 pub const PF_UNLIT: u32 = 0x0040_0000;
@@ -315,8 +324,15 @@ pub fn translate_legacy_to_pbr(
 
     material.two_sided = two_sided || flags & PF_TWO_SIDED != 0 || tex_two_sided;
     material.unlit = flags & PF_UNLIT != 0;
-    material.note("roughness defaulted to 0.8");
-    material.note("metallic defaulted to 0.0");
+    material.no_smooth = flags & PF_NO_SMOOTH != 0;
+    if flags & PF_ENVIRONMENT != 0 {
+        material.metallic = 0.85;
+        material.roughness = 0.2;
+        material.note("environment-mapped (PF_Environment): chrome metallic/roughness defaults");
+    } else {
+        material.note("roughness defaulted to 0.8");
+        material.note("metallic defaulted to 0.0");
+    }
 
     material
 }
@@ -459,5 +475,32 @@ mod tests {
         let gloss = make_rgba_tex(&[[10, 20, 30, 0]; 4], false);
         let m_gloss = translate_legacy_to_pbr("S", Some(gloss), None, None, 0, false);
         assert_eq!(m_gloss.blend_mode, BlendMode::Opaque);
+    }
+
+    #[test]
+    fn translate_legacy_to_pbr_maps_environment_and_no_smooth_flags() {
+        let env = translate_legacy_to_pbr("Chrome", None, None, None, PF_ENVIRONMENT, false);
+        assert!((env.metallic - 0.85).abs() < 1e-6);
+        assert!((env.roughness - 0.2).abs() < 1e-6);
+        assert!(!env.no_smooth);
+        assert!(env
+            .fidelity_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("PF_Environment"));
+
+        let crisp = translate_legacy_to_pbr(
+            "PixelArt",
+            None,
+            None,
+            None,
+            PF_TRANSLUCENT | PF_UNLIT | PF_NO_SMOOTH | PF_ENVIRONMENT,
+            false,
+        );
+        assert_eq!(crisp.blend_mode, BlendMode::Translucent);
+        assert!(crisp.unlit);
+        assert!(crisp.no_smooth);
+        assert!((crisp.metallic - 0.85).abs() < 1e-6);
+        assert!((crisp.roughness - 0.2).abs() < 1e-6);
     }
 }

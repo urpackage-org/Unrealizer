@@ -759,6 +759,9 @@ fn finish_ue3_material(
     normal: Option<IrTexture>,
     opacity: Option<Ue3TextureBinding>,
 ) -> ResolvedUe3Material {
+    let uses_emissive_as_base = emissive
+        .as_ref()
+        .is_some_and(|glow| diffuse.as_ref().is_none_or(|base| base.id == glow.id));
     let (base, glow_source) = match diffuse {
         Some(diffuse) => {
             let glow = emissive
@@ -807,8 +810,10 @@ fn finish_ue3_material(
     if let Some(tint) = merged.base_color_tint {
         mat.base_color_tint = tint;
     }
-    if merged.unlit && diffuse.is_some() {
-        mat.emissive_color = [1.0; 4];
+    if merged.unlit && uses_emissive_as_base && diffuse.is_some() {
+        if let Some(tint) = merged.emissive_color {
+            mat.base_color_tint[..3].copy_from_slice(&tint);
+        }
     }
 
     let emissive = glow_source.and_then(|e| e.ue3_glow(merged.emissive_color.is_some()));
@@ -3326,6 +3331,7 @@ mod tests {
         let shared = resolve(Some("lights"));
         assert!(shared.emissive.is_none());
         assert!(shared.material.emissive_map.is_none());
+        assert_eq!(shared.material.base_color_tint, [2.0, 0.5, 0.25, 1.0]);
         assert_eq!(
             &shared.diffuse.unwrap().base().unwrap().pixels[..4],
             &[20, 30, 40, 255]
@@ -3334,6 +3340,7 @@ mod tests {
         let fallback = resolve(None);
         assert!(fallback.emissive.is_none());
         assert!(fallback.material.emissive_map.is_none());
+        assert_eq!(fallback.material.base_color_tint, [2.0, 0.5, 0.25, 1.0]);
         assert_eq!(
             &fallback.diffuse.unwrap().base().unwrap().pixels[..4],
             &[120, 30, 40, 255]

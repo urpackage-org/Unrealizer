@@ -215,13 +215,22 @@ pub fn inspect_psa(data: &[u8]) -> Result<PsaSummary> {
 
 /// Read an ActorX `.psk` skeletal mesh into [`IrSkeletalMesh`].
 pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
-    read_psk_with_material_names(name, data).map(|(mesh, _)| mesh)
+    read_psk_mesh(name, data, false).map(|(mesh, _)| mesh)
 }
 
 /// Read an ActorX mesh and its material names in IR material table order.
+/// Reject non-UTF-8 names and unsupported material record sizes on rewrite.
 pub fn read_psk_with_material_names(
     name: &str,
     data: &[u8],
+) -> Result<(IrSkeletalMesh, Vec<String>)> {
+    read_psk_mesh(name, data, true)
+}
+
+fn read_psk_mesh(
+    name: &str,
+    data: &[u8],
+    strict_materials: bool,
 ) -> Result<(IrSkeletalMesh, Vec<String>)> {
     let chunks = read_chunks(data)?;
     if chunks.first().map(|c| c.id.as_str()) != Some("ACTRHEAD") {
@@ -296,9 +305,14 @@ pub fn read_psk_with_material_names(
     let matt = find_chunk(&chunks, "MATT0000");
     let mut matt_records = Vec::new();
     if let Some(matt) = matt.filter(|matt| matt.elem_size >= 88) {
-        for rec in matt.data.chunks_exact(matt.elem_size) {
+        for (slot, rec) in matt.data.chunks_exact(matt.elem_size).enumerate() {
             let mut r = BinaryReader::new(rec);
             let name = r.read_bytes(64)?;
+            if strict_materials && std::str::from_utf8(fixed_name_bytes(name)).is_err() {
+                return Err(ParseError::Unsupported(format!(
+                    "MATT0000 material slot {slot} has a non-UTF-8 name that cannot be preserved"
+                )));
+            }
             let texture_index = r.read_i32()?;
             let poly_flags = r.read_u32()?;
             matt_records.push((name, texture_index, poly_flags));
@@ -367,7 +381,9 @@ pub fn read_psk_with_material_names(
     // Legacy 2000-era ActorX PSKs (e.g. Epic's PS2 UT99 drop) write `0` on
     // every face and store the real material index on each wedge.
     let use_wedge_mats = !any_nonzero_face_mat && wedges.iter().any(|w| w.mat_index != 0);
-    if let Some(matt) = matt.filter(|matt| matt.elem_size < 88 && !use_wedge_mats) {
+    if let Some(matt) = matt.filter(|matt| {
+        matt.elem_size < 88 && (!use_wedge_mats || (strict_materials && matt.elem_count != 0))
+    }) {
         return Err(ParseError::InvalidData {
             offset: 0,
             message: format!("MATT0000 element size {} < 88", matt.elem_size),
@@ -547,6 +563,11 @@ pub fn read_psk_with_material_names(
         });
     }
 
+    mesh.actorx_vertex_layout = mesh
+        .vertices
+        .iter()
+        .map(IrVertex::actorx_wedge_key)
+        .collect();
     // PSK stores no normals.
     mesh.ensure_smooth_normals();
 
@@ -1032,6 +1053,49 @@ mod tests {
             let mat = &mesh.materials[section.material_index as usize];
             assert_eq!((mat.skin_index, mat.poly_flags), (0, flags));
             assert_eq!(section.index_count, 3);
+        }
+    }
+
+    #[test]
+    fn legacy_materials_that_would_lose_data_are_rejected_only_on_rewrite() {
+        for (stride, name_bytes, expected_error) in [
+            (88, [0xe9, 0xe8], Some("slot 0 has a non-UTF-8 name")),
+            (72, *b"AB", Some("MATT0000 element size 72 < 88")),
+            (88, [0, 0], None),
+        ] {
+            let mut psk = Vec::new();
+            push_chunk(&mut psk, "ACTRHEAD", 0, &[]);
+            push_chunk(&mut psk, "PNTS0000", 12, &[0; 36]);
+            let mut wedges = [0; 48];
+            for (i, wedge) in wedges.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                wedge[0] = i as u8;
+                wedge[12] = 1;
+            }
+            push_chunk(&mut psk, "VTXW0000", 16, &wedges);
+            push_chunk(
+                &mut psk,
+                "FACE0000",
+                12,
+                &[0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+            );
+            let mut materials = vec![0; stride * 2];
+            for (slot, byte) in name_bytes.into_iter().enumerate() {
+                let record = &mut materials[slot * stride..][..stride];
+                record[..4].copy_from_slice(&[b'C', b'a', b'f', byte]);
+                record[4] = 0;
+                record[5] = 0xe9; // Bytes after the first NUL are padding.
+                record[64..68].copy_from_slice(&(slot as i32).to_le_bytes());
+            }
+            push_chunk(&mut psk, "MATT0000", stride, &materials);
+
+            assert_eq!(read_psk("Legacy", &psk).unwrap().indices.len(), 3);
+            let result = read_psk_with_material_names("Legacy", &psk);
+            if let Some(expected_error) = expected_error {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(expected_error), "{err}");
+            } else {
+                assert_eq!(result.unwrap().1, ["Caf", "Caf"]);
+            }
         }
     }
 

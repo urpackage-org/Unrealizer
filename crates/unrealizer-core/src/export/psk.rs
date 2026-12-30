@@ -294,15 +294,29 @@ fn export_mesh(
         faces.len(),
     );
     let original_faces = &mesh.actorx_faces;
+    let vertices_match = |tri: &[u32; 3]| {
+        // A caller may supply newly authored masks without an imported layout.
+        mesh.actorx_vertex_layout.is_empty()
+            || tri.iter().all(|&index| {
+                let index = index as usize;
+                mesh.actorx_vertex_layout
+                    .get(index)
+                    .zip(mesh.vertices.get(index))
+                    .is_some_and(|(original, current)| *original == current.actorx_wedge_key())
+            })
+    };
     let keep_smoothing_groups = original_faces.len() == triangles.len()
         && original_faces
             .iter()
             .zip(triangles)
-            .all(|((original, _), tri)| original == tri);
+            .all(|((original, _), tri)| original == tri && vertices_match(tri));
     let mut smoothing_by_triangle = HashMap::new();
     if !keep_smoothing_groups {
         // Duplicate triangles with conflicting masks cannot be matched by their indices.
         for &(tri, mask) in original_faces {
+            if !vertices_match(&tri) {
+                continue;
+            }
             smoothing_by_triangle
                 .entry(triangle_key(tri))
                 .and_modify(|saved| {
@@ -522,6 +536,37 @@ pub(crate) mod tests {
 
         mesh.indices = vec![1, 2, 0, 0, 4, 3];
         assert_eq!(read_smoothing_masks(&mesh), [2, 1]);
+    }
+
+    #[test]
+    fn smoothing_masks_do_not_follow_reused_indices_after_compaction() {
+        let mut original = IrSkeletalMesh::new("Compacted");
+        original.skeleton.add_bone(IrBone::new("root", -1));
+        for x in [0.0, 3.0, 6.0] {
+            for (position, uv) in [
+                ([x, 0.0, 0.0], [0.0, 0.0]),
+                ([x + 1.0, 0.0, 0.0], [1.0, 0.0]),
+                ([x, 1.0, 0.0], [0.0, 1.0]),
+            ] {
+                original.add_vertex(IrVertex::new(position, uv));
+            }
+        }
+        original.indices.extend(0..9);
+        original.actorx_faces = vec![([0, 1, 2], 2), ([3, 4, 5], 4), ([6, 7, 8], 8)];
+        let bytes = export_psk(&original, &[]).unwrap();
+        let mut imported = crate::assets::psk::read_psk("Compacted", &bytes).unwrap();
+        imported.vertices[0]
+            .influences
+            .push(crate::ir::mesh::IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+        assert_eq!(read_smoothing_masks(&imported), [2, 4, 8]);
+
+        imported.vertices.drain(3..6);
+        imported.indices.truncate(6);
+        imported.sections[0].index_count = 6;
+        assert_eq!(read_smoothing_masks(&imported), [2, 1]);
     }
 
     #[test]

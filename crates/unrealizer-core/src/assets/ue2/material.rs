@@ -711,7 +711,6 @@ fn eval_shader(
             // Self-illuminated only: the glow texture is the surface.
             diffuse = si.diffuse.clone();
             res.material.unlit = true;
-            res.material.emissive_color = [1.0; 4];
             summary += &format!(" SelfIllumination=[{}] (unlit)", si.summary);
         }
     } else if let Some(glow) = si.as_ref().and_then(tinted_diffuse) {
@@ -2101,7 +2100,7 @@ mod tests {
         let s = b.mat("Shader", "S", &p);
         let res = run(b, s, 0).unwrap();
         assert!(res.material.unlit);
-        assert_eq!(res.material.emissive_color, [1.0; 4]);
+        assert_eq!(res.material.emissive_color, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(px0(&res.diffuse), [9, 8, 7, 255]);
 
         // Diffuse + glow + mask: emissive populated and masked.

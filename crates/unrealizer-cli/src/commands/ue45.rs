@@ -1087,6 +1087,25 @@ mod tests {
     }
 
     struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn reserve(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("unrealizer-{label}-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("cannot reserve test folder: {err}"),
+                }
+            }
+        }
+    }
+
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1097,10 +1116,7 @@ mod tests {
     fn textured_mesh_gltf_writes_each_resolved_texture_to_its_bound_uri() {
         use unrealizer_core::ir::{IrBone, IrInfluence, IrMeshSection, IrTextureMip, IrVertex};
 
-        let dir =
-            std::env::temp_dir().join(format!("unrealizer-mesh-slot-png-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let _guard = TempDirGuard(dir.clone());
+        let dir = TempDirGuard::reserve("mesh-slot-png");
         let texture = |red| {
             let mut tex = IrTexture::new("Shared Map");
             tex.push_mip(IrTextureMip::new(1, 1, vec![red, 0, 0, 255]).unwrap())
@@ -1111,7 +1127,7 @@ mod tests {
         let normal = texture(20);
         let emissive = texture(30);
         for (skinned, unlit) in [(false, false), (false, true), (true, false), (true, true)] {
-            let output = dir.join(format!("skin-{skinned}-unlit-{unlit}"));
+            let output = dir.0.join(format!("skin-{skinned}-unlit-{unlit}"));
             let mut mesh = IrSkeletalMesh::new("Sign");
             mesh.vertices = vec![
                 IrVertex::new([0., 0., 0.], [0., 0.]),
@@ -1161,10 +1177,26 @@ mod tests {
             assert_eq!(json["skins"].as_array().is_some(), skinned);
             assert_eq!(json["meshes"][0]["primitives"][0]["material"], 0);
             let material = &json["materials"][0];
-            assert_eq!(
-                material["emissiveFactor"],
-                serde_json::json!([1.0, 0.5, 0.25]),
-            );
+            let original_glow = if unlit {
+                let source = &material["extras"]["unrealizerUnlit"];
+                assert_eq!(source["glowRgb"], serde_json::json!([1.0, 0.5, 0.25]));
+                let index = material["emissiveTexture"]["index"].as_u64().unwrap() as usize;
+                let image = json["textures"][index]["source"].as_u64().unwrap() as usize;
+                let view = json["images"][image]["bufferView"].as_u64().unwrap() as usize;
+                let view = &json["bufferViews"][view];
+                let offset = view["byteOffset"].as_u64().unwrap() as usize;
+                let len = view["byteLength"].as_u64().unwrap() as usize;
+                let bin = std::fs::read(output.join("sign.bin")).unwrap();
+                assert_eq!(&bin[offset..offset + len], &doc.bin[offset..offset + len]);
+                assert_eq!(json["images"][image]["mimeType"], "image/png");
+                serde_json::json!({"index": source["glowTexture"]})
+            } else {
+                assert_eq!(
+                    material["emissiveFactor"],
+                    serde_json::json!([1.0, 0.5, 0.25])
+                );
+                material["emissiveTexture"].clone()
+            };
             let texture_uri = |binding: &serde_json::Value| {
                 let index = binding["index"].as_u64().unwrap() as usize;
                 let source = json["textures"][index]["source"].as_u64().unwrap() as usize;
@@ -1176,7 +1208,7 @@ mod tests {
                     &diffuse,
                 ),
                 (&material["normalTexture"], &normal),
-                (&material["emissiveTexture"], &emissive),
+                (&original_glow, &emissive),
             ] {
                 let uri = texture_uri(binding);
                 assert_eq!(
@@ -1186,7 +1218,7 @@ mod tests {
                 );
             }
 
-            let protected = output.join(texture_uri(&material["emissiveTexture"]));
+            let protected = output.join(texture_uri(&original_glow));
             std::fs::write(&protected, b"previous export").unwrap();
             let blocked = output.join("blocked.gltf");
             std::fs::write(&blocked, b"previous document").unwrap();

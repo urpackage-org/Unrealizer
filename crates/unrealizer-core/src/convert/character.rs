@@ -376,8 +376,10 @@ fn apply_ue3_local_material(
     material.opacity_mask = info.blend_mode == crate::ir::material::BlendMode::Masked;
     material.alpha_cutoff = info.alpha_cutoff;
     material.unlit = info.unlit;
-    if info.unlit && has_base_image {
-        material.emissive_color = [1.0; 4];
+    if info.unlit && has_base_image && info.emissive_ref.is_some_and(|r| Some(r) == diffuse_ref) {
+        if let Some(tint) = info.emissive_color {
+            material.base_color_tint[..3].copy_from_slice(&tint);
+        }
     }
 
     let glow = info
@@ -2982,7 +2984,8 @@ mod tests {
             });
             assert!(glow.is_none());
             assert!(material.emissive_map.is_none());
-            assert_eq!(material.emissive_color, [1.0; 4]);
+            assert_eq!(material.base_color_tint, [2.0, 0.5, 0.25, 1.0]);
+            assert_eq!(material.emissive_color, [0.0, 0.0, 0.0, 1.0]);
         }
     }
 

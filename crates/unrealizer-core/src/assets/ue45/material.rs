@@ -473,7 +473,10 @@ fn append_resolved_slot<F>(
             && diff_tex
                 .as_ref()
                 .is_some_and(|base| base.name.eq_ignore_ascii_case(&t.name));
-        let default_white = diff_tex.is_none() && ir_mat.base_color_tint[..3] == [1.0; 3];
+        let default_white = resolved.diffuse_package.is_none()
+            && resolved.diffuse_object.is_none()
+            && resolved.material.base_color_map.is_none()
+            && ir_mat.base_color_tint[..3] == [1.0; 3];
         if ir_mat.unlit
             && ir_mat.blend_mode != BlendMode::Modulate
             && (same_source || default_white)
@@ -1493,6 +1496,7 @@ mod tests {
             (Some("/Game/SIGN"), "PANEL", true, Masked, true),
             (None, "Panel", true, Masked, true),
             (Some("/Game/Other"), "Panel", true, Masked, false),
+            (Some("/Game/Missing"), "Panel", true, Masked, false),
             (Some("/Game/Sign"), "Other", true, Masked, false),
             (Some("/Game/Sign"), "Panel", false, Masked, false),
             (Some("/Game/Sign"), "Panel", true, Modulate, false),
@@ -1502,7 +1506,7 @@ mod tests {
             material.blend_mode = blend;
             material.base_color_tint[3] = 0.75;
             material.emissive_color = [0.5, 2.0, 0.25, 1.0];
-            if let Some(p) = pkg {
+            if let Some(p) = pkg.filter(|&p| p != "/Game/Missing") {
                 let mut diffuse = image.clone();
                 diffuse.name = obj.into();
                 cache.diffuse_textures.insert(
@@ -1526,13 +1530,21 @@ mod tests {
             append_resolved_slot(
                 &resolved,
                 &mut cache,
-                &mut |_| panic!("cache miss"),
+                &mut |path| {
+                    assert!(path.eq_ignore_ascii_case("/Game/Missing"));
+                    Err(ParseError::MissingExport { name: path.into() })
+                },
                 &mut out,
             );
             let mat = &out.materials[0];
-            let base = out.diffuse_textures[0].as_ref().unwrap();
-            assert_eq!(mat.base_color_map.as_deref(), Some(base.name.as_str()));
-            assert_eq!(base.base().unwrap().pixels, [64, 32, 16, 100]);
+            if pkg == Some("/Game/Missing") {
+                assert!(out.diffuse_textures[0].is_none());
+                assert!(mat.base_color_map.is_none());
+            } else {
+                let base = out.diffuse_textures[0].as_ref().unwrap();
+                assert_eq!(mat.base_color_map.as_deref(), Some(base.name.as_str()));
+                assert_eq!(base.base().unwrap().pixels, [64, 32, 16, 100]);
+            }
             if single_image {
                 // Both inspection mode and an export with just the base image
                 // must still show the sign. The alpha cutoff uses the same texel.

@@ -695,21 +695,34 @@ fn build_sequence(
         1.0
     };
 
+    let has_keys = |track: &RawAnalogTrack| !track.key_quat.is_empty() || !track.key_pos.is_empty();
     let active = ref_bones
         .iter()
         .zip(&motion.anim_tracks)
         .enumerate()
-        .filter(|(_, (_, track))| !track.key_quat.is_empty() || !track.key_pos.is_empty());
+        .filter(|(_, (_, track))| has_keys(track));
+    let same_position = |i: usize, name: &str| {
+        skeleton
+            .bones
+            .get(i)
+            .is_some_and(|bone| bone.name.eq_ignore_ascii_case(name))
+    };
     // Reserve positional matches first, including ones later in the track list.
-    // An empty track must not displace a real track on a shorter target rig.
-    let mut used: HashSet<usize> = active
-        .clone()
-        .filter_map(|(i, (bone, _))| {
-            skeleton
-                .bones
-                .get(i)
-                .filter(|b| b.name.eq_ignore_ascii_case(&bone.name))
-                .map(|_| i)
+    // Inactive duplicates can reserve a slot when the target has room for the whole group.
+    let mut used: HashSet<usize> = ref_bones
+        .iter()
+        .enumerate()
+        .filter_map(|(i, bone)| {
+            if !same_position(i, &bone.name) {
+                return None;
+            }
+            let reserve = motion.anim_tracks.get(i).is_some_and(has_keys)
+                || bones_by_name
+                    .get(&bone.name.to_ascii_lowercase())
+                    .is_some_and(|group| {
+                        group.source_count > 1 && group.targets.len() == group.source_count
+                    });
+            reserve.then_some(i)
         })
         .collect();
     for (j, (ref_bone, track)) in active {
@@ -724,11 +737,7 @@ fn build_sequence(
         if group.targets.len() > group.source_count {
             return Err(ambiguous());
         }
-        let bone = if skeleton
-            .bones
-            .get(j)
-            .is_some_and(|b| b.name.eq_ignore_ascii_case(name))
-        {
+        let bone = if same_position(j, name) {
             j
         } else {
             let mut available = group
@@ -921,6 +930,13 @@ mod tests {
                 .to_string()
                 .contains("ambiguous UE2 bone mapping for `Spine`"));
         }
+        let first_spine = std::mem::replace(&mut motion.anim_tracks[1], empty_track());
+        assert_eq!(
+            bones(build(&["Root", "Spine", "Extra", "spine"], &motion).unwrap()),
+            [0, 3]
+        );
+        assert_eq!(bones(build(&["Root", "Spine"], &motion).unwrap()), [0, 1]);
+        motion.anim_tracks[1] = first_spine;
         motion.anim_tracks[2] = empty_track();
         assert_eq!(
             bones(build(&["Extra", "Root", "spine"], &motion).unwrap()),

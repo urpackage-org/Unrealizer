@@ -750,14 +750,19 @@ mod tests {
         assert_eq!(mats[0]["alphaMode"], "MASK");
         assert!((mats[0]["alphaCutoff"].as_f64().unwrap() - 0.4).abs() < 1e-6);
         assert_eq!(
-            mats[1]["emissiveFactor"],
+            mats[1]["extras"]["unrealizerUnlit"]["glowRgb"],
             serde_json::json!([0.2, 0.8, 1.0])
         );
 
-        for img in json["images"].as_array().unwrap() {
+        let images = json["images"].as_array().unwrap();
+        assert_eq!(images.len(), 4);
+        for img in &images[..3] {
             let uri = img["uri"].as_str().unwrap();
             assert!(dir.0.join(uri).is_file(), "missing texture {uri}");
         }
+        assert_eq!(images[3]["mimeType"], "image/png");
+        assert!(images[3]["bufferView"].is_number());
+        assert_eq!(mats[1]["emissiveTexture"]["index"], 3);
 
         let LoadedAsset::Mesh(reloaded) =
             loaders::load_asset(&summary.gltf_path, None).expect("reload exported glTF")
@@ -772,6 +777,8 @@ mod tests {
         assert_eq!(surface.roughness, 0.5);
         assert_eq!(surface.metallic, 0.75);
         assert_eq!(surface.metal_rough_map.as_ref().unwrap().pixels, packed);
+        assert!(reloaded.materials[1].unlit);
+        assert_eq!(reloaded.materials[1].surface.emissive, [0.2, 0.8, 1.0]);
         assert_eq!(
             reloaded.materials[1]
                 .surface

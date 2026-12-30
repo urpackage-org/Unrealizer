@@ -46,8 +46,9 @@ can also remove influences.
   the face width. Round trips at 65,535 and 65,536 wedges used `FACE0000`.
   At 65,537 they used `FACE3200`. The Tilt mesh kept its four points, six
   wedges, two slots and smoothing masks 1 and 2. After edits, masks
-  follow matching triangle indices. New triangles and ambiguous matches
-  with conflicting masks default to 1. Rotating indices without reversing
+  follow matching triangle indices whose positions and UVs still match
+  the imported wedges. Compacted vertices that reuse another face's indices,
+  new triangles and conflicting matches default to 1. Rotating indices without reversing
   the winding preserves the match.
 - Legacy files can leave every face material at zero. Their wedges index
   the material table, whose texture IDs are signed 32-bit values. In a
@@ -56,13 +57,16 @@ can also remove influences.
   texture keep their distinct names and flags. Missing names can still
   fall back to `material_1` when the mesh has no material table. If texture
   remapping would need slot 256, the transfer keeps the original table.
+  A target with non-UTF-8 material names or short material records can
+  still open for preview, but rewriting it would lose data and fails.
   Merging duplicate bone weights before the eight-influence import limit
   saved a secondary weight of 0.08.
 - Same-index bone names can repeat. A shifted, ambiguous match used to
   combine two tracks and duplicate every timestamp. The reader now reports
   the ambiguity. PSA checks duplicate groups against the target positions
-  and parents. For UE2 animation tracks, reserving active positional matches
-  first can leave a unique target for a shifted track. The animation writers
+  and parents. For UE2 animation tracks, an empty duplicate keeps its
+  matching position when the two rigs have the same number of copies.
+  Active tracks take priority on a shorter rig. The animation writers
   reject distinct names that collide after
   encoding, truncation or case folding.
 - UC2 ports now keep the source directory for external animation data and
@@ -91,20 +95,33 @@ can also remove influences.
   document, buffer and texture files before replacing existing files.
   A blocked buffer path used to leave a new document beside an old
   buffer. The same UE4 sample now leaves the original document intact.
-  Tests also cover a failed replacement halfway through a batch. The
-  writer checks for changes before replacement and rollback. If it cannot
-  restore an original safely, it reports the backup path. Each replacement
-  uses a rename. There is no crash recovery across the batch, and an outside
-  writer can race the final rename. A retry succeeded with permission changes
-  disabled when the staged file already had the right permissions.
-  These paths need readable existing files and writable parent directories.
+  Before installing a batch, the writer syncs a recovery log under
+  `unrealizer/exports` in the user's state directory. It uses
+  `LOCALAPPDATA` on Windows and `XDG_STATE_HOME` or `~/.local/state`
+  on Linux. The next staged export that touches a file from an interrupted
+  batch restores the earlier files or finishes cleanup after a commit.
+  In a child process test, stopping after the buffer replacement restored
+  the old document and buffer on retry. Stopping after commit kept both
+  new files. A reader can still see a mixed batch during replacement.
+- For existing files, the writer checks the file that the operating
+  system actually displaced. A test replaced the document after the
+  last check. The writer restored the other program's save and rolled
+  back the buffer. If it cannot restore a backup safely, it reports
+  where it kept it. These paths need readable files, writable parent
+  and state directories and filesystem support for atomic replacement.
+  Power loss and writes through handles that remain open past backup
+  cleanup are **in testing**.
   For UE4/5 glTF, give
   `--report` a regular file path. Pipes, devices such as `/dev/null`
   and dangling links cannot participate in rollback.
 - A UE4/5 unlit sign can use the same image for its base and glow, or
   provide only a glow image. With a default white base, the viewer used
   to add the light twice or wash out the sign. Both cases now use one
-  image. Separate images stay separate. If the glow mask is missing,
+  image. For distinct base and glow maps on unlit surfaces, glTF now
+  embeds their combined light in the buffer and keeps the source maps.
+  The viewer restores the original maps and tints on import. The base
+  supplies alpha. The combined PNG uses 8-bit channels and at most
+  4,096 pixels per side. If the glow mask is missing,
   glTF uses the unlit base image and tint, even after a failed decode
   clears the mask name. In single-image unlit exports, the base texture
   supplies alpha and the emissive texture supplies visible colour. Both
@@ -127,7 +144,7 @@ can also remove influences.
 ### Verification limits
 
 The five-engine precision pilot passed on one character per generation.
-Cargo ran 2,264 tests successfully with zero failures and eight ignored.
+Cargo ran 2,280 tests successfully with zero failures and eight ignored.
 Optional sample tests can return early when files are missing. Formatting,
 the locked all-target build and Clippy with warnings denied passed.
 Seven targeted Windows viewer checks passed. The native file and folder

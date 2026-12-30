@@ -8,10 +8,10 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::hash::Hasher;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use crate::diagnose::is_package_path;
 
@@ -109,6 +109,11 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File)> {
     }
 }
 
+mod journal;
+mod replace;
+
+use serde::{Deserialize, Serialize};
+
 /// Stages related output files before replacing any of their destinations.
 /// Dropping an uncommitted batch removes its staged files.
 #[derive(Debug, Default)]
@@ -117,13 +122,17 @@ pub struct StagedFiles {
     outputs: OutputGuard,
 }
 
-#[derive(Debug)]
+/// Keep the old and new files on the destination volume. The journal records
+/// their identities before the first install. Nothing in an asset directory
+/// is treated as a journal.
+#[derive(Debug, Serialize, Deserialize)]
 struct StagedFile {
+    #[serde(with = "native_path")]
     target: PathBuf,
+    #[serde(with = "native_path")]
+    dir: PathBuf,
     original: Option<FileState>,
-    temporary: Option<PathBuf>,
-    installed: Option<FileState>,
-    backup: Option<PathBuf>,
+    staged: FileState,
 }
 
 impl StagedFiles {
@@ -147,214 +156,438 @@ impl StagedFiles {
             }
             Err(e) => return Err(e),
         };
+        // Recovery must precede the snapshot, even when this is the first
+        // export after restarting the application.
+        journal::Registry::open()?.recover(&[&target])?;
         writable_file(&target)?;
         let original = FileState::read(&target)?;
-        let (temporary, mut file) = create_temp(target.parent().unwrap())?;
-        let entry = StagedFile {
-            target,
-            original,
-            temporary: Some(temporary),
-            installed: None,
-            backup: None,
-        };
+        let dir = private_dir(
+            target
+                .parent()
+                .ok_or_else(|| refuse("missing output parent".into()))?,
+        )?;
+        let temporary = scratch(&target, &dir, "incoming");
         let written = (|| {
-            if let Some(original) = &entry.original {
-                set_permissions_if_different(&file, &original.permissions)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            if original.is_some() {
+                set_permissions_if_different(&file, &fs::metadata(&target)?.permissions())?;
             }
             file.write_all(bytes)?;
-            file.sync_all()
+            file.sync_all()?;
+            // Windows finalizes the last-write time when the writer closes.
+            let id = open_file_id(&file, &temporary)
+                .ok_or_else(|| Error::other("cannot identify staged output"))?;
+            drop(file);
+            let file = fs::File::open(&temporary)?;
+            let staged = FileState::from_bytes(id, &file, bytes)?;
+            self.outputs.claim(target.clone())?;
+            Ok(staged)
         })();
-        drop(file);
-        written?;
-        self.outputs.claim(entry.target.clone())?;
-        self.entries.push(entry);
+        let staged = written.map_err(|error: Error| {
+            if let Err(cleanup) = remove_if_present(&temporary).and_then(|()| fs::remove_dir(&dir))
+            {
+                return Error::new(
+                    error.kind(),
+                    format!("{error}; could not clean {}: {cleanup}", dir.display()),
+                );
+            }
+            error
+        })?;
+        self.entries.push(StagedFile {
+            target,
+            dir,
+            original,
+            staged,
+        });
         Ok(())
     }
 
-    /// Installs the files in staging order. On an install error, restores the
-    /// files it replaced and removes its new outputs. Any backup it cannot
-    /// restore is kept on disk and reported in the error.
+    /// Commit in staging order. A pending journal rolls back. A committed
+    /// journal only finishes cleanup, even if cleanup was interrupted.
     pub fn commit(mut self) -> Result<()> {
-        // Keep overlapping batches in this process from interleaving their
-        // installs and rollbacks.
-        static COMMIT: Mutex<()> = Mutex::new(());
-        let _commit = COMMIT
-            .lock()
-            .map_err(|_| Error::other("another output batch failed during commit"))?;
-        for index in 0..self.entries.len() {
-            if let Err(error) = self.entries[index].install() {
-                let target = self.entries[index].target.display();
-                let mut message = format!("could not write {target}: {error}");
-                for entry in self.entries[..=index].iter_mut().rev() {
-                    if let Err(rollback) = entry.restore() {
-                        use std::fmt::Write as _;
-                        let _ = write!(message, "; {rollback}");
-                    }
-                }
-                return Err(Error::new(error.kind(), message));
-            }
+        if self.entries.is_empty() {
+            return Ok(());
         }
-
-        let errors: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|entry| entry.discard_backup().err())
-            .map(|error| error.to_string())
-            .collect();
-        if errors.is_empty() {
+        let registry = journal::Registry::open()?;
+        registry.recover(
+            &self
+                .entries
+                .iter()
+                .map(|e| e.target.as_path())
+                .collect::<Vec<_>>(),
+        )?;
+        // A damaged staging file isn't a displaced original. Leave it in
+        // place and report it without creating an ambiguous recovery record.
+        for entry in &self.entries {
+            let path = entry.temporary();
+            if !entry.staged.matches(&path)? {
+                return Err(refuse(format!(
+                    "staged output changed at {}",
+                    path.display()
+                )));
+            }
+            sync_dir(&entry.dir)?;
+            sync_dir(entry.target.parent().unwrap())?;
+        }
+        let mut path = registry.begin(&self.entries)?;
+        // After the journal is durable it owns the files, including on panic.
+        let entries = std::mem::take(&mut self.entries);
+        let installed: Result<()> = (|| {
+            for entry in &entries {
+                entry.install().map_err(|error| {
+                    Error::new(
+                        error.kind(),
+                        format!("could not write {}: {error}", entry.target.display()),
+                    )
+                })?;
+                #[cfg(test)]
+                checkpoint("installed", &entry.target);
+            }
+            for entry in &entries {
+                entry.verify_install()?;
+                sync_dir(&entry.dir)?;
+                sync_dir(entry.target.parent().unwrap())?;
+            }
+            registry.mark_complete(&mut path)?;
+            #[cfg(test)]
+            checkpoint("committed", &entries[0].target);
             Ok(())
-        } else {
-            Err(Error::other(format!(
-                "outputs were written but backup cleanup failed: {}",
-                errors.join("; ")
-            )))
+        })();
+        match (installed, registry.finish(&path, &entries)) {
+            (Err(e), Err(cleanup)) => Err(Error::new(e.kind(), format!("{e}; {cleanup}"))),
+            (r, Ok(())) => r,
+            (Ok(()), Err(e)) => Err(Error::other(format!(
+                "outputs written but cleanup failed: {e}"
+            ))),
         }
     }
 }
 
-impl StagedFile {
-    fn install(&mut self) -> Result<()> {
-        writable_file(&self.target)?;
-        self.check_original()?;
-        let temporary = self.temporary.as_ref().unwrap();
-        let staged = FileState::read(temporary)?
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "staged output is missing"))?;
-
-        if let Some(original) = &self.original {
-            let backup = self.make_backup(original)?;
-            self.backup = Some(backup);
-            self.check_backup(self.backup.as_ref().unwrap())?;
+fn finish_batch(entries: &[StagedFile], committed: bool) -> Result<()> {
+    let mut errors = Vec::new();
+    for entry in entries.iter().rev() {
+        let result = if committed {
+            entry.cleanup(true)
+        } else {
+            entry.restore()
+        };
+        if let Err(error) = result {
+            errors.push(format!(
+                "{} (recovery files at {}): {error}",
+                entry.target.display(),
+                entry.dir.display()
+            ));
         }
-        self.check_original()?;
-        fs::rename(temporary, &self.target)?;
-        self.temporary = None;
-        self.installed = Some(staged);
+    }
+    if errors.is_empty() {
         Ok(())
+    } else {
+        Err(Error::other(errors.join("; ")))
+    }
+}
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            if let Err(error) = entry.cleanup(false) {
+                tracing::warn!(
+                    "could not remove staged output {}: {error}",
+                    entry.dir.display()
+                );
+            }
+        }
+    }
+}
+
+fn private_dir(parent: &Path) -> Result<PathBuf> {
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let mut builder = builder;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    loop {
+        let dir = temp_path(parent, "backup");
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn sync_dir(_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(_path)?.sync_all()?;
+    Ok(())
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn scratch(target: &Path, dir: &Path, label: &str) -> PathBuf {
+    if target
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(label))
+    {
+        dir.join(format!("_{label}"))
+    } else {
+        dir.join(label)
+    }
+}
+
+impl StagedFile {
+    fn temporary(&self) -> PathBuf {
+        scratch(&self.target, &self.dir, "incoming")
+    }
+    fn backup(&self) -> PathBuf {
+        self.dir.join(self.target.file_name().unwrap())
+    }
+    fn removed(&self) -> PathBuf {
+        scratch(&self.target, &self.dir, "removed")
     }
 
-    fn check_original(&self) -> Result<()> {
+    fn install(&self) -> Result<()> {
+        writable_file(&self.target)?;
         if FileState::read(&self.target)? != self.original {
             return Err(refuse(
                 "destination changed while staging the output".into(),
             ));
         }
-        Ok(())
+        let temporary = self.temporary();
+        if !self.staged.matches(&temporary)? {
+            return Err(refuse("staged output changed before install".into()));
+        }
+        #[cfg(test)]
+        checkpoint("replacing", &self.target);
+        if self.original.is_some() {
+            replace::replace(&temporary, &self.target, &self.backup())?;
+        } else {
+            replace::no_replace(&temporary, &self.target)?;
+        }
+        self.verify_install()
     }
 
-    fn make_backup(&self, original: &FileState) -> Result<PathBuf> {
-        let parent = self.target.parent().unwrap();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder
-        };
-        #[cfg(not(unix))]
-        let builder = fs::DirBuilder::new();
-        let dir = loop {
-            let dir = temp_path(parent, "backup");
-            match builder.create(&dir) {
-                Ok(()) => break dir,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let backup = dir.join(self.target.file_name().unwrap());
-        let saved = (|| {
-            if fs::hard_link(&self.target, &backup).is_err() {
-                let mut source = fs::File::open(&self.target)?;
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&backup)?;
-                std::io::copy(&mut source, &mut file)?;
-                set_permissions_if_different(&file, &original.permissions)?;
-                file.set_times(fs::FileTimes::new().set_modified(original.modified))?;
-                file.sync_all()?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = saved {
-            let _ = fs::remove_file(&backup);
-            let _ = fs::remove_dir(&dir);
-            return Err(e);
+    fn verify_install(&self) -> Result<()> {
+        if !self.staged.matches(&self.target)? {
+            return Err(refuse(format!(
+                "installed output changed at {}",
+                self.target.display()
+            )));
         }
-        Ok(backup)
+        if let Some(original) = &self.original {
+            if !original.matches(&self.backup())? {
+                return Err(refuse(format!(
+                    "another writer changed {} during replacement",
+                    self.target.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn restore(&self) -> Result<()> {
-        let Some(installed) = &self.installed else {
-            return self.discard_backup();
-        };
-        let restored = (|| {
-            if let Some(backup) = &self.backup {
-                self.check_backup(backup)?;
+        let temporary = self.temporary();
+        let backup = self.backup();
+        let removed = self.removed();
+        // A completed rollback can be replayed after its directory is gone.
+        if !self.dir.try_exists()? {
+            return Ok(());
+        }
+        if fs::symlink_metadata(&self.dir)?.file_type().is_symlink() {
+            return Err(refuse("recovery folder was replaced".into()));
+        }
+        // Exchange can displace a directory or link that appeared at the
+        // last instant. Restore the object itself without following it.
+        let incoming = present(&temporary)?;
+        let saved = present(&backup)?;
+        if present(&removed)? {
+            if !self.is_output(&removed)? {
+                self.rescue(&removed, &backup)?;
             }
-            if FileState::read(&self.target)?.as_ref() != Some(installed) {
-                return Err(refuse("installed output changed before rollback".into()));
-            }
-            if let Some(backup) = &self.backup {
-                fs::rename(backup, &self.target)?;
-                let _ = remove_backup_dir(backup);
+        } else if self.original.is_some() {
+            // Unix exchange leaves the previous file at the incoming name
+            // until the second rename. A failed Windows replacement can
+            // leave the previous file in backup with no destination.
+            let saved_path = if saved {
+                Some(&backup)
+            } else if incoming && !self.is_output(&temporary)? {
+                Some(&temporary)
             } else {
-                fs::remove_file(&self.target)?;
+                None
+            };
+            if let Some(source) = saved_path {
+                if !self.is_output(source)? {
+                    if !present(&self.target)? {
+                        replace::no_replace(source, &self.target)?;
+                    } else if self.is_output(&self.target)? {
+                        #[cfg(test)]
+                        checkpoint("restoring", &self.target);
+                        replace::replace(source, &self.target, &removed)?;
+                        if !self.is_output(&removed)? {
+                            self.rescue(&removed, source)?;
+                        }
+                    } else {
+                        return Err(refuse(format!(
+                            "output changed before rollback, backup at {}",
+                            source.display()
+                        )));
+                    }
+                }
+            } else if !incoming && self.is_output(&self.target)? {
+                return Err(refuse("missing original during rollback".into()));
             }
-            Ok(())
-        })();
-        restored.map_err(|e: Error| {
-            let recovery = self.backup.as_ref().map_or_else(String::new, |backup| {
-                format!(" (backup at {})", backup.display())
-            });
-            Error::new(
-                e.kind(),
-                format!(
-                    "could not roll back {}{recovery}: {e}",
-                    self.target.display()
-                ),
-            )
-        })
+        } else if !incoming && present(&self.target)? {
+            if !self.is_output(&self.target)? {
+                self.cleanup(false)?;
+                return Err(refuse(
+                    "new output changed before rollback, kept external edit".into(),
+                ));
+            }
+            #[cfg(test)]
+            checkpoint("restoring", &self.target);
+            replace::no_replace(&self.target, &removed)?;
+            if !self.is_output(&removed)? {
+                replace::no_replace(&removed, &self.target)?;
+                self.cleanup(false)?;
+                return Err(refuse("a competing save was restored".into()));
+            }
+        }
+        sync_dir(self.target.parent().unwrap())?;
+        self.cleanup(false)
     }
 
-    fn check_backup(&self, backup: &Path) -> Result<()> {
-        let unchanged = FileState::read(backup)?.is_some_and(|saved| {
-            let original = self.original.as_ref().unwrap();
-            saved.size == original.size
-                && saved.permissions == original.permissions
-                && saved.hash == original.hash
-        });
-        if !unchanged {
-            return Err(refuse("backup has changed".into()));
+    fn is_output(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => self.staged.matches(path),
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
-    fn discard_backup(&self) -> Result<()> {
-        if let Some(backup) = &self.backup {
-            self.check_backup(backup)
-                .and_then(|()| fs::remove_file(backup))
-                .and_then(|()| remove_backup_dir(backup))
-                .map_err(|e| {
-                    Error::new(
-                        e.kind(),
-                        format!("could not remove backup at {}: {e}", backup.display()),
-                    )
-                })?;
+    fn rescue(&self, displaced: &Path, spare: &Path) -> Result<()> {
+        if !present(&self.target)? {
+            replace::no_replace(displaced, &self.target)?;
+            self.cleanup(false)?;
+        } else if let Some(original) = &self.original {
+            if original.matches(&self.target)? && !present(spare)? {
+                replace::replace(displaced, &self.target, spare)?;
+            }
         }
-        Ok(())
+        Err(refuse(format!(
+            "competing save during rollback, check {} and {}",
+            self.target.display(),
+            self.dir.display()
+        )))
+    }
+
+    fn cleanup(&self, committed: bool) -> Result<()> {
+        if !self.dir.try_exists()? {
+            return Ok(());
+        }
+        if !fs::symlink_metadata(&self.dir)?.is_dir() {
+            return Err(refuse("recovery folder was replaced".into()));
+        }
+        for path in [self.temporary(), self.removed(), self.backup()] {
+            let Some(found) = FileState::read(&path)? else {
+                continue;
+            };
+            let expected = if committed && path == self.backup() {
+                self.original.as_ref()
+            } else {
+                Some(&self.staged)
+            };
+            if !expected.is_some_and(|state| state.is(Some(&found))) {
+                return Err(refuse(format!(
+                    "preserving changed file {}",
+                    path.display()
+                )));
+            }
+            fs::remove_file(&path)?;
+        }
+        fs::remove_dir(&self.dir)?;
+        sync_dir(self.target.parent().unwrap())
+    }
+}
+// Store OS paths losslessly including non-UTF-8 Unix names and unpaired
+// Windows surrogates. The registry is local to this machine and OS.
+mod native_path {
+    use super::*;
+    pub(super) fn serialize<S: serde::Serializer>(
+        path: &Path,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            s.serialize_bytes(path.as_os_str().as_bytes())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str()
+                .encode_wide()
+                .collect::<Vec<_>>()
+                .serialize(s)
+        }
+        #[cfg(not(any(unix, windows)))]
+        path.serialize(s)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<PathBuf, D::Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Ok(std::ffi::OsString::from_vec(Vec::deserialize(d)?).into())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            Ok(std::ffi::OsString::from_wide(&Vec::<u16>::deserialize(d)?).into())
+        }
+        #[cfg(not(any(unix, windows)))]
+        PathBuf::deserialize(d)
     }
 }
 
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if let Some(temporary) = &self.temporary {
-            let _ = fs::remove_file(temporary);
-        }
+fn mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
     }
+    #[cfg(not(unix))]
+    u32::from(meta.permissions().readonly())
 }
 
-fn remove_backup_dir(backup: &Path) -> Result<()> {
-    fs::remove_dir(backup.parent().unwrap())
+#[cfg(test)]
+type Checkpoint = fn(&str, &Path);
+#[cfg(test)]
+thread_local! { static HOOK: std::cell::Cell<Option<Checkpoint>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+fn checkpoint(at: &str, target: &Path) {
+    if let Some(hook) = HOOK.get() {
+        hook(at, target);
+    }
 }
 
 fn set_permissions_if_different(file: &fs::File, permissions: &fs::Permissions) -> Result<()> {
@@ -386,18 +619,49 @@ fn writable_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileState {
     id: FileId,
     size: u64,
-    permissions: fs::Permissions,
+    permissions: u32,
     modified: std::time::SystemTime,
     hash: u64,
 }
 
+const STATE_HASH_BLOCK: usize = 16 * 1024;
+
 impl FileState {
+    fn from_bytes(id: FileId, file: &fs::File, bytes: &[u8]) -> Result<Self> {
+        let meta = file.metadata()?;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for chunk in bytes.chunks(STATE_HASH_BLOCK) {
+            hash.write(chunk);
+        }
+        Ok(Self {
+            id,
+            size: bytes.len() as u64,
+            permissions: mode(&meta),
+            modified: meta.modified()?,
+            hash: hash.finish(),
+        })
+    }
+
+    // After a rename the path fallback has no persistent file number.
+    // Compare the expected bytes, modification time and mode in that case.
+    fn is(&self, actual: Option<&Self>) -> bool {
+        actual.is_some_and(|actual| {
+            (matches!(self.id, FileId::Path(_)) || self.id == actual.id)
+                && self.size == actual.size
+                && self.hash == actual.hash
+                && self.permissions == actual.permissions
+                && self.modified == actual.modified
+        })
+    }
+    fn matches(&self, path: &Path) -> Result<bool> {
+        Ok(self.is(Self::read(path)?.as_ref()))
+    }
+
     fn read(path: &Path) -> Result<Option<Self>> {
-        use std::hash::Hasher;
         use std::io::Read;
 
         let meta = match fs::symlink_metadata(path) {
@@ -412,9 +676,9 @@ impl FileState {
         let mut file = fs::File::open(path)?;
         let size = meta.len();
         let modified = meta.modified()?;
-        let permissions = meta.permissions();
+        let permissions = mode(&meta);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        let mut buffer = [0; 16 * 1024];
+        let mut buffer = [0; STATE_HASH_BLOCK];
         let mut left = size;
         while left > 0 {
             let count = left.min(buffer.len() as u64) as usize;
@@ -424,8 +688,9 @@ impl FileState {
         }
         let after = file.metadata()?;
         if after.len() != size
+            || open_file_id(&file, path).as_ref() != Some(&id)
             || after.modified()? != modified
-            || after.permissions() != permissions
+            || mode(&after) != permissions
             || file_id(path).as_ref() != Some(&id)
         {
             return Err(refuse(format!(
@@ -444,19 +709,53 @@ impl FileState {
 }
 
 /// Device and file number, or the real path where the system has none.
-#[cfg(unix)]
-type FileId = (u64, u64);
-#[cfg(windows)]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum FileId {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    #[cfg(windows)]
     Handle(u32, u32, u32),
-    Path(String),
+    Path(#[serde(with = "native_path")] PathBuf),
 }
-#[cfg(not(any(unix, windows)))]
-type FileId = String;
+
+impl FileId {
+    #[cfg(any(not(unix), test))]
+    fn from_path(path: &Path) -> Self {
+        #[cfg(windows)]
+        let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+        Self::Path(path.to_path_buf())
+    }
+}
+
+fn open_file_id(file: &fs::File, _path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .ok()
+            .map(|m| FileId::Inode(m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows_handle_id(file)
+            .map(|(vol, hi, lo)| FileId::Handle(vol, hi, lo))
+            .or_else(|| {
+                fs::canonicalize(_path)
+                    .ok()
+                    .map(|path| FileId::from_path(&path))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        fs::canonicalize(_path)
+            .ok()
+            .map(|path| FileId::from_path(&path))
+    }
+}
 
 #[cfg(windows)]
-fn windows_handle_id(path: &Path) -> Option<(u32, u32, u32)> {
+fn windows_handle_id(file: &fs::File) -> Option<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;
 
     #[repr(C)]
@@ -485,7 +784,6 @@ fn windows_handle_id(path: &Path) -> Option<(u32, u32, u32)> {
         ) -> i32;
     }
 
-    let file = std::fs::File::open(path).ok()?;
     let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
     // SAFETY: `file` is a valid open Win32 handle and `info` points to writable
     // BY_HANDLE_FILE_INFORMATION storage.
@@ -533,20 +831,20 @@ fn file_id(path: &Path) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        fs::metadata(path)
+            .ok()
+            .map(|m| FileId::Inode(m.dev(), m.ino()))
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        if let Some((vol, hi, lo)) = windows_handle_id(path) {
-            return Some(FileId::Handle(vol, hi, lo));
-        }
-        let real = std::fs::canonicalize(path).ok()?;
-        Some(FileId::Path(real.to_string_lossy().to_lowercase()))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let real = std::fs::canonicalize(path).ok()?;
-        Some(real.to_string_lossy().to_lowercase())
+        fs::File::open(path)
+            .ok()
+            .and_then(|file| open_file_id(&file, path))
+            .or_else(|| {
+                fs::canonicalize(path)
+                    .ok()
+                    .map(|path| FileId::from_path(&path))
+            })
     }
 }
 
@@ -759,6 +1057,240 @@ mod tests {
         }
     }
 
+    // Exit without running any destructors, as if the exporter had crashed.
+    // The parent uses a separate test process so OS locks actually go away.
+    #[test]
+    fn interrupted_writer() {
+        let Some(root) = std::env::var_os("UNREALIZER_TEST_CRASH_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let mut batch = StagedFiles::default();
+        batch.stage(&root.join("new.png"), b"new image").unwrap();
+        batch.stage(&root.join("mesh.bin"), b"new buffer").unwrap();
+        batch
+            .stage(&root.join("mesh.gltf"), b"new document")
+            .unwrap();
+        HOOK.set(Some(|step, target| {
+            if target.ends_with("mesh.bin")
+                && step == "installed"
+                && std::env::var_os("UNREALIZER_TEST_AFTER_COMMIT").is_none()
+            {
+                std::process::exit(73);
+            }
+            if step == "committed" {
+                std::process::exit(74);
+            }
+        }));
+        batch.commit().unwrap();
+        panic!("child did not interrupt export");
+    }
+
+    #[test]
+    fn replay_after_process_exit_restores_pending_and_keeps_committed_batches() {
+        for complete in [false, true] {
+            let dir = TempDir::new("interrupted");
+            let bin = dir.file("mesh.bin", b"old buffer");
+            let doc = dir.file("mesh.gltf", b"old document");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "files::tests::interrupted_writer"])
+                .env("UNREALIZER_TEST_CRASH_ROOT", &dir.0)
+                .env("UNREALIZER_TEST_JOURNALS", journal::test_root())
+                .env_remove("UNREALIZER_TEST_AFTER_COMMIT");
+            if complete {
+                command.env("UNREALIZER_TEST_AFTER_COMMIT", "1");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if complete { 74 } else { 73 }),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read(&bin).unwrap(), b"new buffer");
+            assert!(dir.0.join("new.png").is_file());
+            assert_eq!(
+                fs::read(&doc).unwrap(),
+                if complete {
+                    b"new document"
+                } else {
+                    b"old document"
+                }
+            );
+
+            let mut next = StagedFiles::default();
+            next.stage(&doc, b"next document").unwrap();
+            drop(next);
+            assert_eq!(
+                fs::read(&doc).unwrap(),
+                if complete {
+                    b"new document"
+                } else {
+                    b"old document"
+                }
+            );
+            assert_eq!(
+                fs::read(&bin).unwrap(),
+                if complete {
+                    b"new buffer"
+                } else {
+                    b"old buffer"
+                }
+            );
+            if complete {
+                assert_eq!(dir.names(), ["mesh.bin", "mesh.gltf", "new.png"]);
+                assert_eq!(fs::read(dir.0.join("new.png")).unwrap(), b"new image");
+            } else {
+                assert_eq!(dir.names(), ["mesh.bin", "mesh.gltf"]);
+            }
+        }
+    }
+
+    fn save_concurrently(path: &Path) {
+        let replacement = path.with_extension("external");
+        fs::write(&replacement, b"saved in editor").unwrap();
+        fs::rename(replacement, path).unwrap();
+    }
+
+    #[test]
+    fn save_between_check_and_install_survives_for_new_and_existing_files() {
+        for existing in [false, true] {
+            let dir = TempDir::new("concurrent-writer");
+            let first = dir.file("mesh.bin", b"old buffer");
+            let last = dir.0.join("mesh.gltf");
+            if existing {
+                fs::write(&last, b"old document").unwrap();
+            }
+            let mut batch = StagedFiles::default();
+            batch.stage(&first, b"output buffer").unwrap();
+            batch.stage(&last, b"output document").unwrap();
+            HOOK.set(Some(|step, path| {
+                if step == "replacing" && path.ends_with("mesh.gltf") {
+                    save_concurrently(path);
+                }
+            }));
+            let error = batch.commit().unwrap_err();
+            HOOK.set(None);
+            if existing {
+                assert!(error.to_string().contains("another writer"), "{error}");
+            }
+            assert_eq!(fs::read(&first).unwrap(), b"old buffer");
+            assert_eq!(fs::read(&last).unwrap(), b"saved in editor");
+            assert_eq!(dir.names(), ["mesh.bin", "mesh.gltf"]);
+        }
+    }
+
+    #[test]
+    fn concurrent_save_during_rollback_retains_editor_bytes_and_old_backup() {
+        for exists in [false, true] {
+            let dir = TempDir::new("concurrent-rollback");
+            let target = dir.0.join("file.txt");
+            if exists {
+                fs::write(&target, b"old").unwrap();
+            }
+            let mut batch = StagedFiles::default();
+            batch.stage(&target, b"output").unwrap();
+            let entry = &batch.entries[0];
+            entry.install().unwrap();
+            HOOK.set(Some(|step, path| {
+                if step == "restoring" {
+                    save_concurrently(path);
+                }
+            }));
+            let error = entry.restore().unwrap_err();
+            HOOK.set(None);
+            assert!(error.to_string().contains("competing save"));
+            assert_eq!(fs::read(&target).unwrap(), b"saved in editor");
+            if exists {
+                assert_eq!(fs::read(entry.backup()).unwrap(), b"old");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_directory_or_link_is_put_back_intact() {
+        for name in ["folder", "link"] {
+            let dir = TempDir::new("late-object");
+            let path = dir.file(name, b"old");
+            let mut batch = StagedFiles::default();
+            batch.stage(&path, b"output").unwrap();
+            HOOK.set(Some(|step, target| {
+                if step != "replacing" {
+                    return;
+                }
+                fs::rename(target, target.with_extension("saved")).unwrap();
+                if target.ends_with("folder") {
+                    fs::create_dir(target).unwrap();
+                    fs::write(target.join("child"), b"keep").unwrap();
+                } else {
+                    std::os::unix::fs::symlink("missing", target).unwrap();
+                }
+            }));
+            assert!(batch.commit().is_err());
+            HOOK.set(None);
+            if name == "folder" {
+                assert_eq!(fs::read(path.join("child")).unwrap(), b"keep");
+            } else {
+                assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing"));
+            }
+            assert_eq!(fs::read(path.with_extension("saved")).unwrap(), b"old");
+            assert_eq!(dir.names().len(), 2);
+        }
+    }
+
+    #[test]
+    fn retry_after_rollback_keeps_a_new_external_file() {
+        let dir = TempDir::new("late-save-new");
+        let path = dir.0.join("new.bin");
+        let mut batch = StagedFiles::default();
+        batch.stage(&path, b"output").unwrap();
+        HOOK.set(Some(|step, target| {
+            if step == "installed" {
+                save_concurrently(target);
+            }
+        }));
+        assert!(batch.commit().is_err());
+        HOOK.set(None);
+        let mut retry = StagedFiles::default();
+        retry.stage(&path, b"next").unwrap();
+        drop(retry);
+        assert_eq!(fs::read(path).unwrap(), b"saved in editor");
+        assert_eq!(dir.names(), ["new.bin"]);
+    }
+
+    #[test]
+    fn overlapping_exporters_cannot_install_stale_snapshots() {
+        let dir = TempDir::new("two-batches");
+        let target = dir.file("doc", b"old");
+        let mut first = StagedFiles::default();
+        let mut second = StagedFiles::default();
+        first.stage(&target, b"first").unwrap();
+        second.stage(&target, b"second").unwrap();
+        first.commit().unwrap();
+        assert!(second.commit().is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(dir.names(), ["doc"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_retains_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new("os-names");
+        let output = dir.0.join(std::ffi::OsStr::from_bytes(b"mesh-\xff.bin"));
+        fs::write(&output, b"old").unwrap();
+        let mut batch = StagedFiles::default();
+        batch.stage(&output, b"new").unwrap();
+        let registry = journal::Registry::open().unwrap();
+        registry.begin(&batch.entries).unwrap();
+        batch.entries[0].install().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"new");
+        registry.recover(&[&output]).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+    }
+
     #[test]
     fn staged_files_keep_old_outputs_if_staging_fails() {
         let dir = TempDir::new("staging-failure");
@@ -785,7 +1317,7 @@ mod tests {
         files.stage(&existing, b"replacement").unwrap();
         files.stage(&new, b"new").unwrap();
         files.stage(&last, b"replacement").unwrap();
-        fs::remove_file(files.entries[2].temporary.as_ref().unwrap()).unwrap();
+        fs::remove_file(files.entries[2].temporary()).unwrap();
 
         assert!(files.commit().is_err());
         assert_eq!(fs::read(&existing).unwrap(), b"old");
@@ -809,6 +1341,54 @@ mod tests {
         files.commit().unwrap();
         assert_eq!(fs::read(&existing).unwrap(), b"replacement");
         assert_eq!(fs::read(&new).unwrap(), b"new");
+        assert_eq!(dir.names(), ["new.json", "old.json"]);
+    }
+
+    #[test]
+    fn staged_files_reject_truncated_and_replaced_temporary_files() {
+        let dir = TempDir::new("changed-stage");
+        let path = dir.file("old.json", b"old");
+        for replacement in [None, Some(b"unrelated".as_slice())] {
+            let mut files = StagedFiles::default();
+            files.stage(&path, b"replacement").unwrap();
+            let temporary = files.entries[0].temporary();
+            if let Some(bytes) = replacement {
+                let other = dir.file("other.json", bytes);
+                fs::rename(other, &temporary).unwrap();
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&temporary)
+                    .unwrap();
+            }
+
+            assert!(files.commit().is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+            assert_eq!(fs::read(&temporary).unwrap(), replacement.unwrap_or(b""));
+        }
+    }
+
+    #[test]
+    fn staged_files_roll_back_an_installed_file_with_path_identity() {
+        let dir = TempDir::new("path-identity");
+        let path = dir.file("old.json", b"old");
+        let new = dir.0.join("new.json");
+        let mut files = StagedFiles::default();
+        files.stage(&path, b"replacement").unwrap();
+        files.stage(&new, b"new").unwrap();
+        let entry = &mut files.entries[0];
+        entry.staged.id = FileId::from_path(&entry.temporary());
+        HOOK.set(Some(|step, target| {
+            if step == "installed" {
+                fs::write(target.with_file_name("new.json"), b"intervening edit").unwrap();
+            }
+        }));
+
+        assert!(files.commit().is_err());
+        HOOK.set(None);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(&new).unwrap(), b"intervening edit");
         assert_eq!(dir.names(), ["new.json", "old.json"]);
     }
 
@@ -846,7 +1426,8 @@ mod tests {
             let replacement = dir.file("other.json", b"external");
             fs::rename(&replacement, &entry.target).unwrap();
             let error = entry.restore().unwrap_err().to_string();
-            if let Some(backup) = &entry.backup {
+            if entry.original.is_some() {
+                let backup = entry.backup();
                 assert_eq!(backup.file_name().unwrap(), "old.json");
                 assert!(error.contains(&backup.display().to_string()));
                 assert_eq!(fs::read(backup).unwrap(), b"old");

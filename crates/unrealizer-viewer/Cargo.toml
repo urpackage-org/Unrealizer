@@ -37,4 +37,4 @@ rfd = "0.18"
 
 [dev-dependencies]
 # Scripted click-through journeys (tests/journeys.rs), headless.
-egui_kittest = { version = "0.37", features = ["eframe"] }
+egui_kittest = { version = "0.38", features = ["eframe"] }

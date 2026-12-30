@@ -79,10 +79,24 @@ impl<'a> Outputs<'a> {
         asset: &str,
         output: &Path,
     ) -> anyhow::Result<serde_json::Value> {
-        let summary = serde_json::json!({
+        self.summary_with_warnings(source, target, asset, output, &[])
+    }
+
+    pub fn summary_with_warnings(
+        &self,
+        source: &Path,
+        target: &str,
+        asset: &str,
+        output: &Path,
+        warnings: &[String],
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut summary = serde_json::json!({
             "source": source.display().to_string(), "target": target, "asset": asset,
             "output": output.display().to_string(), "status": "ok",
         });
+        if !warnings.is_empty() {
+            summary["warnings"] = serde_json::json!(warnings);
+        }
         if let Some(path) = self.report {
             super::write_json_atomic(path, &summary)?;
         }
@@ -1308,6 +1322,7 @@ fn write_gltf_closure_dir(
     for (path, _) in &pngs {
         outputs.guard.export(path)?;
     }
+    let mut skin_loss = None;
     let (gltf_path, vertex_count, bone_count, animation_count) = if fbx {
         let path = output_dir.join(format!("{asset_name}.fbx"));
         let names: Vec<String> = closure
@@ -1404,10 +1419,21 @@ fn write_gltf_closure_dir(
         write_atomic(&bin_path, &doc.bin)
             .with_context(|| format!("failed to write {}", bin_path.display()))?;
         let st = &doc.stats;
+        skin_loss = st.skin_loss_message();
         (path, st.vertex_count, st.bone_count, st.animation_count)
     };
 
     super::write_texture_pngs(&pngs)?;
+    if let Some(message) = &skin_loss {
+        closure.report.loss(
+            unrealizer_core::ir::fidelity::FidelitySeverity::Lossy,
+            "mesh",
+            message,
+        );
+        if !json {
+            eprintln!("  warning: {message}");
+        }
+    }
 
     let resolved = closure.textures.iter().filter(|t| t.is_some()).count();
     let unresolved = closure.textures.len() - resolved;
@@ -1430,7 +1456,7 @@ fn write_gltf_closure_dir(
     }
 
     if json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "source": source.display().to_string(),
             "target": target,
             "asset": asset,
@@ -1443,6 +1469,9 @@ fn write_gltf_closure_dir(
             "images_resolved": resolved,
             "images_unresolved": unresolved,
         });
+        if let Some(message) = skin_loss {
+            out["warnings"] = serde_json::json!([message]);
+        }
         serde_json::to_writer_pretty(std::io::stdout(), &out)?;
         std::io::stdout().write_all(b"\n")?;
     } else {
@@ -1599,10 +1628,11 @@ fn write_gltf_static_mesh_with_scale(
     let safe_mesh = sanitize_output_stem(name);
     let mut meshes = vec![closure.mesh.clone()];
     meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
-    let files = unrealizer_core::export::gltf::slot_texture_files(
+    let files = gltf::TextureFileAllocator::new().alloc_slot_maps(
         closure.materials.len(),
         &closure.textures,
         &closure.normal_textures,
+        &closure.emissive_textures,
     );
     let texture_dir = pictures.map_or_else(
         || "textures".to_string(),
@@ -1612,7 +1642,7 @@ fn write_gltf_static_mesh_with_scale(
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let gltf_path = output_dir.join(format!("{safe_mesh}.gltf"));
     let bin_name = format!("{safe_mesh}.bin");
-    let doc = gltf::export_resolved_level_with_scale(
+    let doc = gltf::export_resolved_level_with_maps(
         name,
         &meshes,
         &[],
@@ -1621,6 +1651,7 @@ fn write_gltf_static_mesh_with_scale(
         &closure.materials,
         &closure.textures,
         &closure.normal_textures,
+        &closure.emissive_textures,
         &bin_name,
         &texture_dir,
         closure.mesh.meters_per_uu,
@@ -2378,6 +2409,57 @@ mod tests {
             },
             ch,
         )
+    }
+
+    #[test]
+    fn gltf_closure_reports_discarded_joint_weight() {
+        use unrealizer_core::ir::{IrBone, IrInfluence};
+        let mut closure = rigged_closure();
+        let ch = &mut closure.character;
+        for i in 2..6 {
+            ch.skeleton.add_bone(IrBone::new(format!("Extra{i}"), 0));
+        }
+        ch.mesh.skeleton = ch.skeleton.clone();
+        ch.mesh.vertices[0].influences = [0.30, 0.25, 0.20, 0.15, 0.06, 0.04]
+            .into_iter()
+            .enumerate()
+            .map(|(i, weight)| IrInfluence {
+                bone: i as u32,
+                weight,
+            })
+            .collect();
+        let out = std::env::temp_dir().join(format!("unrealizer-loss-{}", std::process::id()));
+        let source = Path::new("RiggedGuy.psk");
+        let report = out.join("report.json");
+        write_gltf_closure_dir(
+            source,
+            None,
+            closure,
+            &out,
+            Outputs::new(source, Some(&report)).unwrap(),
+            &ConvertOptions {
+                scale: ExportScaleMode::Physical,
+                preset: None,
+                ref_rig: None,
+                inpaint_weights: false,
+                max_bones: None,
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        for path in [report, out.join("closure.json")] {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let report = &value["report"];
+            assert_eq!(report["decisions"][0]["severity"], "lossy");
+            let msg = report["dropped"][0].as_str().unwrap();
+            assert!(
+                msg.contains("1 of 3 vertices") && msg.contains("10.0000%"),
+                "{msg}"
+            );
+        }
+        std::fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

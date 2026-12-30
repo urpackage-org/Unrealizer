@@ -76,7 +76,11 @@ pub fn load_ue2_closure_at(
     Ok(closure)
 }
 
-fn note_skipped_xpr_animation(report: &mut FidelityReport, name: &str, reason: Option<&str>) {
+pub(crate) fn note_skipped_xpr_animation(
+    report: &mut FidelityReport,
+    name: &str,
+    reason: Option<&str>,
+) {
     let message = match reason {
         Some(reason) => {
             format!("Skipped {name}: Xbox .xpr animation could not be read ({reason})")
@@ -295,17 +299,12 @@ pub fn load_ue3_closure_at(
     for (i, &mat_ref) in orig_refs.iter().enumerate() {
         let mat_name = object_name(pkg, ObjectRef::from_raw(mat_ref));
         let info = ue3::material::read_material_info(pkg, data, mat_ref);
-        let diff_name = info
+        let diff_ref = info
             .as_ref()
             .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
-            .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
-            .or_else(|| {
-                ue3::material::diffuse_texture(pkg, data, mat_ref)
-                    .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
-            });
-        let mut resolved = diff_name
-            .as_deref()
-            .and_then(|n| resolve_texture(n, pkg, data, &[]));
+            .or_else(|| ue3::material::diffuse_texture(pkg, data, mat_ref));
+        let diff_name = diff_ref.map(|r| object_name(pkg, ObjectRef::from_raw(r)));
+        let mut resolved = diff_ref.and_then(|r| ue3_local_texture(pkg, data, r));
         if let Some(m) = info.as_ref() {
             if matches!(
                 m.blend_mode,
@@ -313,9 +312,8 @@ pub fn load_ue3_closure_at(
                     | crate::ir::material::BlendMode::Translucent
             ) {
                 if let Some(op_ref) = m.opacity_ref {
-                    let op_name = object_name(pkg, ObjectRef::from_raw(op_ref));
-                    if diff_name.as_deref() != Some(op_name.as_str()) {
-                        if let Some(op_tex) = resolve_texture(&op_name, pkg, data, &[]) {
+                    if diff_ref != Some(op_ref) {
+                        if let Some(op_tex) = ue3_local_texture(pkg, data, op_ref) {
                             if let Some(comp) = ue2::material::composite_opacity(
                                 resolved.as_ref(),
                                 &op_tex,
@@ -361,9 +359,8 @@ pub fn load_ue3_closure_at(
             .as_ref()
             .filter(|m| m.diffuse_ref.is_some() && !m.unlit)
             .and_then(|m| m.emissive_ref)
-            .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
-            .filter(|name| Some(name) != label_ref(&resolved))
-            .and_then(|name| resolve_texture(&name, pkg, data, &[]))
+            .filter(|&r| Some(r) != diff_ref)
+            .and_then(|r| ue3_local_texture(pkg, data, r))
             .and_then(|e| e.ue3_glow(glow_color.is_some()));
         if let Some(g) = glow {
             material.emissive_map = Some(g.name.clone());
@@ -429,19 +426,17 @@ fn inherit_body_placement(
     }
 }
 
-fn ue3_normal_map(pkg: &Package, data: &[u8], normal: i32) -> Option<IrTexture> {
-    let reference = ObjectRef::from_raw(normal);
-    if let ObjectRef::Export(index) = reference {
-        if let Ok(texture) = crate::assets::read_texture(data, pkg, index as usize) {
-            return texture.to_gltf_normal();
-        }
-    }
-    let name = object_name(pkg, reference);
-    pkg.texture_by_name(&name, data).ok()?.to_gltf_normal()
+// Import names can coincide with unrelated exports in this package. Leave
+// them for resolve_ue3_slots_from_search, which knows their owning package.
+fn ue3_local_texture(pkg: &Package, data: &[u8], raw: i32) -> Option<IrTexture> {
+    let ObjectRef::Export(index) = ObjectRef::from_raw(raw) else {
+        return None;
+    };
+    crate::assets::read_texture(data, pkg, index as usize).ok()
 }
 
-fn label_ref(tex: &Option<IrTexture>) -> Option<&String> {
-    tex.as_ref().map(|t| &t.name)
+fn ue3_normal_map(pkg: &Package, data: &[u8], normal: i32) -> Option<IrTexture> {
+    ue3_local_texture(pkg, data, normal)?.to_gltf_normal()
 }
 
 /// Fill any UE3 skeletal mesh material/texture slots left unresolved (or
@@ -2928,6 +2923,20 @@ mod tests {
             data.extend(1_i32.to_le_bytes().repeat(2));
             export.serial_size = data.len() as i64 - export.serial_offset;
         }
+        let mut imported = pkg.imports[0].clone();
+        imported.object_name = "Panel_N".into();
+        pkg.imports.push(imported);
+        let raw = -(pkg.imports.len() as i32);
+        assert!(ue3_local_texture(&pkg, &data, raw).is_none());
+        assert!(ue3_normal_map(&pkg, &data, raw).is_none());
+        assert_eq!(
+            ue3_local_texture(&pkg, &data, 1)
+                .unwrap()
+                .base()
+                .unwrap()
+                .pixels[0],
+            16
+        );
         let normal = ue3_normal_map(&pkg, &data, 2).unwrap();
         assert_eq!(normal.base().unwrap().pixels, [32, 127, 212, 255]);
     }

@@ -241,6 +241,10 @@ pub struct MapClosure {
     pub actors: Vec<(IrActor, Option<usize>)>,
     pub materials: Vec<Option<IrMaterial>>,
     pub textures: Vec<Option<IrTexture>>,
+    /// Per-slot normal maps in glTF convention (UE3 only).
+    pub normal_textures: Vec<Option<IrTexture>>,
+    /// Per-slot glow maps (UE3 only).
+    pub emissive_textures: Vec<Option<IrTexture>>,
     /// Per slot: the `AnimNext` frame chain when the texture is animated.
     pub texture_animations: Vec<Option<TextureAnimation>>,
     /// `(texture name, resolved)` per slot, for the manifest.
@@ -263,6 +267,8 @@ pub struct StaticMeshClosure {
     pub hulls: Vec<crate::assets::ue3::static_mesh::ConvexHull>,
     /// Per slot normal map in glTF convention (UE3 only).
     pub normal_textures: Vec<Option<IrTexture>>,
+    /// Per-slot UE3 glow textures, aligned with the materials.
+    pub emissive_textures: Vec<Option<IrTexture>>,
 }
 
 /// The first `StaticMesh` export called `name`, if possible in exactly this
@@ -328,6 +334,7 @@ pub fn load_static_mesh_at(
         collision: Vec::new(),
         hulls: Vec::new(),
         normal_textures: Vec::new(),
+        emissive_textures: Vec::new(),
     })
 }
 
@@ -522,6 +529,7 @@ pub fn load_ue3_static_mesh_at(
         collision,
         hulls,
         normal_textures: Vec::new(),
+        emissive_textures: Vec::new(),
     };
     for slot in &closure.mesh.materials {
         let material_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
@@ -529,6 +537,7 @@ pub fn load_ue3_static_mesh_at(
         let res = resolve_ue3_material_in(None, material_ref, (pkg, data), search);
         let resolved = res.diffuse;
         let normal = res.normal;
+        closure.emissive_textures.push(res.emissive);
         closure
             .normal_textures
             .push(normal.and_then(|n| n.to_gltf_normal()));
@@ -571,34 +580,40 @@ pub fn resolve_ue3_material_export(
     Some(res)
 }
 
+// Two exports in different groups or packages can have the same short
+// name. Keep the resolved owner and index until channels have been compared.
+struct Ue3TextureBinding {
+    id: (Option<String>, usize),
+    label: String,
+    texture: Option<IrTexture>,
+}
+
 fn decode_ue3_texture_ref(
     ctx: Option<&str>,
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
-) -> (Option<String>, Option<IrTexture>) {
+) -> Option<Ue3TextureBinding> {
     let tfc_dirs = search.dirs().to_vec();
-    let Some((owner, index)) = locate(ctx, r, map, search) else {
-        return (None, None);
-    };
-    let Some((p, d)) = package_in(owner.as_deref(), map, search) else {
-        return (None, None);
-    };
-    let Some(export) = p.exports.get(index) else {
-        return (None, None);
-    };
+    let (owner, index) = locate(ctx, r, map, search)?;
+    let (p, d) = package_in(owner.as_deref(), map, search)?;
+    let export = p.exports.get(index)?;
     let class = export_class_name(p, export);
     if !class.starts_with("Texture") {
-        return (None, None);
+        return None;
     }
-    let name = Some(export.object_name.clone());
+    let label = export.object_name.clone();
     let dir_refs: Vec<&Path> = tfc_dirs.iter().map(PathBuf::as_path).collect();
-    let decoded = if class.eq_ignore_ascii_case("Texture2D") {
+    let texture = if class.eq_ignore_ascii_case("Texture2D") {
         crate::assets::ue3::texture::read_texture_with_tfc(d, p, index, &dir_refs).ok()
     } else {
         crate::assets::read_texture(d, p, index).ok()
     };
-    (name, decoded)
+    Some(Ue3TextureBinding {
+        id: (owner.map(|s| s.to_ascii_lowercase()), index),
+        label,
+        texture,
+    })
 }
 
 pub(crate) fn resolve_ue3_material_in(
@@ -640,12 +655,14 @@ pub(crate) fn resolve_ue3_material_in(
         let class = export_class_name(p, export);
         if class.starts_with("Texture") {
             let export_name = export.object_name.clone();
-            let (label, tex) = decode_ue3_texture_ref(
+            let binding = decode_ue3_texture_ref(
                 cur_owner.as_deref(),
                 ObjectRef::Export(cur_index as u32),
                 map,
                 search,
             );
+            let label = binding.as_ref().map(|b| b.label.clone());
+            let tex = binding.and_then(|b| b.texture);
             let mat = translate_legacy_to_pbr(
                 label.as_deref().unwrap_or(&export_name),
                 tex.clone(),
@@ -723,39 +740,30 @@ pub(crate) fn resolve_ue3_material_in(
         merged = h.clone().with_parent(&merged);
     }
 
-    let mut first_tex_for =
-        |pick: fn(&Ue3MaterialInfo) -> Option<i32>| -> (Option<String>, Option<IrTexture>) {
-            for (owner, h) in &hops {
-                if let Some(raw_ref) = pick(h) {
-                    let (lbl, tex) = decode_ue3_texture_ref(
-                        owner.as_deref(),
-                        ObjectRef::from_raw(raw_ref),
-                        map,
-                        search,
-                    );
-                    if tex.is_some() || lbl.is_some() {
-                        return (lbl, tex);
-                    }
-                }
-            }
-            (None, None)
-        };
-
-    let (mut diff_label, mut diffuse) = first_tex_for(|h| h.diffuse_ref);
-    let diffuse_from_emissive = diff_label.is_none() && diffuse.is_none();
-    if diffuse_from_emissive {
-        (diff_label, diffuse) = first_tex_for(|h| h.emissive_ref);
-    }
-    let glow_source = if diffuse_from_emissive || merged.unlit {
-        None
-    } else {
-        match first_tex_for(|h| h.emissive_ref) {
-            (label, tex) if label.is_none() || label != diff_label => tex,
-            _ => None,
-        }
+    let mut first_tex_for = |pick: fn(&Ue3MaterialInfo) -> Option<i32>| {
+        hops.iter().find_map(|(owner, h)| {
+            decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(pick(h)?), map, search)
+        })
     };
-    let (_, normal) = first_tex_for(|h| h.normal_ref);
-    let (op_label, opacity) = first_tex_for(|h| h.opacity_ref);
+
+    let base = first_tex_for(|h| h.diffuse_ref);
+    let glow_source = if let Some(diffuse) = base.as_ref().filter(|_| !merged.unlit) {
+        first_tex_for(|h| h.emissive_ref)
+            .filter(|glow| glow.id != diffuse.id)
+            .and_then(|glow| glow.texture)
+    } else {
+        None
+    };
+    let base = base.or_else(|| first_tex_for(|h| h.emissive_ref));
+    let normal = first_tex_for(|h| h.normal_ref).and_then(|b| b.texture);
+    let opacity = first_tex_for(|h| h.opacity_ref)
+        .filter(|op| {
+            base.as_ref()
+                .is_none_or(|b| b.id != op.id || b.texture.is_none())
+        })
+        .and_then(|b| b.texture);
+    let diff_label = base.as_ref().map(|b| b.label.clone());
+    let mut diffuse = base.and_then(|b| b.texture);
 
     // If a separate Opacity/OpacityMask texture was wired on a Masked/Translucent material,
     // bake its alpha/luminance into diffuse's alpha channel under a unique texture name.
@@ -764,14 +772,10 @@ pub(crate) fn resolve_ue3_material_in(
         crate::ir::material::BlendMode::Masked | crate::ir::material::BlendMode::Translucent
     ) {
         if let Some(op) = opacity.as_ref() {
-            if op_label.as_deref() != diff_label.as_deref() || diffuse.is_none() {
-                if let Some(comp) = crate::assets::ue2::material::composite_opacity(
-                    diffuse.as_ref(),
-                    op,
-                    &merged.name,
-                ) {
-                    diffuse = Some(comp);
-                }
+            if let Some(comp) =
+                crate::assets::ue2::material::composite_opacity(diffuse.as_ref(), op, &merged.name)
+            {
+                diffuse = Some(comp);
             }
         }
     }
@@ -963,6 +967,7 @@ fn resolve_map(
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
+    let no_slot_maps = vec![None; slots.materials.len()];
     MapClosure {
         level,
         world,
@@ -971,6 +976,8 @@ fn resolve_map(
         actors,
         materials: slots.materials,
         textures: slots.textures,
+        normal_textures: no_slot_maps.clone(),
+        emissive_textures: no_slot_maps,
         texture_animations: slots.animations,
         texture_status: slots.status,
         report,
@@ -1048,6 +1055,8 @@ struct Ue3SlotTable {
     used_names: std::collections::HashSet<String>,
     materials: Vec<Option<IrMaterial>>,
     textures: Vec<Option<IrTexture>>,
+    normal_textures: Vec<Option<IrTexture>>,
+    emissive_textures: Vec<Option<IrTexture>>,
     status: Vec<(String, bool)>,
 }
 
@@ -1098,17 +1107,24 @@ impl Ue3SlotTable {
             .unwrap_or(map.0);
         let fallback_name = crate::assets::common::object_name(ctx_pkg, mat_ref);
         let res = resolve_ue3_material_in(ctx, mat_ref, map, search);
-        let mut resolved = res.diffuse;
+        let slot = self.push_resolved(res, fallback_name);
+        self.index.insert(key, slot);
+        slot
+    }
+
+    fn push_resolved(&mut self, res: ResolvedUe3Material, fallback_name: String) -> usize {
+        let mut diffuse = res.diffuse;
         let slot = self.materials.len();
-        if let Some(tex) = resolved.as_mut() {
+        if let Some(tex) = diffuse.as_mut() {
             tex.name = self.unique_name(&tex.name, slot);
         }
         let label = res.tex_label.unwrap_or(fallback_name);
-        let mat = res.material;
-        self.status.push((label, resolved.is_some()));
-        self.materials.push(Some(mat));
-        self.textures.push(resolved);
-        self.index.insert(key, slot);
+        self.status.push((label, diffuse.is_some()));
+        self.materials.push(Some(res.material));
+        self.textures.push(diffuse);
+        self.normal_textures
+            .push(res.normal.and_then(|n| n.to_gltf_normal()));
+        self.emissive_textures.push(res.emissive);
         slot
     }
 
@@ -1121,6 +1137,8 @@ impl Ue3SlotTable {
         self.status.push((texture.name.clone(), true));
         self.materials.push(Some(mat));
         self.textures.push(Some(texture));
+        self.normal_textures.push(None);
+        self.emissive_textures.push(None);
         slot
     }
 }
@@ -1622,6 +1640,8 @@ fn load_ue3_map(
         actors,
         materials: slots.materials,
         textures: slots.textures,
+        normal_textures: slots.normal_textures,
+        emissive_textures: slots.emissive_textures,
         texture_animations,
         texture_status: slots.status,
         report,
@@ -3232,6 +3252,57 @@ mod tests {
 
     fn solid(rgb: [u8; 3]) -> IrTextureMip {
         IrTextureMip::new(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4)).unwrap()
+    }
+
+    #[test]
+    fn ue3_texture_bindings_distinguish_namesake_exports() {
+        let data = crate::package::fixtures::minimal_ue3_package(512, "Texture2D", "Panel");
+        let mut pkg = Package::parse(&data).unwrap();
+        pkg.exports.push(pkg.exports[0].clone());
+        let mut search = PackageSearch::new(vec![]);
+        let mut binding = |index| {
+            decode_ue3_texture_ref(None, ObjectRef::Export(index), (&pkg, &data), &mut search)
+                .unwrap()
+        };
+        let (a, b) = (binding(0), binding(1));
+        assert_eq!(a.label, b.label);
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.id, binding(0).id);
+    }
+
+    #[test]
+    fn ue3_map_slot_maps_stay_aligned_across_baked_terrain() {
+        let texture = |name, rgb| {
+            let mut tex = IrTexture::new(name);
+            tex.push_mip(solid(rgb)).unwrap();
+            tex
+        };
+        let mapped = |name, green| ResolvedUe3Material {
+            material: IrMaterial::new(name),
+            diffuse: None,
+            normal: Some(texture(name, [127, green, 240])),
+            emissive: Some(texture(name, [110, 20, 30])),
+            tex_label: None,
+            summary: String::new(),
+        };
+        let mut slots = Ue3SlotTable::default();
+        assert_eq!(slots.push_resolved(mapped("BSP", 55), "BSP".into()), 0);
+        assert_eq!(slots.baked(texture("Terrain", [30, 60, 90])), 1);
+        assert_eq!(slots.push_resolved(mapped("Prop", 100), "Prop".into()), 2);
+
+        assert_eq!(slots.normal_textures.len(), slots.materials.len());
+        assert_eq!(slots.emissive_textures.len(), slots.materials.len());
+        assert!(slots.normal_textures[1].is_none());
+        assert!(slots.emissive_textures[1].is_none());
+        assert_eq!(slots.textures[1].as_ref().unwrap().name, "Terrain");
+        for (slot, name, green) in [(0, "BSP", 200), (2, "Prop", 155)] {
+            let normal = slots.normal_textures[slot].as_ref().unwrap();
+            assert_eq!(normal.name, name);
+            assert_eq!(normal.base().unwrap().pixels[1], green);
+            let glow = slots.emissive_textures[slot].as_ref().unwrap();
+            assert_eq!(glow.name, name);
+            assert_eq!(&glow.base().unwrap().pixels[..4], &[110, 20, 30, 255]);
+        }
     }
 
     fn bsp_triangle() -> IrBspPoly {

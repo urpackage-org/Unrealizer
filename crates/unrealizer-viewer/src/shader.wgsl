@@ -53,7 +53,7 @@ struct Material {
     // x = has texture, y = masked, z = one-sided (by normal), w = has normal map
     flags: vec4<f32>,
     // x = blend_mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
-    // y = unlit (0/1), z = alpha_cutoff, w = has metal_rough_map (0/1)
+    // y = lighting (0 lit, 1 unlit, 2 unlit with a separate glow map), z = alpha_cutoff, w = has metal_rough_map (0/1)
     params: vec4<f32>,
     // x = roughness, y = metalness, z = has an env-map reflection, w = class (0=default,1=skin,2=armor,3=eye)
     pbr: vec4<f32>,
@@ -314,8 +314,13 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         glow = vec3<f32>(0.0);
     } else if (mode > 1.5) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
-    } else if (mode > 0.5 || material.params.y > 0.5 || is_modulate) {
+    } else if (mode > 0.5 || is_modulate) {
         return vec4<f32>(albedo.rgb, out_alpha);
+    } else if (material.params.y > 0.5) {
+        // Unlit surfaces bypass lights. Only a separate glow map adds to the base.
+        let color = albedo.rgb + select(vec3<f32>(0.0), glow, material.params.y > 1.5);
+        let alpha = select(out_alpha, max(color.r, max(color.g, color.b)), is_additive);
+        return vec4<f32>(color, alpha);
     }
     let l = normalize(frame.light_dir.xyz);
     var shade = 1.0;

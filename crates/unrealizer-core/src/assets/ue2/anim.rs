@@ -9,10 +9,12 @@
 //! prefix (version >= 115), a `Groups` array, and a per-notify object
 //! reference (version >= 112).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::assets::common::{
     export_class_name, export_reader, read_property_list_ue12, skip_state_frame, FQuat, PkgReader,
 };
-use crate::error::Result;
+use crate::error::{ParseError, Result};
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::FVector;
 use crate::package::{ExportEntry, ObjectRef, Package};
@@ -69,13 +71,20 @@ pub(crate) fn parse_animations(
         read_moves(&mut r)?
     };
     let anim_seqs = read_anim_seqs(&mut r, pkg, data)?;
+    let bones_by_name = index_bones_by_name(skeleton);
 
     let mut sequences = Vec::with_capacity(anim_seqs.len());
     for (i, seq) in anim_seqs.iter().enumerate() {
         let Some(motion) = moves.get(i) else {
             continue;
         };
-        sequences.push(build_sequence(seq, motion, &ref_bones, skeleton));
+        sequences.push(build_sequence(
+            seq,
+            motion,
+            &ref_bones,
+            skeleton,
+            &bones_by_name,
+        )?);
     }
     Ok(sequences)
 }
@@ -632,19 +641,15 @@ fn script_notify_name(pkg: &Package, data: &[u8], reference: i32) -> Option<Stri
     Some(pkg.names.get(index as usize)?.name.clone())
 }
 
-/// Mesh bone for animation track `j`. Packages that give two bones the same
-/// name (2K4_NvidiaIntro's Skaarj, SkaarjAnims) would send both tracks to one
-/// bone by name, so the bone at the same index wins when its name matches.
-fn track_bone(skeleton: &IrSkeleton, j: usize, name: &str) -> Option<usize> {
-    match skeleton.bones.get(j) {
-        Some(b) if b.name.eq_ignore_ascii_case(name) => Some(j),
-        _ => skeleton.bone_index(name).or_else(|| {
-            skeleton
-                .bones
-                .iter()
-                .position(|b| b.name.eq_ignore_ascii_case(name))
-        }),
+fn index_bones_by_name(skeleton: &IrSkeleton) -> HashMap<String, Option<usize>> {
+    let mut bones_by_name = HashMap::new();
+    for (index, bone) in skeleton.bones.iter().enumerate() {
+        bones_by_name
+            .entry(bone.name.to_ascii_lowercase())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(index));
     }
+    bones_by_name
 }
 
 fn build_sequence(
@@ -652,7 +657,8 @@ fn build_sequence(
     motion: &RawMotionChunk,
     ref_bones: &[RawNamedBone],
     skeleton: &IrSkeleton,
-) -> IrAnimSequence {
+    bones_by_name: &HashMap<String, Option<usize>>,
+) -> Result<IrAnimSequence> {
     let mut out = IrAnimSequence::new(seq.name.clone());
     out.rate = seq.rate;
     out.num_frames = seq.num_frames;
@@ -674,13 +680,33 @@ fn build_sequence(
         1.0
     };
 
-    for (j, ref_bone) in ref_bones.iter().enumerate() {
-        let Some(track) = motion.anim_tracks.get(j) else {
+    let mut used = HashSet::new();
+    for (j, (ref_bone, track)) in ref_bones.iter().zip(&motion.anim_tracks).enumerate() {
+        if track.key_quat.is_empty() && track.key_pos.is_empty() {
             continue;
+        }
+        let name = &ref_bone.name;
+        let ambiguous = || ParseError::InvalidData {
+            offset: 0,
+            message: format!("ambiguous UE2 bone mapping for `{name}` in `{}`", seq.name),
         };
-        let Some(bone) = track_bone(skeleton, j, &ref_bone.name) else {
-            continue;
+        // Same-index name matches preserve duplicate bones in rigs such as SkaarjAnims.
+        let bone = if skeleton
+            .bones
+            .get(j)
+            .is_some_and(|b| b.name.eq_ignore_ascii_case(name))
+        {
+            j
+        } else {
+            match bones_by_name.get(&name.to_ascii_lowercase()) {
+                Some(&Some(index)) => index,
+                Some(None) => return Err(ambiguous()),
+                None => continue,
+            }
         };
+        if !used.insert(bone) {
+            return Err(ambiguous());
+        }
 
         let key_count = track.key_time.len();
         let data_count = track.key_quat.len().max(track.key_pos.len());
@@ -726,9 +752,6 @@ fn build_sequence(
             }
         }
 
-        if rotations.is_empty() && translations.is_empty() {
-            continue;
-        }
         out.tracks.push(IrBoneTrack {
             bone,
             times,
@@ -737,7 +760,7 @@ fn build_sequence(
             scales: Vec::new(),
         });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -780,17 +803,82 @@ mod tests {
     }
 
     #[test]
-    fn tracks_for_bones_that_share_a_name_keep_their_own_bone() {
-        let mut skeleton = IrSkeleton::new();
-        skeleton.add_bone(IrBone::new("Bip01", -1));
-        skeleton.add_bone(IrBone::new("Bip01 Spine", 0));
-        skeleton.add_bone(IrBone::new("Bip01 Spine", 1));
-        assert_eq!(track_bone(&skeleton, 1, "Bip01 Spine"), Some(1));
-        assert_eq!(track_bone(&skeleton, 2, "bip01 spine"), Some(2));
-        // Animation bone order differs from the mesh: fall back to the name.
-        assert_eq!(track_bone(&skeleton, 0, "Bip01 Spine"), Some(2));
-        assert_eq!(track_bone(&skeleton, 2, "bip01"), Some(0));
-        assert_eq!(track_bone(&skeleton, 5, "Nope"), None);
+    fn ue2_track_mapping_preserves_matching_duplicates_and_rejects_ambiguity() {
+        let empty_track = || RawAnalogTrack {
+            _flags: 0,
+            key_quat: Vec::new(),
+            key_pos: Vec::new(),
+            key_time: Vec::new(),
+        };
+        let mut motion = RawMotionChunk {
+            track_time: 1.0,
+            _start_bone: 0,
+            _flags: 0,
+            _bone_indices: Vec::new(),
+            anim_tracks: (0..3)
+                .map(|_| RawAnalogTrack {
+                    key_pos: vec![FVector {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    }],
+                    ..empty_track()
+                })
+                .collect(),
+            _root_track: empty_track(),
+        };
+        let seq = RawAnimSeq {
+            name: "Idle".into(),
+            _start_frame: 0,
+            num_frames: 1,
+            rate: 30.0,
+            notifies: Vec::new(),
+        };
+        let source: Vec<_> = ["Root", "Spine", "Spine"]
+            .into_iter()
+            .map(|name| RawNamedBone {
+                name: name.into(),
+                _flags: 0,
+                _parent: 0,
+            })
+            .collect();
+        let build = |names: &[&str], motion: &RawMotionChunk| {
+            let mut skeleton = IrSkeleton::new();
+            for name in names {
+                skeleton.add_bone(IrBone::new(*name, -1));
+            }
+            build_sequence(
+                &seq,
+                motion,
+                &source,
+                &skeleton,
+                &index_bones_by_name(&skeleton),
+            )
+        };
+        let bones = |clip: IrAnimSequence| {
+            clip.tracks
+                .into_iter()
+                .map(|track| track.bone)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bones(build(&["Root", "Spine", "spine"], &motion).unwrap()),
+            [0, 1, 2]
+        );
+        for target in [
+            &["Root", "ExtraA", "ExtraB", "Spine", "Spine"][..],
+            &["Root", "Extra", "Spine"],
+        ] {
+            let err = build(target, &motion).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("ambiguous UE2 bone mapping for `Spine`"));
+        }
+        motion.anim_tracks[2] = empty_track();
+        assert_eq!(
+            bones(build(&["Extra", "Root", "spine"], &motion).unwrap()),
+            [1, 2]
+        );
     }
 
     struct TempDir(std::path::PathBuf);
@@ -977,6 +1065,136 @@ mod tests {
                 .map(|p| p.map(f32::to_bits))
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn uc2_package_with_common_animation(animation: &[u8]) -> Vec<u8> {
+        use crate::binary::BinaryWriter;
+        use crate::package::primitives::write_fstring_fixed;
+        use crate::package::PACKAGE_FILE_TAG;
+
+        let names = [
+            "None",
+            "Root",
+            "Idle",
+            "SkeletalMesh",
+            "MeshAnimation",
+            "Body",
+            "Test_Common",
+        ];
+        let mut name_table = BinaryWriter::new();
+        for name in names {
+            write_fstring_fixed(&mut name_table, name);
+            name_table.write_u32(0);
+        }
+
+        let mut mesh = vec![1, 0, 0, 0, 0]; // End of properties.
+        mesh.extend([0; 40]); // Bounds and sphere.
+        mesh.extend(2_i32.to_le_bytes()); // ULodMesh version.
+        mesh.extend([0; 100]); // Empty mesh header and reference bones.
+        mesh.extend(0_i32.to_le_bytes()); // No linked animation, so the common set is merged.
+        mesh.extend([0; 88]); // Empty LOD and base arrays, plus AuthKey.
+
+        let name_offset = 56;
+        let import_offset = name_offset + name_table.position() as i32;
+        let export_offset = import_offset + 2 * 14;
+        let mesh_offset = export_offset + 2 * 26;
+        let anim_offset = mesh_offset + mesh.len() as i32;
+        let mut package = BinaryWriter::new();
+        package.write_u32(PACKAGE_FILE_TAG);
+        package.write_u16(151);
+        package.write_u16(1);
+        for field in [
+            0,
+            names.len() as i32,
+            name_offset,
+            2,
+            export_offset,
+            2,
+            import_offset,
+        ] {
+            package.write_i32(field);
+        }
+        package.write_bytes(&[0; 20]); // GUID and generation count.
+        package.write_bytes(name_table.as_slice());
+        for class in [3, 4] {
+            package.write_i32(0); // Class package.
+            package.write_i32(0); // Class name.
+            package.write_i16(0); // Outer.
+            package.write_i32(class); // Object name.
+        }
+        for (class, name, offset, data) in [
+            (-1, 5, mesh_offset, mesh.as_slice()),
+            (-2, 6, anim_offset, animation),
+        ] {
+            package.write_i32(class);
+            package.write_i32(0); // Super.
+            package.write_i16(0); // Outer.
+            package.write_i32(name);
+            package.write_u32(0); // Object flags.
+            package.write_i32(data.len() as i32);
+            package.write_i32(offset);
+        }
+        package.write_bytes(&mesh);
+        package.write_bytes(animation);
+        package.into_bytes()
+    }
+
+    #[test]
+    fn uc2_port_reports_a_truncated_optional_common_set() {
+        let root = TempDir::new("port-truncated-common");
+        let path = root.0.join("Body.ukx");
+        // Valid property terminator, but the animation version is missing.
+        std::fs::write(&path, uc2_package_with_common_animation(&[1, 0, 0, 0, 0])).unwrap();
+        let port =
+            crate::ut2004_port::load_uc2_source(&path, Some("Body"), None, true, &[]).unwrap();
+        assert_eq!(port.closure.character.name, "Body");
+        assert!(port.closure.character.animations.is_empty());
+        assert_eq!(port.closure.report.dropped.len(), 1);
+        assert!(port.closure.report.dropped[0]
+            .starts_with("Skipped Test_Common: unexpected end of input"));
+        assert_eq!(port.notes, port.closure.report.dropped);
+    }
+
+    #[test]
+    fn uc2_port_loads_and_reports_external_common_animations() {
+        use crate::ut2004_port::load_uc2_source;
+
+        let root = TempDir::new("port-common");
+        let anims = root.0.join("XboxAnimations");
+        let textures = root.0.join("XboxTextures");
+        std::fs::create_dir(&anims).unwrap();
+        std::fs::create_dir(&textures).unwrap();
+        let package_path = anims.join("Body.ukx");
+        let xpr_path = textures.join("Test_Common_a_uma.xpr");
+        let (_, _, ext_data, key_buf) = make_uc2_anim_fixture(true);
+        std::fs::write(&package_path, uc2_package_with_common_animation(&ext_data)).unwrap();
+        let load = || load_uc2_source(&package_path, Some("Body"), None, true, &[]).unwrap();
+
+        let missing = load();
+        assert!(missing.closure.character.animations.is_empty());
+        assert_eq!(
+            missing.closure.report.dropped,
+            ["Skipped Test_Common: animation keys are stored in an Xbox .xpr file"]
+        );
+        assert_eq!(missing.notes, missing.closure.report.dropped);
+
+        std::fs::write(&xpr_path, b"invalid XPR").unwrap();
+        let broken = load();
+        assert!(broken.closure.character.animations.is_empty());
+        assert!(broken.closure.report.dropped.iter().any(
+            |note| note.contains("Skipped Test_Common: Xbox .xpr animation could not be read")
+        ));
+        assert_eq!(broken.notes, broken.closure.report.dropped);
+
+        std::fs::write(&xpr_path, make_xpr_anim("Test_Common_anim", &key_buf)).unwrap();
+        let restored = load();
+        assert!(restored.closure.report.dropped.is_empty());
+        assert!(restored
+            .closure
+            .character
+            .animations
+            .iter()
+            .any(|clip| clip.name == "Idle" && clip.num_frames == 2));
     }
 
     #[test]

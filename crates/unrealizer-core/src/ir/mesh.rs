@@ -134,6 +134,9 @@ pub struct IrSkeletalMesh {
     pub meters_per_uu: f32,
     pub vertices: Vec<IrVertex>,
     pub indices: Vec<u32>,
+    /// ActorX smoothing masks paired with their original IR triangles.
+    /// Keep the triangles so topology edits cannot attach masks to stale faces.
+    pub actorx_faces: Vec<([u32; 3], u32)>,
     pub sections: Vec<IrMeshSection>,
     pub materials: Vec<IrMeshMaterial>,
     /// The reference skeleton this mesh is bound to. For UE1-3 this is the mesh's
@@ -164,6 +167,7 @@ impl IrSkeletalMesh {
             meters_per_uu: super::scale::METERS_PER_UU_UE45,
             vertices: Vec::new(),
             indices: Vec::new(),
+            actorx_faces: Vec::new(),
             sections: Vec::new(),
             materials: Vec::new(),
             skeleton: IrSkeleton::new(),

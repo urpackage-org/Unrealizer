@@ -6,8 +6,6 @@ use anyhow::Context;
 use unrealizer_core::assets::{common::export_class_name, ue1, ue2, ue3};
 use unrealizer_core::export::{fbx, gltf};
 use unrealizer_core::files::write_atomic;
-use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
-use unrealizer_core::ir::material::IrMaterial;
 use unrealizer_core::ir::{IrCharacter, IrSkeletalMesh};
 use unrealizer_core::package::{EngineGeneration, Package};
 
@@ -70,16 +68,15 @@ pub fn run(package_path: &Path, output: &Path, asset: Option<&str>) -> anyhow::R
                 for w in &resolved.warnings {
                     eprintln!("  warning: {w}");
                 }
-                let any_materials = !resolved.materials.is_empty();
-                if any_materials {
+                if !resolved.materials.is_empty() {
+                    let verts = mesh.vertices.len();
+                    let indices = mesh.indices.len();
+                    let sections = mesh.sections.len();
                     let bin_path =
-                        write_textured_gltf(&mesh, &loaded.path, resolved, output, &mut guard)?;
+                        write_textured_gltf(mesh, &loaded.path, resolved, output, &mut guard)?;
                     println!(
-                        "Exported {}: {} vertices, {} indices, {} section(s)",
+                        "Exported {}: {verts} vertices, {indices} indices, {sections} section(s)",
                         output.display(),
-                        mesh.vertices.len(),
-                        mesh.indices.len(),
-                        mesh.sections.len()
                     );
                     println!("  buffer: {}", bin_path.display());
                     return Ok(());
@@ -149,7 +146,7 @@ pub(super) fn write_fbx(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<
 }
 
 fn write_textured_gltf(
-    mesh: &IrSkeletalMesh,
+    mesh: IrSkeletalMesh,
     pkg_path: &str,
     resolved: unrealizer_core::assets::ue45::material::ResolvedMeshMaterials,
     output: &Path,
@@ -164,48 +161,23 @@ fn write_textured_gltf(
         .to_string_lossy()
         .into_owned();
     let out_dir = output.parent().unwrap_or_else(|| Path::new("."));
-    let slot_materials: Vec<Option<IrMaterial>> =
-        resolved.materials.into_iter().map(Some).collect();
-    super::ue45::write_slot_textures(
+    let (doc, _) = super::ue45::build_textured_mesh_gltf(
+        mesh,
+        pkg_path,
+        resolved,
+        Vec::new(),
+        &bin_uri,
+        out_dir,
         guard,
-        &out_dir.join("textures"),
-        slot_materials.len(),
-        &resolved.diffuse_textures,
-        &resolved.normal_textures,
     )?;
-    let doc = if mesh.skeleton.bones.is_empty() {
-        gltf::export_level(
-            &mesh.name,
-            std::slice::from_ref(mesh),
-            &[],
-            &[],
-            &slot_materials,
-            &resolved.diffuse_textures,
-            &resolved.normal_textures,
-            &bin_uri,
-            "textures",
-        )
-    } else {
-        let mut character = IrCharacter::new(mesh.name.clone());
-        character.skeleton = mesh.skeleton.clone();
-        character.mesh = mesh.clone();
-        let src = CharacterSource::Ue45Package {
-            path: pkg_path.to_string(),
-            package_name: mesh.name.clone(),
-            object_name: Some(mesh.name.clone()),
-        };
-        let mut closure = CharacterClosure::new(src, character);
-        closure.materials = slot_materials;
-        closure.textures = resolved.diffuse_textures;
-        closure.normal_textures = resolved.normal_textures;
-        gltf::export_closure(&closure, &bin_uri, "textures")
-    }
-    .context("failed to build glTF document")?;
     write_atomic(output, doc.json.as_bytes())
         .with_context(|| format!("failed to write {}", output.display()))?;
     let bin_path = output.with_extension("bin");
     write_atomic(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
+    if let Some(warning) = doc.stats.skin_loss_message() {
+        eprintln!("  warning: {warning}");
+    }
     Ok(bin_path)
 }
 
@@ -234,6 +206,9 @@ pub fn write_gltf(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<std::p
     let bin_path = output.with_extension("bin");
     write_atomic(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
+    if let Some(warning) = doc.stats.skin_loss_message() {
+        eprintln!("  warning: {warning}");
+    }
     Ok(bin_path)
 }
 

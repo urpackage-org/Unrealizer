@@ -3,6 +3,109 @@
 Facts that cost a debugging session or a real-sample check to learn. Each entry
 says how it was verified. Newest first inside each section.
 
+## UE1–UE5 conversion audit (2026-12-29)
+
+Checked the December 29 research revision 1 against the code at `495cd34`
+and the fixes in this worktree. All 97 archive checksum entries matched.
+The UE1 compact-index cases passed in both directions. The Seam fixture
+kept all six corners in both frames, including the UV split and material slots.
+
+### Skin weights
+
+The exporter merges duplicate joints, drops zero weights, keeps the four
+largest and normalizes the result. The [glTF specification](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#skinned-mesh-attributes)
+allows more sets. Four is Unrealizer's compatibility choice. CLI reports
+now say how many vertices lost weight and give the largest discarded share
+of any one vertex's original total. Reusing a mesh in a level counts its
+vertices once.
+
+| Input | Vertices reduced | Largest share discarded |
+|---|---:|---:|
+| Six-joint control | 1 / 6 | 10.0000% |
+| UC2 Nephtys_Body | 12 / 3,296 | 3.2669% |
+| UE4 SK_Inner_Female1 | 24 / 18,843 | 9.8039% |
+| UE5 female_common | 0 / 1,368 | 0% |
+
+A separate binary read checked all 23,513 rows in these four exports.
+All joint indices were in range. The largest weight sum error was below
+0.0000001. The control kept joints 0–3. Moving only joints 4 and 5 by
+10 cm in the same direction would move the original vertex by 1 cm.
+The four retained joints produce no motion in that example. The percentages
+above do not measure pose error on the game meshes.
+
+Across 30 UE2, four UE3, one UE4 and one UE5 mesh, only the two game
+meshes above lost weight at the four-joint step. The largest deviation
+from a unit sum in decoded UE2 data was 0.00489813 before glTF normalization.
+These numbers describe the decoded meshes. Earlier format and import limits
+can also remove influences.
+
+### ActorX and animation
+
+- A PSK wedge has one material byte. Split shared wedges before choosing
+  the face width. Round trips at 65,535 and 65,536 wedges used `FACE0000`.
+  At 65,537 they used `FACE3200`. The Tilt mesh kept its four points, six
+  wedges, two slots and smoothing masks 1 and 2. A topology change invalidates
+  the saved masks.
+- Legacy files can leave every face material at zero. Their wedges index
+  the material table, whose texture IDs are signed 32-bit values. In a
+  two-material transfer, IDs 256 and 257 used to become one ID of 255.
+  Weight transfer now keeps both names and IDs. It also preserves distinct
+  flags on a shared texture. Merging duplicate bone weights before the
+  eight-influence import limit saved a secondary weight of 0.08.
+- Same-index bone names can repeat. A shifted, ambiguous match used to
+  combine two tracks and duplicate every timestamp. The reader now reports
+  the ambiguity. The writers reject distinct names that collide after
+  encoding, truncation or case folding.
+- UC2 ports now keep the source directory for external animation data and
+  report missing or unreadable XPR companions. Specific clips take priority
+  over matching Common clips. A truncated optional Common set now produces
+  a loss report and leaves the character's own clips usable. In the five-key
+  translation test, one outlier caused three keys to change. The existing
+  threshold still requires a difference greater than both 2 UU and 15%.
+- **In testing** — omitted UC2 channels. Tilt's missing and explicit
+  translations both decode to Z = 4 after dense PSA export, even with
+  a replacement bind Z of 6. The middle rotation survives. Recovering
+  the distinction needs [channel metadata](https://www.gildor.org/smf/index.php?topic=212.15)
+  such as `RemoveTracks`. Unrealizer does not read or write that companion.
+
+### Textures and the viewer
+
+- The UE3 and UE4/5 mesh and level paths now keep normal and glow images
+  aligned with their material slots. A missing glow mask no longer applies
+  its tint to a whole UE4/5 surface. A failed joint check leaves an existing
+  slot PNG untouched. Tests also cover manual material replacement, packed
+  roughness and metallic channels, and glow on unlit surfaces.
+- A UE4/5 unlit sign can use the same image for its base and glow, or
+  provide only a glow image. With a default white base, the viewer used
+  to add the light twice or wash out the sign. Both cases now use one
+  image. Separate images stay separate. If the glow mask is missing,
+  glTF uses the unlit base image and tint, even after a failed decode
+  clears the mask name.
+- In a 320 × 320 offscreen test, both single-image cases matched a
+  four-colour reference byte for byte in Lit and Unlit modes. The centre
+  cutout stayed transparent. The glTF used one PNG, kept alpha at 0.75
+  and stored the 2× glow in `KHR_materials_emissive_strength`. Every
+  component of `baseColorFactor` stayed within [0, 1].
+- A 512 × 512 offscreen render of a four-colour glow map on UV1 with
+  constant UV0 matched the UV0 control byte for byte. The viewer still
+  uses one UV set per primitive. When maps disagree it warns and gives
+  the base colour priority. Full multi-UV fidelity and external editor
+  round trips remain **in testing**.
+
+### Verification limits
+
+The five-engine precision pilot passed on one character per generation.
+Cargo ran 2,246 tests successfully with zero failures and eight ignored.
+Optional sample tests can return early when files are missing. Formatting,
+the locked all-target build and Clippy with warnings denied passed.
+Seven targeted Windows viewer checks passed. The native file and folder
+dialogs each returned the expected path and cleared on cancellation in a
+separate interactive Windows desktop session. The ignored full-game parity
+test remains **in testing**.
+
+Rust callers using full struct literals need to supply the new fields on
+`IrSkeletalMesh`, `GltfStats`, `MapClosure` and `StaticMeshClosure`.
+
 ## UE4 / UE5 packages
 
 - **Uncooked UE4.12 skeletal meshes are the cooked 4.12 layout plus three

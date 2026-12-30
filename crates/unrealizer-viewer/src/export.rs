@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context};
 use glam::{Mat3, Mat4, Vec3};
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{
-    export_mesh_with_materials, sanitize_file_stem, TextureFileAllocator,
+    export_mesh_with_pbr_maps, sanitize_file_stem, TextureFileAllocator,
 };
 use unrealizer_core::ir::material::IrMaterial;
 use unrealizer_core::ir::{
@@ -124,6 +124,7 @@ pub fn export_scene_gltf(
     let mut slot_textures: Vec<Option<IrTexture>> = Vec::new();
     let mut slot_normals: Vec<Option<IrTexture>> = Vec::new();
     let mut slot_emissive: Vec<Option<IrTexture>> = Vec::new();
+    let mut slot_metal_rough: Vec<Option<IrTexture>> = Vec::new();
     let mut seen_images: std::collections::HashMap<String, (u32, u32, Vec<u8>)> =
         std::collections::HashMap::new();
 
@@ -208,25 +209,30 @@ pub fn export_scene_gltf(
                 let norm = mat.normal_map.as_deref().and_then(|img| {
                     view_image_to_ir_unique(img, &format!("s{global_slot}_n"), &mut seen_images)
                 });
-                // Unlit glTF slots reuse base_color_texture as emissiveTexture and
-                // skip separate emissive maps, so keep slot_emissive aligned.
-                let emis = if mat.unlit {
-                    None
-                } else {
-                    mat.surface.emissive_map.as_deref().and_then(|img| {
-                        view_image_to_ir_unique(img, &format!("s{global_slot}_e"), &mut seen_images)
-                    })
-                };
+                let emis = mat.surface.emissive_map.as_deref().and_then(|img| {
+                    view_image_to_ir_unique(img, &format!("s{global_slot}_e"), &mut seen_images)
+                });
+                let metal_rough = mat.surface.metal_rough_map.as_deref().and_then(|img| {
+                    let mut tex = view_image_to_ir_unique(
+                        img,
+                        &format!("s{global_slot}_mr"),
+                        &mut seen_images,
+                    )?;
+                    tex.srgb = false;
+                    Some(tex)
+                });
                 let ir_mat = view_material_to_ir(mat, &diff, &norm, &emis);
                 slot_materials.push(Some(ir_mat));
                 slot_textures.push(diff);
                 slot_normals.push(norm);
                 slot_emissive.push(emis);
+                slot_metal_rough.push(metal_rough);
             } else {
                 slot_materials.push(None);
                 slot_textures.push(None);
                 slot_normals.push(None);
                 slot_emissive.push(None);
+                slot_metal_rough.push(None);
             }
             ir_mesh.materials.push(IrMeshMaterial::default());
         }
@@ -250,12 +256,13 @@ pub fn export_scene_gltf(
     }
 
     let bin_name = format!("{stem}.bin");
-    let doc = export_mesh_with_materials(
+    let doc = export_mesh_with_pbr_maps(
         &ir_mesh,
         &slot_materials,
         &slot_textures,
         &slot_normals,
         &slot_emissive,
+        &slot_metal_rough,
         &bin_name,
         "textures",
     )
@@ -269,11 +276,12 @@ pub fn export_scene_gltf(
         .with_context(|| format!("write {}", gltf_path.display()))?;
     std::fs::write(&bin_path, &doc.bin).with_context(|| format!("write {}", bin_path.display()))?;
 
-    let tex_files = TextureFileAllocator::new().alloc_slot_maps(
+    let tex_files = TextureFileAllocator::new().alloc_slot_pbr_maps(
         slot_materials.len(),
         &slot_textures,
         &slot_normals,
         &slot_emissive,
+        &slot_metal_rough,
     );
     let texture_count = tex_files.len();
     if texture_count > 0 {
@@ -681,12 +689,27 @@ mod tests {
     fn export_scene_gltf_preserves_material_overrides_and_round_trips() {
         let dir = TempDir::new("overrides");
         let mut scene = Scene::default();
-        scene.set_single(test_mesh_with_overrides());
+        let mut mesh = test_mesh_with_overrides();
+        let packed = [5, 77, 203, 255];
+        let glow = [231, 133, 17, 255];
+        let map = |pixels: [u8; 4]| {
+            Arc::new(ViewImage {
+                name: "CustomSkin".into(),
+                width: 1,
+                height: 1,
+                pixels: pixels.to_vec(),
+            })
+        };
+        mesh.materials[0].surface.roughness = 0.5;
+        mesh.materials[0].surface.metallic = 0.75;
+        mesh.materials[0].surface.metal_rough_map = Some(map(packed));
+        mesh.materials[1].surface.emissive_map = Some(map(glow));
+        scene.set_single(mesh);
 
         let summary = export_scene_gltf(&scene, &dir.0, None).expect("export scene");
         assert!(summary.gltf_path.is_file());
         assert!(summary.bin_path.is_file());
-        assert_eq!(summary.texture_count, 1);
+        assert_eq!(summary.texture_count, 3);
         assert_eq!(summary.material_count, 2);
         assert_eq!(summary.vertex_count, 4);
         assert_eq!(summary.triangle_count, 2);
@@ -705,8 +728,10 @@ mod tests {
             serde_json::json!([0.2, 0.8, 1.0])
         );
 
-        let uri = json["images"][0]["uri"].as_str().unwrap();
-        assert!(dir.0.join(uri).is_file(), "missing texture {uri}");
+        for img in json["images"].as_array().unwrap() {
+            let uri = img["uri"].as_str().unwrap();
+            assert!(dir.0.join(uri).is_file(), "missing texture {uri}");
+        }
 
         let LoadedAsset::Mesh(reloaded) =
             loaders::load_asset(&summary.gltf_path, None).expect("reload exported glTF")
@@ -717,6 +742,19 @@ mod tests {
         assert_eq!(reloaded.materials.len(), 2);
         assert!(reloaded.materials[0].texture.is_some());
         assert_eq!(reloaded.materials[0].blend_mode, BlendMode::Masked);
+        let surface = &reloaded.materials[0].surface;
+        assert_eq!(surface.roughness, 0.5);
+        assert_eq!(surface.metallic, 0.75);
+        assert_eq!(surface.metal_rough_map.as_ref().unwrap().pixels, packed);
+        assert_eq!(
+            reloaded.materials[1]
+                .surface
+                .emissive_map
+                .as_ref()
+                .unwrap()
+                .pixels,
+            glow,
+        );
     }
 
     #[test]

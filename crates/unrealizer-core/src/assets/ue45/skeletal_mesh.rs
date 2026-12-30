@@ -1579,17 +1579,24 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>, uncooked: boo
             let Some(w) = lod.weights.get(vi) else {
                 continue;
             };
-            let total: f32 = w.iter().map(|x| x.1).sum();
             vert.influences = w
                 .iter()
                 .filter_map(|&(local, wt)| {
                     let bone = *s.bone_map.get(local as usize)? as usize;
                     (bone < bones).then_some(IrInfluence {
                         bone: bone as u32,
-                        weight: if total > 0.0 { wt / total } else { wt },
+                        weight: wt,
                     })
                 })
                 .collect();
+            // Invalid section-local indices and missing skeleton bones have no
+            // influence. Normalize only the weights that survived both lookups.
+            let total: f32 = vert.influences.iter().map(|i| i.weight).sum();
+            if total > 0.0 {
+                for inf in &mut vert.influences {
+                    inf.weight /= total;
+                }
+            }
         }
     }
     // FBX writes the entire index buffer, including any gaps between sections.
@@ -1675,6 +1682,22 @@ mod tests {
             uvs: vec![],
             weights: vec![],
         }
+    }
+
+    #[test]
+    fn unmapped_weights_do_not_dilute_surviving_bones() {
+        let mut lod = two_sections();
+        lod.sections[0].bone_map = vec![1, 0, 99];
+        lod.weights = vec![vec![(0, 3.), (1, 1.), (2, 4.), (3, 2.)], vec![(2, 1.)]];
+        let mut mesh = IrSkeletalMesh::new("test");
+        mesh.skeleton.add_bone(crate::ir::IrBone::new("root", -1));
+        mesh.skeleton.add_bone(crate::ir::IrBone::new("tip", 0));
+        build(&mut mesh, lod, vec![0, 0], false).unwrap();
+        let inf = &mesh.vertices[0].influences;
+        assert_eq!(inf.len(), 2);
+        assert_eq!((inf[0].bone, inf[0].weight), (1, 0.75));
+        assert_eq!((inf[1].bone, inf[1].weight), (0, 0.25));
+        assert!(mesh.vertices[1].influences.is_empty());
     }
 
     #[test]

@@ -14,10 +14,10 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context};
 use glam::{Mat4, Vec3};
 use unrealizer_core::assets::common::export_class_name;
-use unrealizer_core::assets::ue1;
+use unrealizer_core::assets::{ue1, ue45::material::ResolvedMeshMaterials};
 use unrealizer_core::convert::character::{load_ue2_closure_at, load_ue3_closure_at};
 use unrealizer_core::ir::closure::CharacterSource;
-use unrealizer_core::ir::IrCharacter;
+use unrealizer_core::ir::{material::IrMaterial, IrCharacter, IrTexture};
 use unrealizer_core::package::{EngineGeneration, ExportEntry, Package};
 
 use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
@@ -1023,6 +1023,44 @@ fn view_material_from_legacy_texture(
     })
 }
 
+fn ue45_slot_material(
+    name: &str,
+    resolved: &ResolvedMeshMaterials,
+) -> anyhow::Result<ResolvedSlotMaterial> {
+    let m = resolved
+        .materials
+        .first()
+        .context("material slot is missing")?;
+    let mut summary = format!(
+        "UE4/5 Material blend={:?} two_sided={} unlit={} clip={:.2}",
+        m.blend_mode, m.two_sided, m.unlit, m.alpha_cutoff
+    );
+    for warning in &resolved.warnings {
+        summary.push_str(&format!(" ({warning})"));
+    }
+    let mut slot = view_material_from_ir_parts(
+        name,
+        m,
+        resolved.diffuse_textures.first().and_then(Option::as_ref),
+        resolved.emissive_textures.first().and_then(Option::as_ref),
+        None,
+        Some(summary),
+    );
+    slot.material.normal_map = resolved
+        .normal_textures
+        .first()
+        .and_then(Option::as_ref)
+        .and_then(ViewImage::from_ir)
+        .map(Arc::new);
+    if slot.material.surface.emissive_map.is_none() {
+        slot.material
+            .surface
+            .emissive
+            .copy_from_slice(&m.emissive_color[..3]);
+    }
+    Ok(slot)
+}
+
 fn load_ue45_slot_material<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     object: Option<&PackageEntry>,
@@ -1049,70 +1087,9 @@ where
 
     let resolve_mat =
         |export_name: Option<&str>, load_pkg: &mut F| -> anyhow::Result<ResolvedSlotMaterial> {
-            let res = ue45::material::read_material(lp, export_name, load_pkg)
+            let res = ue45::material::resolve_material_slot(lp, export_name, load_pkg)
                 .map_err(|e| anyhow!("failed to read material: {e}"))?;
-            let mut diffuse = None;
-            let mut tex_note: Option<String> = None;
-            if let Some(pkg_path) = &res.diffuse_package {
-                let loaded_tp = if pkg_path.is_empty() {
-                    Ok(None)
-                } else {
-                    load_pkg(pkg_path).map(Some)
-                };
-                match loaded_tp {
-                    Ok(maybe_tp) => {
-                        let tp = maybe_tp.as_ref().unwrap_or(lp);
-                        let target_name = res
-                            .material
-                            .base_color_map
-                            .as_deref()
-                            .map(|n| n.rsplit('.').next().unwrap_or(n));
-                        let found = tp
-                            .package
-                            .exports
-                            .iter()
-                            .find(|e| {
-                                let c = export_class_name(&tp.package, e);
-                                is_texture_class(&c)
-                                    && target_name
-                                        .is_some_and(|o| e.object_name.eq_ignore_ascii_case(o))
-                            })
-                            .or_else(|| {
-                                target_name.is_none().then(|| {
-                                    tp.package.exports.iter().find(|e| {
-                                        is_texture_class(&export_class_name(&tp.package, e))
-                                    })
-                                })?
-                            });
-                        if let Some(exp) = found {
-                            if let Ok(tex) = tp.read_texture(exp) {
-                                diffuse = Some(tex);
-                            } else {
-                                tex_note = Some("diffuse texture failed to decode".into());
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        tex_note = Some(format!("missing texture package {pkg_path}"));
-                    }
-                }
-            }
-            let m = &res.material;
-            let mut summary = format!(
-                "UE4/5 Material blend={:?} two_sided={} unlit={} clip={:.2}",
-                m.blend_mode, m.two_sided, m.unlit, m.alpha_cutoff
-            );
-            if let Some(note) = tex_note {
-                summary.push_str(&format!(" ({note})"));
-            }
-            Ok(view_material_from_ir_parts(
-                export_name.unwrap_or("Material"),
-                m,
-                diffuse.as_ref(),
-                None,
-                None,
-                Some(summary),
-            ))
+            ue45_slot_material(export_name.unwrap_or("Material"), &res)
         };
 
     if let Some(obj) = object {
@@ -2294,7 +2271,11 @@ fn load_ue3_static(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
-    view.apply_slot_maps(&closure.materials, &closure.normal_textures, &[]);
+    view.apply_slot_maps(
+        &closure.materials,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    );
     Ok(view)
 }
 
@@ -2429,28 +2410,14 @@ where
     } else {
         ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &res.diffuse_textures)
     };
-    apply_ue45_materials(&mut view, &res.materials);
-    for (vm, tex) in view.materials.iter_mut().zip(&res.normal_textures) {
-        vm.normal_map = tex.as_ref().and_then(ViewImage::from_ir).map(Arc::new);
-    }
-    for (vm, tex) in view.materials.iter_mut().zip(&res.emissive_textures) {
-        if let Some(img) = tex.as_ref().and_then(ViewImage::from_ir) {
-            if vm.surface.emissive == [0.0; 3] {
-                vm.surface.emissive = [1.0; 3];
-            }
-            vm.surface.emissive_map = Some(Arc::new(img));
-        }
-    }
+    apply_ue45_materials(&mut view, &res);
     view.game = game;
     Ok(view)
 }
 
-fn apply_ue45_materials(
-    view: &mut ViewMesh,
-    materials: &[unrealizer_core::ir::material::IrMaterial],
-) {
+fn apply_ue45_materials(view: &mut ViewMesh, resolved: &ResolvedMeshMaterials) {
     use unrealizer_core::ir::material::BlendMode;
-    for (slot, ir_mat) in materials.iter().enumerate() {
+    for (slot, ir_mat) in resolved.materials.iter().enumerate() {
         if let Some(vm) = view.materials.get_mut(slot) {
             if !ir_mat.name.is_empty() {
                 vm.name = ir_mat.name.clone();
@@ -2475,29 +2442,46 @@ fn apply_ue45_materials(
             }
         }
     }
+    for (vm, tex) in view.materials.iter_mut().zip(&resolved.normal_textures) {
+        vm.normal_map = tex.as_ref().and_then(ViewImage::from_ir).map(Arc::new);
+    }
+    for (vm, tex) in view.materials.iter_mut().zip(&resolved.emissive_textures) {
+        if let Some(img) = tex.as_ref().and_then(ViewImage::from_ir) {
+            if vm.surface.emissive == [0.0; 3] {
+                vm.surface.emissive = [1.0; 3];
+            }
+            vm.surface.emissive_map = Some(Arc::new(img));
+        }
+    }
 }
 
-/// The merged texture slot of a placed material. Short names repeat across
-/// packages, so the whole material and its image must match.
+/// Short material names repeat across packages. Deduplicate only slots whose
+/// surface settings and all decoded texture channels match.
 fn map_slot(
     dedup: &mut HashMap<String, Vec<usize>>,
-    materials: &mut Vec<unrealizer_core::ir::material::IrMaterial>,
-    textures: &mut Vec<Option<unrealizer_core::ir::IrTexture>>,
-    mat: unrealizer_core::ir::material::IrMaterial,
-    tex: Option<unrealizer_core::ir::IrTexture>,
+    merged: &mut ResolvedMeshMaterials,
+    mat: IrMaterial,
+    [diffuse, normal, emissive]: [Option<IrTexture>; 3],
 ) -> usize {
-    fn image(t: &Option<unrealizer_core::ir::IrTexture>) -> Option<(u32, u32, &[u8])> {
+    fn image(t: &Option<IrTexture>) -> Option<(u32, u32, &[u8])> {
         let mip = t.as_ref()?.base()?;
         Some((mip.width, mip.height, &mip.pixels))
     }
     let same = dedup.entry(format!("{mat:?}")).or_default();
-    if let Some(&i) = same.iter().find(|&&i| image(&textures[i]) == image(&tex)) {
+    if let Some(&i) = same.iter().find(|&&i| {
+        image(&merged.diffuse_textures[i]) == image(&diffuse)
+            && image(&merged.normal_textures[i]) == image(&normal)
+            && image(&merged.emissive_textures[i]) == image(&emissive)
+    }) {
         return i;
     }
-    same.push(textures.len());
-    materials.push(mat);
-    textures.push(tex);
-    textures.len() - 1
+    let slot = merged.materials.len();
+    same.push(slot);
+    merged.materials.push(mat);
+    merged.diffuse_textures.push(diffuse);
+    merged.normal_textures.push(normal);
+    merged.emissive_textures.push(emissive);
+    slot
 }
 
 fn load_ue45_map<F>(
@@ -2510,9 +2494,8 @@ where
     F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
 {
     use unrealizer_core::assets::ue45;
-    use unrealizer_core::ir::material::IrMaterial;
     use unrealizer_core::ir::math::rotator_axes;
-    use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
+    use unrealizer_core::ir::IrSkeletalMesh;
 
     let mut level = ue45::level::read_level(&lp.package, &lp.data)
         .with_context(|| format!("failed to read level {source}"))?;
@@ -2544,8 +2527,7 @@ where
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Map".into());
     let mut merged = IrSkeletalMesh::new(map_name);
-    let mut merged_materials: Vec<IrMaterial> = Vec::new();
-    let mut merged_textures: Vec<Option<IrTexture>> = Vec::new();
+    let mut merged_slots = ResolvedMeshMaterials::default();
     let mut mat_cache = ue45::material::MaterialCache::default();
 
     for tile in &level.landscapes {
@@ -2572,9 +2554,13 @@ where
         };
         if let Some(tex) = hm {
             if let Some(mut lmesh) = ue45::level::build_landscape_mesh(tile, &tex) {
-                let base = merged_textures.len();
-                merged_materials.push(IrMaterial::new(tile.name.clone()));
-                merged_textures.push(None);
+                let base = merged_slots.materials.len();
+                merged_slots
+                    .materials
+                    .push(IrMaterial::new(tile.name.clone()));
+                merged_slots.diffuse_textures.push(None);
+                merged_slots.normal_textures.push(None);
+                merged_slots.emissive_textures.push(None);
                 for s in &mut lmesh.sections {
                     s.material_index = base as i32;
                 }
@@ -2655,18 +2641,28 @@ where
                 while res.materials.len() < needed {
                     res.materials
                         .push(IrMaterial::new(format!("Slot{}", res.materials.len())));
-                    res.diffuse_textures.push(None);
                 }
-                let mut slot_remap = Vec::with_capacity(res.materials.len());
-                for (mat, dtex) in res.materials.into_iter().zip(res.diffuse_textures) {
-                    slot_remap.push(map_slot(
-                        &mut slot_dedup,
-                        &mut merged_materials,
-                        &mut merged_textures,
-                        mat,
-                        dtex,
-                    ));
-                }
+                res.diffuse_textures.resize(needed, None);
+                res.normal_textures.resize(needed, None);
+                res.emissive_textures.resize(needed, None);
+                let textures = res
+                    .diffuse_textures
+                    .into_iter()
+                    .zip(res.normal_textures)
+                    .zip(res.emissive_textures);
+                let slot_remap: Vec<_> = res
+                    .materials
+                    .into_iter()
+                    .zip(textures)
+                    .map(|(mat, ((diffuse, normal), emissive))| {
+                        map_slot(
+                            &mut slot_dedup,
+                            &mut merged_slots,
+                            mat,
+                            [diffuse, normal, emissive],
+                        )
+                    })
+                    .collect();
                 for s in &mut m.sections {
                     let local = usize::try_from(s.material_index).unwrap_or(0);
                     let mapped = slot_remap.get(local).copied().unwrap_or(local);
@@ -2708,8 +2704,13 @@ where
         bail!("no placed meshes decoded from {source}");
     }
     merged.materials.clear();
-    let mut view = ViewMesh::from_ir(&merged, AssetKind::Map, source, &merged_textures);
-    apply_ue45_materials(&mut view, &merged_materials);
+    let mut view = ViewMesh::from_ir(
+        &merged,
+        AssetKind::Map,
+        source,
+        &merged_slots.diffuse_textures,
+    );
+    apply_ue45_materials(&mut view, &merged_slots);
     Ok(view)
 }
 
@@ -2912,6 +2913,7 @@ fn view_map(
     }
     let mut view = ViewMesh::from_ir(&merged, AssetKind::Map, source, &map.textures);
     view.apply_ir_materials(&map.materials, &map.textures);
+    view.apply_slot_maps(&map.materials, &map.normal_textures, &map.emissive_textures);
     view.spawns = map
         .actors
         .iter()
@@ -3128,30 +3130,46 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         })
         .collect();
 
+    let mut material_uv_sets = Vec::new();
     let materials: Vec<ViewMaterial> = doc
         .materials()
         .enumerate()
         .map(|(i, m)| {
             let pbr = m.pbr_metallic_roughness();
-            let texture = pbr
-                .base_color_texture()
-                .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+            let base_color = pbr.base_color_texture();
+            let normal = m.normal_texture();
+            let metal_rough = pbr.metallic_roughness_texture();
+            let emissive = m.emissive_texture();
+            // The renderer has one UV set per vertex. Preserve the base map's
+            // coordinates first, or another bound map's when there is no base map.
+            let mut uv_sets = [
+                base_color.as_ref().map(|t| t.tex_coord()),
+                normal.as_ref().map(|t| t.tex_coord()),
+                metal_rough.as_ref().map(|t| t.tex_coord()),
+                emissive.as_ref().map(|t| t.tex_coord()),
+            ]
+            .into_iter()
+            .flatten();
+            let uv_set = uv_sets.next().unwrap_or(0);
+            if uv_sets.any(|set| set != uv_set) {
+                tracing::warn!(
+                    file = %path.display(),
+                    material = i,
+                    "glTF material uses multiple UV sets; using TEXCOORD_{uv_set} for all its maps"
+                );
+            }
+            material_uv_sets.push(uv_set);
             let image_of = |i: usize| images.get(i).cloned().flatten();
-            let normal_map = m
-                .normal_texture()
-                .and_then(|t| image_of(t.texture().source().index()));
+            let texture = base_color.and_then(|t| image_of(t.texture().source().index()));
+            let normal_map = normal.and_then(|t| image_of(t.texture().source().index()));
             let surface = crate::scene::Surface {
                 roughness: pbr.roughness_factor(),
                 metallic: pbr.metallic_factor(),
-                metal_rough_map: pbr
-                    .metallic_roughness_texture()
-                    .and_then(|t| image_of(t.texture().source().index())),
+                metal_rough_map: metal_rough.and_then(|t| image_of(t.texture().source().index())),
                 emissive: m
                     .emissive_factor()
                     .map(|c| c * m.emissive_strength().unwrap_or(1.0)),
-                emissive_map: m
-                    .emissive_texture()
-                    .and_then(|t| image_of(t.texture().source().index())),
+                emissive_map: emissive.and_then(|t| image_of(t.texture().source().index())),
                 single_sided: !m.double_sided(),
                 ..Default::default()
             };
@@ -3369,11 +3387,10 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             // Primitives often share one vertex set (the Unrealizer exporter
             // writes one per mesh); upload each set once per node.
             use gltf::Semantic;
-            let uv_set = prim
-                .material()
-                .pbr_metallic_roughness()
-                .base_color_texture()
-                .map_or(0, |t| t.tex_coord());
+            let material_index = prim.material().index();
+            let uv_set = material_index
+                .map(|index| material_uv_sets[index])
+                .unwrap_or(0);
             let accessor = |semantic| prim.get(&semantic).map(|a| a.index());
             let normal = accessor(Semantic::Normals);
             let key = (
@@ -3479,7 +3496,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     }
                 }
             }
-            let material = prim.material().index().unwrap_or_else(|| {
+            let material = material_index.unwrap_or_else(|| {
                 needs_default_material = true;
                 default_material
             });
@@ -3808,24 +3825,68 @@ mod tests {
 
     #[test]
     fn a23_map_slots_distinguish_images_and_surface_settings() {
-        let mut mat = unrealizer_core::ir::material::IrMaterial::new("M_Wall");
+        let mut mat = IrMaterial::new("M_Wall");
         let red = pixel([255, 0, 0, 255]);
         let blue = pixel([0, 0, 255, 255]);
-        let (mut dedup, mut mats, mut texs) = Default::default();
-        let mut slot = |mat: &unrealizer_core::ir::material::IrMaterial, tex: &_| {
+        let mut dedup = HashMap::new();
+        let mut merged = ResolvedMeshMaterials::default();
+        let mut slot = |mat: &IrMaterial, maps: [Option<&IrTexture>; 3]| {
             map_slot(
                 &mut dedup,
-                &mut mats,
-                &mut texs,
+                &mut merged,
                 mat.clone(),
-                Some(Clone::clone(tex)),
+                maps.map(|image| image.cloned()),
             )
         };
-        assert_eq!(slot(&mat, &red), 0);
-        assert_eq!(slot(&mat, &red), 0);
-        assert_eq!(slot(&mat, &blue), 1);
+        assert_eq!(slot(&mat, [Some(&red), None, None]), 0);
+        assert_eq!(slot(&mat, [Some(&red), None, None]), 0);
+        assert_eq!(slot(&mat, [Some(&blue), None, None]), 1);
+        assert_eq!(slot(&mat, [Some(&red), Some(&blue), None]), 2);
+        assert_eq!(slot(&mat, [Some(&red), None, Some(&blue)]), 3);
+        assert_eq!(slot(&mat, [Some(&red), Some(&blue), Some(&red)]), 4);
+        assert_eq!(slot(&mat, [Some(&red), Some(&blue), Some(&blue)]), 5);
         mat.metallic = 0.42;
-        assert_eq!(slot(&mat, &red), 2);
+        assert_eq!(slot(&mat, [Some(&red), None, None]), 6);
+
+        let mesh = unrealizer_core::ir::IrSkeletalMesh::new("Placed");
+        let mut view = ViewMesh::from_ir(&mesh, AssetKind::Map, "", &merged.diffuse_textures);
+        apply_ue45_materials(&mut view, &merged);
+        assert!(view.materials[0].normal_map.is_none());
+        assert!(view.materials[0].surface.emissive_map.is_none());
+        assert_eq!(
+            view.materials[4].normal_map.as_ref().unwrap().pixels,
+            [0, 0, 255, 255]
+        );
+        assert_eq!(
+            view.materials[4]
+                .surface
+                .emissive_map
+                .as_ref()
+                .unwrap()
+                .pixels,
+            [255, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn ue45_manual_material_slot_keeps_normal_and_emissive_images() {
+        let mut mat = IrMaterial::new("M_Wall");
+        mat.emissive_color = [0.5, 0.25, 0.125, 1.0];
+        let resolved = ResolvedMeshMaterials {
+            materials: vec![mat],
+            diffuse_textures: vec![Some(pixel([10, 20, 30, 255]))],
+            normal_textures: vec![Some(pixel([128, 175, 250, 255]))],
+            emissive_textures: vec![Some(pixel([30, 40, 50, 255]))],
+            warnings: vec![],
+        };
+        let applied = ue45_slot_material("Wall", &resolved).unwrap().material;
+        assert_eq!(applied.texture.unwrap().pixels, [10, 20, 30, 255]);
+        assert_eq!(applied.normal_map.unwrap().pixels, [128, 175, 250, 255]);
+        assert_eq!(
+            applied.surface.emissive_map.unwrap().pixels,
+            [30, 40, 50, 255]
+        );
+        assert_eq!(applied.surface.emissive, [0.5, 0.25, 0.125]);
     }
 
     #[test]
@@ -3982,6 +4043,7 @@ mod tests {
         let mut cubic = [0.; 18];
         cubic[6] = 4.;
         push("VEC3", 6, floats(&cubic), 5126);
+        push("VEC2", 3, floats(&[0.25, 0.5].repeat(3)), 5126);
         accessors[0]["min"] = json!([0, 0, 0]);
         accessors[0]["max"] = json!([1, 1, 0]);
         doc["asset"] = json!({"version":"2.0"});
@@ -4038,16 +4100,36 @@ mod tests {
     }
 
     #[test]
-    fn a23_gltf_uses_base_color_uv_set() {
+    fn a23_gltf_uses_base_color_uv_set_with_mixed_channels() {
         let mut doc = triangle();
         doc["images"] = json!([{"uri":"base.png"}]);
         doc["textures"] = json!([{"source":0}]);
-        doc["materials"] =
-            json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}}]);
+        doc["materials"] = json!([{
+            "pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}},
+            "normalTexture":{"index":0,"texCoord":0}
+        }]);
         doc["meshes"][0]["primitives"] =
-            json!([{"attributes":{"POSITION":0,"TEXCOORD_1":2},"material":0}]);
+            json!([{"attributes":{"POSITION":0,"TEXCOORD_0":8,"TEXCOORD_1":2},"material":0}]);
         let mesh = import_fixture(doc).unwrap();
         assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+    }
+
+    #[test]
+    fn gltf_uses_non_base_texture_uv_set() {
+        for material in [
+            json!({"emissiveTexture":{"index":0,"texCoord":1}}),
+            json!({"normalTexture":{"index":0,"texCoord":1}}),
+            json!({"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0,"texCoord":1}}}),
+        ] {
+            let mut doc = triangle();
+            doc["images"] = json!([{"uri":"base.png"}]);
+            doc["textures"] = json!([{"source":0}]);
+            doc["materials"] = json!([material]);
+            doc["meshes"][0]["primitives"] =
+                json!([{"attributes":{"POSITION":0,"TEXCOORD_0":8,"TEXCOORD_1":2},"material":0}]);
+            let mesh = import_fixture(doc).unwrap();
+            assert_eq!(mesh.uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+        }
     }
 
     #[test]

@@ -421,7 +421,7 @@ struct MaterialUniform {
     base_color: [f32; 4],
     flags: [f32; 4],
     // x = blend mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
-    // y = unlit (0/1), z = alpha_cutoff, w = has metal_rough_map (0/1)
+    // y = lighting (0 lit, 1 unlit, 2 unlit with a separate glow map), z = alpha_cutoff, w = has metal_rough_map (0/1)
     params: [f32; 4],
     // x = roughness, y = metalness (factors; the map multiplies them),
     // z = has an env-map reflection (bindings 6 and 7), w = class (0..3)
@@ -1402,7 +1402,11 @@ impl ViewportRenderer {
                     ],
                     params: [
                         blend_code,
-                        m.unlit as u32 as f32,
+                        match (m.unlit, emissive_view.is_some()) {
+                            (false, _) => 0.0,
+                            (true, false) => 1.0,
+                            (true, true) => 2.0,
+                        },
                         m.alpha_cutoff,
                         metal_rough_view.is_some() as u32 as f32,
                     ],
@@ -2994,6 +2998,18 @@ mod tests {
         });
         assert!(lit != pixels(&scene, ViewMode::Lit));
         assert!(clay == pixels(&scene, ViewMode::Clay));
+
+        // An authored unlit sign still has a separate glow texture. ViewMode::Unlit
+        // deliberately shows just the base colour for inspection.
+        scene.update_material(0, 0, |m| {
+            m.unlit = true;
+            m.base_color = [0.0, 0.0, 0.0, 1.0];
+        });
+        let red = pixels(&scene, ViewMode::Lit);
+        let base = pixels(&scene, ViewMode::Unlit);
+        assert!(red != base);
+        scene.update_material(0, 0, |m| m.surface.emissive_map = None);
+        assert!(base == pixels(&scene, ViewMode::Lit));
     }
 
     #[test]

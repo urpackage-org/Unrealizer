@@ -13,17 +13,14 @@ pub fn run(source: &Path, target: &Path, output: &Path, opts: &TransferOptions) 
     let read = |p: &Path| -> Result<_> {
         let bytes = std::fs::read(p).with_context(|| format!("can't read {}", p.display()))?;
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
-        let mesh = unrealizer_core::assets::psk::read_psk(stem, &bytes)
-            .with_context(|| format!("{} is not a readable .psk", p.display()))?;
-        let names = unrealizer_core::assets::psk::inspect_psk(&bytes)
-            .map(|s| s.materials)
-            .unwrap_or_default();
-        Ok((mesh, names))
+        unrealizer_core::assets::psk::read_psk_with_material_names(stem, &bytes)
+            .with_context(|| format!("{} is not a readable .psk", p.display()))
     };
     let (source_mesh, _) = read(source)?;
     let (mut target_mesh, names) = read(target)?;
     let report = transfer_mesh_weights(&source_mesh, &mut target_mesh, opts)?;
-    let bytes = unrealizer_core::export::psk::export_psk(&target_mesh, &names)?;
+    let bytes =
+        unrealizer_core::export::psk::export_psk_preserving_texture_indices(&target_mesh, &names)?;
     write_atomic(output, &bytes).with_context(|| format!("can't write {}", output.display()))?;
 
     let pct = |n: usize| 100.0 * n as f64 / report.vertices.max(1) as f64;

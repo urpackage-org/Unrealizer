@@ -513,7 +513,16 @@ fn run_archives_inner(
                                 });
                             rep.notes.extend(resolved.warnings.iter().cloned());
                             let bin = unique_output(&mut used, output, &base, ".bin");
-                            write_archive_mesh(&loaded.path, mesh, resolved, &bin, &mut used, write)
+                            let loss = write_archive_mesh(
+                                &loaded.path,
+                                mesh,
+                                resolved,
+                                &bin,
+                                &mut used,
+                                write,
+                            )?;
+                            rep.notes.extend(loss);
+                            Ok(())
                         }
                     }
                 });
@@ -539,7 +548,7 @@ fn write_archive_mesh(
     bin: &Path,
     used: &mut HashSet<PathBuf>,
     mut write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     use unrealizer_core::export::{encode_texture_png, gltf};
     use unrealizer_core::ir::{closure::CharacterSource, CharacterClosure, IrCharacter};
 
@@ -602,7 +611,8 @@ fn write_archive_mesh(
         write(&path, &encode_texture_png(texture)?)?;
     }
     write(bin, &doc.bin)?;
-    write(&bin.with_extension("gltf"), doc.json.as_bytes())
+    write(&bin.with_extension("gltf"), doc.json.as_bytes())?;
+    Ok(doc.stats.skin_loss_message())
 }
 
 /// Every package file under `root` (or `root` itself), sorted.
@@ -1631,14 +1641,26 @@ mod tests {
         assert!(!out.join("Font.png").exists());
     }
 
-    fn triangle_files() -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn triangle_files(
+        skinned: bool,
+    ) -> (std::collections::BTreeMap<PathBuf, Vec<u8>>, Option<String>) {
         use unrealizer_core::assets::ue45::material::ResolvedMeshMaterials;
         use unrealizer_core::ir::{
-            material::IrMaterial, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex,
+            material::IrMaterial, IrBone, IrInfluence, IrMeshMaterial, IrMeshSection,
+            IrSkeletalMesh, IrVertex,
         };
         let mut mesh = IrSkeletalMesh::new("Tri");
         for pos in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
             mesh.vertices.push(IrVertex::new(pos, [0.; 2]));
+        }
+        if skinned {
+            for bone in 0..5 {
+                mesh.skeleton
+                    .add_bone(IrBone::new(format!("Joint{bone}"), -1));
+                mesh.vertices[0]
+                    .influences
+                    .push(IrInfluence { bone, weight: 0.2 });
+            }
         }
         mesh.indices = vec![0, 1, 2];
         mesh.materials.push(IrMeshMaterial::default());
@@ -1653,7 +1675,7 @@ mod tests {
             ..Default::default()
         };
         let mut files = std::collections::BTreeMap::new();
-        write_archive_mesh(
+        let loss = write_archive_mesh(
             "Tri.uasset",
             mesh,
             resolved,
@@ -1665,12 +1687,12 @@ mod tests {
             },
         )
         .unwrap();
-        files
+        (files, loss)
     }
 
     #[test]
     fn archive_mesh_references_written_texture() {
-        let files = triangle_files();
+        let (files, _) = triangle_files(false);
         let doc: serde_json::Value =
             serde_json::from_slice(&files[Path::new("Out/Tri.gltf")]).unwrap();
         assert_eq!(
@@ -1686,11 +1708,20 @@ mod tests {
 
     #[test]
     fn archive_mesh_records_bin() {
-        let files = triangle_files();
+        let (files, loss) = triangle_files(false);
+        assert!(loss.is_none());
         let doc: serde_json::Value =
             serde_json::from_slice(&files[Path::new("Out/Tri.gltf")]).unwrap();
         assert_eq!(doc["buffers"][0]["uri"], "Tri.bin");
         assert!(!files[Path::new("Out/Tri.bin")].is_empty());
+    }
+
+    #[test]
+    fn archive_mesh_reports_discarded_joint_weights() {
+        let (_, loss) = triangle_files(true);
+        let loss = loss.unwrap();
+        assert!(loss.contains("1 of 3 vertices"));
+        assert!(loss.contains("20.0000%"));
     }
 
     #[test]

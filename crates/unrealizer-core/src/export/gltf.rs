@@ -99,6 +99,19 @@ pub struct GltfStats {
     pub index_count: usize,
     pub bone_count: usize,
     pub animation_count: usize,
+    /// Vertices reduced to four distinct positive joint weights.
+    pub reduced_vertices: usize,
+    /// Largest fraction of a vertex's weight discarded before renormalization.
+    pub max_dropped_weight: f64,
+}
+
+impl GltfStats {
+    pub fn skin_loss_message(&self) -> Option<String> {
+        (self.reduced_vertices > 0).then(|| format!(
+            "glTF kept four joint weights on {} of {} vertices. Maximum discarded weight was {:.4}%.",
+            self.reduced_vertices, self.vertex_count, self.max_dropped_weight * 100.0
+        ))
+    }
 }
 
 /// Export a character as glTF 2.0. `bin_uri` is the `.bin` file name written
@@ -154,6 +167,7 @@ pub fn export_closure_with_scale(
         &closure.textures,
         &closure.normal_textures,
         &closure.emissive_textures,
+        &[],
         texture_dir,
     );
     Ok(doc.finish(stats))
@@ -217,8 +231,8 @@ pub struct TextureFileAllocator {
 
 struct SlotImages<'a> {
     files: Vec<(String, &'a IrTexture)>,
-    // Per material, in base, normal, emissive order.
-    indices: Vec<[Option<u32>; 3]>,
+    // Per material, in base, normal, emissive, metallic-roughness order.
+    indices: Vec<[Option<u32>; 4]>,
 }
 
 impl TextureFileAllocator {
@@ -267,8 +281,26 @@ impl TextureFileAllocator {
         slot_normals: &'a [Option<IrTexture>],
         slot_emissive: &'a [Option<IrTexture>],
     ) -> Vec<(String, &'a IrTexture)> {
-        self.slot_images(slot_count, slot_textures, slot_normals, slot_emissive)
-            .files
+        self.alloc_slot_pbr_maps(slot_count, slot_textures, slot_normals, slot_emissive, &[])
+    }
+
+    /// Collect all maps in the order used by [`export_mesh_with_pbr_maps`].
+    pub fn alloc_slot_pbr_maps<'a>(
+        &mut self,
+        slot_count: usize,
+        slot_textures: &'a [Option<IrTexture>],
+        slot_normals: &'a [Option<IrTexture>],
+        slot_emissive: &'a [Option<IrTexture>],
+        slot_metal_rough: &'a [Option<IrTexture>],
+    ) -> Vec<(String, &'a IrTexture)> {
+        self.slot_images(
+            slot_count,
+            slot_textures,
+            slot_normals,
+            slot_emissive,
+            slot_metal_rough,
+        )
+        .files
     }
 
     fn slot_images<'a>(
@@ -277,12 +309,13 @@ impl TextureFileAllocator {
         base: &'a [Option<IrTexture>],
         normal: &'a [Option<IrTexture>],
         emissive: &'a [Option<IrTexture>],
+        metal_rough: &'a [Option<IrTexture>],
     ) -> SlotImages<'a> {
         let mut files: Vec<(String, &IrTexture)> = Vec::new();
         let mut indices = Vec::with_capacity(slot_count);
         let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
         for i in 0..slot_count {
-            indices.push([base, normal, emissive].map(|maps| {
+            indices.push([base, normal, emissive, metal_rough].map(|maps| {
                 let tex = maps.get(i)?.as_ref()?;
                 // Compare only namesakes. A short name alone is not an asset ID.
                 let candidates = by_name.entry(&tex.name).or_default();
@@ -340,7 +373,13 @@ fn build_character_document(
     let joints: Vec<u32> = (1..=bone_count as u32).collect();
 
     // Mesh data.
-    let mesh_index = doc.add_mesh_with_skin(&character.mesh, bone_count > 0);
+    let mut stats = GltfStats {
+        vertex_count: character.mesh.vertices.len(),
+        index_count: character.mesh.indices.len(),
+        bone_count,
+        ..Default::default()
+    };
+    let mesh_index = doc.add_mesh_with_skin(&character.mesh, bone_count, &mut stats)?;
 
     // Skeleton nodes + inverse bind matrices (computed from the node transforms).
     let children = character.skeleton.child_indices();
@@ -437,16 +476,8 @@ fn build_character_document(
         doc.add_morph_animation(seq, character.mesh.morph_targets.len(), skeletal_count);
     }
 
-    let animation_count = doc.animations.len();
-    Ok((
-        doc,
-        GltfStats {
-            vertex_count: character.mesh.vertices.len(),
-            index_count: character.mesh.indices.len(),
-            bone_count,
-            animation_count,
-        },
-    ))
+    stats.animation_count = doc.animations.len();
+    Ok((doc, stats))
 }
 
 /// Export a standalone mesh (static or skinned, no animation) as glTF 2.0.
@@ -460,18 +491,19 @@ pub fn export_mesh_with_scale(
     scale_mode: ExportScaleMode,
 ) -> Result<GltfDocument> {
     let mut doc = Document::for_mesh(bin_uri, mesh, scale_mode);
-    let mesh_index = doc.add_mesh(mesh);
+    let mut stats = GltfStats {
+        vertex_count: mesh.vertices.len(),
+        index_count: mesh.indices.len(),
+        bone_count: mesh.skeleton.bone_count(),
+        ..Default::default()
+    };
+    let mesh_index = doc.add_mesh(mesh, &mut stats)?;
     doc.nodes.push(GltfNode {
         name: Some(mesh.name.clone()),
         mesh: Some(mesh_index),
         ..Default::default()
     });
-    Ok(doc.finish(GltfStats {
-        vertex_count: mesh.vertices.len(),
-        index_count: mesh.indices.len(),
-        bone_count: mesh.skeleton.bone_count(),
-        animation_count: 0,
-    }))
+    Ok(doc.finish(stats))
 }
 
 /// Export a standalone mesh (static or posed) with explicit per-slot materials
@@ -486,8 +518,38 @@ pub fn export_mesh_with_materials(
     bin_uri: &str,
     texture_dir: &str,
 ) -> Result<GltfDocument> {
+    export_mesh_with_pbr_maps(
+        mesh,
+        slot_materials,
+        slot_textures,
+        slot_normals,
+        slot_emissive,
+        &[],
+        bin_uri,
+        texture_dir,
+    )
+}
+
+/// Export a mesh with packed glTF metallic and roughness textures.
+#[allow(clippy::too_many_arguments)]
+pub fn export_mesh_with_pbr_maps(
+    mesh: &IrSkeletalMesh,
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    slot_normals: &[Option<IrTexture>],
+    slot_emissive: &[Option<IrTexture>],
+    slot_metal_rough: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+) -> Result<GltfDocument> {
     let mut doc = Document::for_mesh(bin_uri, mesh, ExportScaleMode::Physical);
-    let mesh_index = doc.add_mesh(mesh);
+    let mut stats = GltfStats {
+        vertex_count: mesh.vertices.len(),
+        index_count: mesh.indices.len(),
+        bone_count: mesh.skeleton.bone_count(),
+        ..Default::default()
+    };
+    let mesh_index = doc.add_mesh(mesh, &mut stats)?;
     doc.nodes.push(GltfNode {
         name: Some(mesh.name.clone()),
         mesh: Some(mesh_index),
@@ -498,14 +560,10 @@ pub fn export_mesh_with_materials(
         slot_textures,
         slot_normals,
         slot_emissive,
+        slot_metal_rough,
         texture_dir,
     );
-    Ok(doc.finish(GltfStats {
-        vertex_count: mesh.vertices.len(),
-        index_count: mesh.indices.len(),
-        bone_count: mesh.skeleton.bone_count(),
-        animation_count: 0,
-    }))
+    Ok(doc.finish(stats))
 }
 
 /// Export an unresolved level's BSP, actor transforms and lights. Package
@@ -643,6 +701,40 @@ pub fn export_resolved_level_with_scale(
     meters_per_uu: f32,
     scale_mode: ExportScaleMode,
 ) -> Result<GltfDocument> {
+    export_resolved_level_with_maps(
+        name,
+        world_meshes,
+        placed_meshes,
+        actors,
+        lights,
+        slot_materials,
+        slot_textures,
+        slot_normals,
+        &[],
+        bin_uri,
+        texture_dir,
+        meters_per_uu,
+        scale_mode,
+    )
+}
+
+/// Export resolved level materials with separate glow maps.
+#[allow(clippy::too_many_arguments)]
+pub fn export_resolved_level_with_maps(
+    name: &str,
+    world_meshes: &[IrSkeletalMesh],
+    placed_meshes: &[IrSkeletalMesh],
+    actors: &[(crate::ir::IrActor, Option<usize>)],
+    lights: &[crate::ir::IrLight],
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    slot_normals: &[Option<IrTexture>],
+    slot_emissive: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+    meters_per_uu: f32,
+    scale_mode: ExportScaleMode,
+) -> Result<GltfDocument> {
     use crate::ir::IrLightKind;
 
     let scale_to_m = gltf_scale_to_m(meters_per_uu, None, scale_mode);
@@ -654,7 +746,7 @@ pub fn export_resolved_level_with_scale(
     let mut children = Vec::new();
     let mut stats = GltfStats::default();
     for mesh in world_meshes {
-        let index = doc.add_mesh(mesh);
+        let index = doc.add_mesh(mesh, &mut stats)?;
         stats.vertex_count += mesh.vertices.len();
         stats.index_count += mesh.indices.len();
         children.push(doc.nodes.len() as u32);
@@ -664,7 +756,13 @@ pub fn export_resolved_level_with_scale(
             ..Default::default()
         });
     }
-    let placed: Vec<u32> = placed_meshes.iter().map(|m| doc.add_mesh(m)).collect();
+    // Count stored geometry once, even when many actors share a mesh.
+    let mut placed = Vec::with_capacity(placed_meshes.len());
+    for mesh in placed_meshes {
+        placed.push(doc.add_mesh(mesh, &mut stats)?);
+        stats.vertex_count += mesh.vertices.len();
+        stats.index_count += mesh.indices.len();
+    }
     for (actor, mesh) in actors {
         let scale = [
             actor.draw_scale * actor.draw_scale3d[0],
@@ -765,6 +863,7 @@ pub fn export_resolved_level_with_scale(
         slot_materials,
         slot_textures,
         slot_normals,
+        slot_emissive,
         &[],
         texture_dir,
     );
@@ -1020,6 +1119,11 @@ struct GltfPbrMetallicRoughness {
     roughness_factor: f32,
     #[serde(rename = "metallicFactor")]
     metallic_factor: f32,
+    #[serde(
+        rename = "metallicRoughnessTexture",
+        skip_serializing_if = "Option::is_none"
+    )]
+    metallic_roughness_texture: Option<GltfTextureRef>,
 }
 
 #[derive(Serialize)]
@@ -1294,12 +1398,25 @@ impl Document {
         accessor
     }
 
-    fn add_mesh(&mut self, mesh: &IrSkeletalMesh) -> u32 {
-        let skinned = mesh.vertices.iter().any(|v| !v.influences.is_empty());
-        self.add_mesh_with_skin(mesh, skinned)
+    fn add_mesh(&mut self, mesh: &IrSkeletalMesh, stats: &mut GltfStats) -> Result<u32> {
+        // Standalone meshes may carry joint attributes without a skeleton.
+        let joint_count = if mesh.vertices.iter().all(|v| v.influences.is_empty()) {
+            0
+        } else if mesh.skeleton.bones.is_empty() {
+            usize::from(u16::MAX) + 1
+        } else {
+            mesh.skeleton.bone_count()
+        };
+        self.add_mesh_with_skin(mesh, joint_count, stats)
     }
 
-    fn add_mesh_with_skin(&mut self, mesh: &IrSkeletalMesh, skinned: bool) -> u32 {
+    fn add_mesh_with_skin(
+        &mut self,
+        mesh: &IrSkeletalMesh,
+        joint_count: usize,
+        stats: &mut GltfStats,
+    ) -> Result<u32> {
+        let skinned = joint_count != 0;
         // Vertex attributes (shared across all primitives).
         let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
         let mut normals = Vec::with_capacity(mesh.vertices.len() * 3);
@@ -1331,15 +1448,36 @@ impl Document {
             // glTF JOINTS_0/WEIGHTS_0 are VEC4: merge duplicate bones, keep
             // the 4 heaviest influences and renormalize them to sum to 1.
             let mut merged: Vec<(u32, f32)> = Vec::with_capacity(v.influences.len());
+            let invalid = |reason: &str| crate::error::ParseError::InvalidData {
+                offset: 0,
+                message: format!("mesh {} vertex {vi} has {reason}", mesh.name),
+            };
             for inf in &v.influences {
+                if inf.weight == 0.0 {
+                    continue;
+                }
+                if !inf.weight.is_finite() || inf.weight < 0.0 {
+                    return Err(invalid("an invalid joint weight"));
+                }
+                if inf.bone as usize >= joint_count || inf.bone > u32::from(u16::MAX) {
+                    return Err(invalid(&format!("an out-of-range joint {}", inf.bone)));
+                }
                 match merged.iter_mut().find(|(b, _)| *b == inf.bone) {
                     Some(entry) => entry.1 += inf.weight,
                     None => merged.push((inf.bone, inf.weight)),
                 }
             }
             merged.sort_by(|a, b| b.1.total_cmp(&a.1));
-            merged.truncate(4);
-            let total: f32 = merged.iter().map(|(_, w)| *w).sum();
+            let total: f32 = merged.iter().take(4).map(|(_, w)| *w).sum();
+            if !total.is_finite() {
+                return Err(invalid("a non-finite joint weight sum"));
+            }
+            if merged.len() > 4 {
+                let dropped: f64 = merged[4..].iter().map(|(_, w)| f64::from(*w)).sum();
+                let sum: f64 = merged.iter().map(|(_, w)| f64::from(*w)).sum();
+                stats.reduced_vertices += 1;
+                stats.max_dropped_weight = stats.max_dropped_weight.max(dropped / sum);
+            }
             for k in 0..4 {
                 match merged.get(k) {
                     Some(&(bone, weight)) if total > 0.0 => {
@@ -1437,7 +1575,7 @@ impl Document {
             name: mesh.name.clone(),
             primitives,
         });
-        index
+        Ok(index)
     }
 
     fn add_animation(
@@ -1710,6 +1848,7 @@ impl Document {
         slot_textures: &[Option<IrTexture>],
         slot_normals: &[Option<IrTexture>],
         slot_emissive: &[Option<IrTexture>],
+        slot_metal_rough: &[Option<IrTexture>],
         texture_dir: &str,
     ) {
         let images = TextureFileAllocator::new().slot_images(
@@ -1717,6 +1856,7 @@ impl Document {
             slot_textures,
             slot_normals,
             slot_emissive,
+            slot_metal_rough,
         );
         let first_texture = self.textures.len() as u32;
         if !images.files.is_empty() {
@@ -1787,8 +1927,8 @@ impl Document {
                 ),
             };
 
-            let [mut base_color_texture, mut normal_texture, mut glow_texture] = images.indices[i]
-                .map(|idx| {
+            let [mut base_color_texture, mut normal_texture, mut glow_texture, mut metallic_roughness_texture] =
+                images.indices[i].map(|idx| {
                     idx.map(|j| GltfTextureRef {
                         index: first_texture + j,
                     })
@@ -1818,27 +1958,26 @@ impl Document {
                 use_nearest(&mut base_color_texture);
                 use_nearest(&mut glow_texture);
                 use_nearest(&mut normal_texture);
+                use_nearest(&mut metallic_roughness_texture);
             }
-            let (emissive_texture, emissive_factor) = if unlit {
-                let tex = base_color_texture
-                    .as_ref()
-                    .map(|r| GltfTextureRef { index: r.index });
-                let factor = if emissive_color != [0.0, 0.0, 0.0] {
-                    Some(emissive_color)
-                } else if tex.is_some() {
-                    Some([1.0, 1.0, 1.0])
-                } else {
-                    None
-                };
-                (tex, factor)
-            } else if let Some(tex) = glow_texture {
-                let factor = if emissive_color != [0.0, 0.0, 0.0] {
+            // A separate glow map takes precedence over the unlit fallback.
+            let has_tint = emissive_color != [0.0; 3];
+            let (emissive_texture, emissive_factor) = if let Some(tex) = glow_texture {
+                (
+                    Some(tex),
+                    Some(if has_tint { emissive_color } else { [1.0; 3] }),
+                )
+            } else if let Some(base) = base_color_texture.as_ref().filter(|_| unlit) {
+                // A missing mask's multiplier must not spill onto the whole
+                // surface. A failed decode may already have cleared both.
+                let [r, g, b, _] = base_color_factor;
+                let factor = if !has_emissive_map && has_tint {
                     emissive_color
                 } else {
-                    [1.0, 1.0, 1.0]
+                    [r, g, b]
                 };
-                (Some(tex), Some(factor))
-            } else if emissive_color != [0.0, 0.0, 0.0] && !has_emissive_map {
+                (Some(GltfTextureRef { index: base.index }), Some(factor))
+            } else if has_tint && !has_emissive_map {
                 (None, Some(emissive_color))
             } else {
                 (None, None)
@@ -1874,6 +2013,7 @@ impl Document {
                     base_color_texture,
                     roughness_factor,
                     metallic_factor,
+                    metallic_roughness_texture,
                 },
                 normal_texture,
                 emissive_texture,
@@ -2739,6 +2879,32 @@ mod tests {
     }
 
     #[test]
+    fn placed_skin_statistics_count_geometry_once_across_instances() {
+        let mut mesh = IrSkeletalMesh::new("Shared");
+        let mut vertex = crate::ir::IrVertex::new([0.0; 3], [0.0; 2]);
+        vertex.influences = (0..5)
+            .map(|bone| crate::ir::IrInfluence { bone, weight: 0.2 })
+            .collect();
+        mesh.vertices = vec![vertex; 3];
+        mesh.indices = vec![0, 1, 2];
+        let actors = ["A", "B"].map(|name| (crate::ir::IrActor::new(name, "Actor"), Some(0)));
+        let doc = export_level(
+            "Map",
+            &[],
+            &[mesh],
+            &actors,
+            &[],
+            &[],
+            &[],
+            "map.bin",
+            "tex",
+        )
+        .unwrap();
+        assert_eq!(doc.stats.reduced_vertices, 3);
+        assert_eq!((doc.stats.vertex_count, doc.stats.index_count), (3, 3));
+    }
+
+    #[test]
     fn level_with_nothing_in_it_writes_no_empty_arrays() {
         let doc = export_level(
             "SniperTracer",
@@ -2788,6 +2954,8 @@ mod tests {
             index_count: 3,
         });
         let doc = export_mesh(&mesh, "w.bin").unwrap();
+        assert_eq!(doc.stats.reduced_vertices, 1);
+        assert!((doc.stats.max_dropped_weight - 0.02 / 0.67).abs() < 1e-7);
         let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
         let prim = &json["meshes"][0]["primitives"][0]["attributes"];
         let read = |acc: u64, size: usize| {
@@ -2809,6 +2977,27 @@ mod tests {
             .collect();
         assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!((weights[0] - 0.4 / 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_joint_indices_and_weights_cannot_corrupt_gltf() {
+        let mut ch = two_slot_character();
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        for (bone, weight) in [(1, 1.0), (0, f32::NAN), (0, -1.0), (0, f32::INFINITY)] {
+            ch.mesh.vertices[0].influences = vec![crate::ir::IrInfluence { bone, weight }];
+            assert!(export_character(&ch, "bad.bin").is_err());
+        }
+        ch.mesh.vertices[0].influences = vec![crate::ir::IrInfluence {
+            bone: 65536,
+            weight: 1.0,
+        }];
+        assert!(export_mesh(&ch.mesh, "bad.bin").is_err());
+        ch.mesh.vertices[0].influences[0].weight = 0.0;
+        assert!(export_character(&ch, "ok.bin")
+            .unwrap()
+            .stats
+            .skin_loss_message()
+            .is_none());
     }
 
     #[test]
@@ -3157,6 +3346,74 @@ mod tests {
                 "{uri} not in {expected_files:?}"
             );
         }
+    }
+
+    #[test]
+    fn unlit_level_without_glow_pixels_uses_base_instead_of_mask_tint() {
+        let mut sign = IrMaterial::new("Sign");
+        sign.unlit = true;
+        sign.base_color_tint = [0.5, 1.0, 0.25, 1.0];
+        sign.emissive_map = Some("MissingGlow".into());
+        sign.emissive_color = [8.0, 0.0, 0.0, 1.0];
+        // A failed UE4/5 decode clears both the map name and its multiplier.
+        let mut cleared = sign.clone();
+        cleared.emissive_map = None;
+        cleared.emissive_color[..3].fill(0.0);
+        let doc = export_level(
+            "Signs",
+            &[two_slot_character().mesh],
+            &[],
+            &[],
+            &[Some(sign), Some(cleared)],
+            &[
+                Some(one_pixel_texture("Panel")),
+                Some(one_pixel_texture("Other")),
+            ],
+            &[],
+            "signs.bin",
+            "tex",
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        for slot in 0..2 {
+            let mat = &json["materials"][slot];
+            let base = &mat["pbrMetallicRoughness"]["baseColorTexture"]["index"];
+            assert!(base.is_number());
+            assert_eq!(mat["emissiveTexture"]["index"], *base);
+            assert_eq!(mat["emissiveFactor"], serde_json::json!([0.5, 1.0, 0.25]));
+            assert!(mat.get("extensions").is_none());
+        }
+    }
+
+    #[test]
+    fn level_glow_uses_the_correct_image_even_when_names_match() {
+        let mut mat = IrMaterial::new("Sign");
+        mat.unlit = true;
+        mat.emissive_map = Some("Panel".into());
+        let base = one_pixel_texture("Panel");
+        let mut glow = base.clone();
+        glow.mips[0].pixels[0] ^= 255;
+        let doc = export_resolved_level_with_maps(
+            "Sign",
+            &[two_slot_character().mesh],
+            &[],
+            &[],
+            &[],
+            &[Some(mat)],
+            &[Some(base)],
+            &[],
+            &[Some(glow)],
+            "sign.bin",
+            "tex",
+            0.01,
+            ExportScaleMode::Physical,
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let mat = &json["materials"][0];
+        assert_eq!(mat["pbrMetallicRoughness"]["baseColorTexture"]["index"], 0);
+        assert_eq!(mat["emissiveTexture"]["index"], 1);
+        assert_eq!(json["images"][1]["uri"], "tex/Panel_1.png");
     }
 
     #[test]

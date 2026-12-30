@@ -6,7 +6,7 @@ says how it was verified. Newest first inside each section.
 ## UE1–UE5 conversion audit (2026-12-29)
 
 Checked the December 29 research revision 1 against the code at `495cd34`
-and the fixes in this worktree. All 97 archive checksum entries matched.
+and the v0.3.38 changes reviewed at `6a85b74`. All 97 archive checksums matched.
 The UE1 compact-index cases passed in both directions. The Seam fixture
 kept all six corners in both frames, including the UV split and material slots.
 
@@ -14,10 +14,11 @@ kept all six corners in both frames, including the UV split and material slots.
 
 The exporter merges duplicate joints, drops zero weights, keeps the four
 largest and normalizes the result. The [glTF specification](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#skinned-mesh-attributes)
-allows more sets. Four is Unrealizer's compatibility choice. CLI reports
-now say how many vertices lost weight and give the largest discarded share
-of any one vertex's original total. Reusing a mesh in a level counts its
-vertices once.
+allows more sets. Four is Unrealizer's compatibility choice.
+`convert`, `batch`, `export-mesh` and the UE4/5 level exporter report how
+many vertices lost weight and the largest share any one vertex lost. A mesh
+used several times in a level counts once. `export` and character `mix`
+apply the same limit silently.
 
 | Input | Vertices reduced | Largest share discarded |
 |---|---:|---:|
@@ -59,9 +60,11 @@ can also remove influences.
 - UC2 ports now keep the source directory for external animation data and
   report missing or unreadable XPR companions. Specific clips take priority
   over matching Common clips. A truncated optional Common set now produces
-  a loss report and leaves the character's own clips usable. In the five-key
-  translation test, one outlier caused three keys to change. The existing
-  threshold still requires a difference greater than both 2 UU and 15%.
+  a loss report and leaves the character's own clips usable. A separate
+  five-key translation probe measured three changed keys after one outlier.
+  The regression test uses a three-key track and checks that one outlier
+  changes two keys. The threshold requires a difference greater than both
+  2 UU and 15%.
 - **In testing** — omitted UC2 channels. Tilt's missing and explicit
   translations both decode to Z = 4 after dense PSA export, even with
   a replacement bind Z of 6. The middle rotation survives. Recovering

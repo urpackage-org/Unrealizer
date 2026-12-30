@@ -31,7 +31,8 @@ use crate::error::{ParseError, Result};
 use crate::ir::IrCharacter;
 use crate::package::{ExportEntry, ObjectRef, Package};
 
-pub(crate) use anim::parse_animations;
+use anim::parse_animations;
+pub(crate) use anim::parse_animations_reporting;
 
 /// Find the first export whose class name matches (exact, case-insensitive).
 fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
@@ -142,11 +143,25 @@ pub fn read_animation_set(
     name: &str,
     skeleton: &crate::ir::IrSkeleton,
 ) -> Result<Vec<crate::ir::IrAnimSequence>> {
+    anim::parse_animations(pkg, animation_export(pkg, name)?, data, skeleton)
+}
+
+/// Automatic links can keep the valid clips even if another clip is ambiguous.
+pub(crate) fn read_animation_set_reporting(
+    pkg: &Package,
+    data: &[u8],
+    name: &str,
+    skeleton: &crate::ir::IrSkeleton,
+    report: &mut crate::ir::fidelity::FidelityReport,
+) -> Result<Vec<crate::ir::IrAnimSequence>> {
+    parse_animations_reporting(pkg, animation_export(pkg, name)?, data, skeleton, report)
+}
+
+fn animation_export<'a>(pkg: &'a Package, name: &str) -> Result<&'a ExportEntry> {
     let (groups, short) = name
         .rsplit_once('.')
         .map_or((None, name), |(g, n)| (Some(g), n));
-    let export = pkg
-        .exports
+    pkg.exports
         .iter()
         .find(|e| {
             if !e.object_name.eq_ignore_ascii_case(short)
@@ -173,8 +188,7 @@ pub fn read_animation_set(
         .ok_or_else(|| ParseError::InvalidData {
             offset: 0,
             message: format!("no MeshAnimation export named {name}"),
-        })?;
-    anim::parse_animations(pkg, export, data, skeleton)
+        })
 }
 
 /// Name of the `MeshAnimation` export a skeletal mesh links to (its default

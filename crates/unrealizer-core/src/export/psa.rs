@@ -9,10 +9,11 @@
 //! Matches `export::psk`: root bone 0 stores `ParentIndex = 0`, translations
 //! mirror Y, and bind and key rotations use the same ActorX conversion.
 
+use crate::assets::psk::MAX_CHUNK_ITEMS;
 use crate::error::{ParseError, Result};
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
 
-use super::psk::{actorx_rotation, chunk, f32s, fixed_name};
+use super::psk::{actorx_rotation, chunk, f32s, fixed_name, validate_names};
 
 /// Write `skeleton` and `animations` as an ActorX `.psa` file.
 pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Result<Vec<u8>> {
@@ -28,6 +29,48 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
     }
 
     let bone_count = skeleton.bones.len();
+    let too_many_keys = || {
+        ParseError::Unsupported(format!(
+            "PSA exceeds the ActorX limit of {MAX_CHUNK_ITEMS} animation keys"
+        ))
+    };
+    if bone_count > MAX_CHUNK_ITEMS || animations.len() > MAX_CHUNK_ITEMS {
+        return Err(too_many_keys());
+    }
+
+    // Validate all counts before writing or allocating key storage. The same
+    // cap also keeps frame offsets and per-sequence counts in range for i32.
+    let mut sequences = Vec::new();
+    let mut total_keys = 0usize;
+    for anim in animations {
+        let rate = if anim.rate.is_finite() && anim.rate > 0.001 {
+            anim.rate
+        } else {
+            30.0
+        };
+        let track_max = anim.tracks.iter().map(|t| t.times.len()).max().unwrap_or(0);
+        let time_frames = anim
+            .tracks
+            .iter()
+            .filter_map(|t| t.times.last().copied())
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            // Tolerance: retimed keys land a hair past a whole frame.
+            .map(|t| ((t * rate - 1e-3).ceil().max(0.0) as usize).saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        let frames = (anim.num_frames.max(0) as usize)
+            .max(track_max)
+            .max(time_frames);
+        total_keys = frames
+            .checked_mul(bone_count)
+            .and_then(|keys| total_keys.checked_add(keys))
+            .filter(|&keys| keys <= MAX_CHUNK_ITEMS)
+            .ok_or_else(too_many_keys)?;
+        sequences.push((frames, rate));
+    }
+    validate_names("bone", skeleton.bones.iter().map(|bone| bone.name.as_str()))?;
+    validate_names("sequence", animations.iter().map(|anim| anim.name.as_str()))?;
+
     let children = skeleton.child_indices();
     let mut out = Vec::new();
     chunk(&mut out, "ANIMHEAD", 0, 0);
@@ -45,34 +88,10 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
         f32s(&mut out, &[0.0, 0.0, 0.0, 0.0]); // Length, Size
     }
 
-    // Prepare per-sequence frame counts & compute total keys.
-    let frame_counts: Vec<usize> = animations
-        .iter()
-        .map(|a| {
-            let rate = if a.rate > 0.001 { a.rate } else { 30.0 };
-            let track_max = a.tracks.iter().map(|t| t.times.len()).max().unwrap_or(0);
-            let time_frames = a
-                .tracks
-                .iter()
-                .filter_map(|t| t.times.last().copied())
-                .filter(|t| t.is_finite() && *t >= 0.0)
-                // Tolerance: retimed keys land a hair past a whole frame.
-                .map(|t| (t * rate - 1e-3).ceil().max(0.0) as usize + 1)
-                .max()
-                .unwrap_or(1);
-            (a.num_frames.max(0) as usize)
-                .max(track_max)
-                .max(time_frames)
-                .max(1)
-        })
-        .collect();
-    let total_keys: usize = frame_counts.iter().map(|&f| f * bone_count).sum();
-
     // ANIMINFO: 168 bytes per sequence.
     chunk(&mut out, "ANIMINFO", 168, animations.len());
     let mut first_raw_frame = 0i32;
-    for (anim, &frames) in animations.iter().zip(&frame_counts) {
-        let rate = if anim.rate > 0.001 { anim.rate } else { 30.0 };
+    for (anim, &(frames, rate)) in animations.iter().zip(&sequences) {
         fixed_name(&mut out, &anim.name);
         fixed_name(&mut out, "None");
         out.extend_from_slice(&(bone_count as i32).to_le_bytes()); // TotalBones
@@ -88,11 +107,28 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
 
     // ANIMKEYS: 32 bytes per (frame, bone).
     chunk(&mut out, "ANIMKEYS", 32, total_keys);
-    for (anim, &frames) in animations.iter().zip(&frame_counts) {
-        let rate = if anim.rate > 0.001 { anim.rate } else { 30.0 };
-        let track_for: Vec<Option<&IrBoneTrack>> = (0..bone_count)
-            .map(|b| anim.tracks.iter().find(|t| t.bone == b))
-            .collect();
+    for (anim, &(frames, rate)) in animations.iter().zip(&sequences) {
+        let mut track_for = vec![None; bone_count];
+        for track in &anim.tracks {
+            let slot = track_for
+                .get_mut(track.bone)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: 0,
+                    message: format!(
+                        "PSA sequence {:?} references missing bone {}",
+                        anim.name, track.bone
+                    ),
+                })?;
+            if slot.replace(track).is_some() {
+                return Err(ParseError::InvalidData {
+                    offset: 0,
+                    message: format!(
+                        "PSA sequence {:?} has multiple tracks for bone {}",
+                        anim.name, track.bone
+                    ),
+                });
+            }
+        }
         for f in 0..frames {
             let t_sec = f as f32 / rate;
             for (bone_idx, (bone, &tr_opt)) in skeleton.bones.iter().zip(&track_for).enumerate() {
@@ -220,6 +256,69 @@ mod tests {
         assert!((f(64) - 2.0).abs() < 1e-4 && (f(68) + 5.0).abs() < 1e-4);
         // Key 3 (frame 1, bone 1): unkeyed bone falls back to bind translation/rotation.
         assert!((f(96 + 4) + 2.0).abs() < 1e-4 && (f(96 + 16) - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejects_oversized_key_counts_before_writing() {
+        let mut skel = IrSkeleton::new();
+        skel.add_bone(IrBone::new("Root", -1));
+        skel.add_bone(IrBone::new("Child", 0));
+        let mut a = IrAnimSequence::new("A");
+        let mut b = IrAnimSequence::new("B");
+        a.num_frames = (MAX_CHUNK_ITEMS / 4) as i32;
+        b.num_frames = a.num_frames + 1;
+        let mut huge = IrAnimSequence::new("Huge");
+        huge.rate = 30.0;
+        huge.tracks.push(IrBoneTrack {
+            bone: 0,
+            times: vec![0.0, f32::MAX],
+            translations: Vec::new(),
+            rotations: Vec::new(),
+            scales: Vec::new(),
+        });
+        for animations in [vec![a, b], vec![huge]] {
+            let err = export_psa(&skel, &animations).unwrap_err();
+            assert!(err.to_string().contains("16000000 animation keys"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_name_collisions_but_keeps_ordered_duplicates() {
+        let prefix = "a".repeat(63);
+        let mut skel = IrSkeleton::new();
+        skel.add_bone(IrBone::new(format!("{prefix}1"), -1));
+        skel.add_bone(IrBone::new(format!("{prefix}2"), 0));
+        let anim = IrAnimSequence::new("Idle");
+        assert!(export_psa(&skel, std::slice::from_ref(&anim)).is_err());
+
+        let mut skel = IrSkeleton::new();
+        skel.add_bone(IrBone::new("Root", -1));
+        skel.add_bone(IrBone::new("Spine", 0));
+        skel.add_bone(IrBone::new("Spine", 1));
+        let psa = export_psa(&skel, &[anim]).unwrap();
+        let (_, animations) = crate::assets::psk::read_psa(&psa, Some(&skel)).unwrap();
+        assert_eq!(animations[0].tracks.len(), 3);
+
+        let a = IrAnimSequence::new(format!("{prefix}1"));
+        let b = IrAnimSequence::new(format!("{prefix}2"));
+        assert!(export_psa(&skel, &[a, b]).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_and_unmapped_tracks_before_losing_motion() {
+        let mut skel = IrSkeleton::new();
+        skel.add_bone(IrBone::new("Root", -1));
+        for (bones, error) in [(vec![0, 0], "multiple tracks"), (vec![1], "missing bone")] {
+            let mut anim = IrAnimSequence::new("Jump");
+            for bone in bones {
+                let mut track = IrBoneTrack::new(bone);
+                track.times.push(0.0);
+                track.translations.push([1.0, 2.0, 3.0]);
+                anim.tracks.push(track);
+            }
+            let err = export_psa(&skel, &[anim]).unwrap_err();
+            assert!(err.to_string().contains(error), "{err}");
+        }
     }
 
     #[test]

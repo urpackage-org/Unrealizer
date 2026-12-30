@@ -15,10 +15,13 @@ use serde::Serialize;
 use crate::archive::umod::read_umod;
 use crate::assets::common::export_class_name;
 use crate::assets::{ue2, ue3};
-use crate::convert::character::{load_golem_closure, load_ue2_closure, load_ue3_closure};
+use crate::convert::character::{
+    load_golem_closure, load_ue2_closure, load_ue3_closure, note_skipped_xpr_animation,
+};
 use crate::error::{ParseError, Result};
 use crate::games::ut2004::AnimationLink;
 use crate::ir::closure::{CharacterClosure, CharacterSource};
+use crate::ir::fidelity::FidelitySeverity;
 use crate::ir::material::PF_ALPHA_BLEND;
 use crate::ir::{IrBone, IrBoneTrack, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
 use crate::package::{EngineGeneration, Package};
@@ -295,7 +298,7 @@ pub fn load_uc2_source(
     extra_skin_paths: &[std::path::PathBuf],
 ) -> Result<PortSourceBundle> {
     let pkg_bytes = std::fs::read(source_path)?;
-    let pkg = Package::parse(&pkg_bytes)?;
+    let pkg = Package::parse_from_path(&pkg_bytes, source_path)?;
 
     let mut owned_skins: Vec<Vec<u8>> = Vec::new();
     for p in extra_skin_paths {
@@ -396,7 +399,8 @@ pub fn load_uc2_source(
     // Merge the UC2 family's shared *_Common MeshAnimation (e.g. Female_Common,
     // male_common, Skaarj_Common, Nali_Common) so characters linked to a
     // *_Specific set keep full locomotion, jump, weapon, and combat sequences.
-    let merged_common = merge_uc2_common_animations(&pkg, &pkg_bytes, &mut closure.character);
+    let merged_common = merge_uc2_common_animations(&pkg, &pkg_bytes, &mut closure);
+    notes.extend(closure.report.dropped.iter().cloned());
     if merged_common > 0 {
         notes.push(format!(
             "merged {merged_common} base sequence(s) from UC2 family *_Common set"
@@ -423,10 +427,11 @@ pub fn load_uc2_source(
     // Lock non-root/non-pelvis child translations imported from foreign-sized
     // shared UC2 rigs (`*_Common` / `Rifle_Aimed`) back to the character's bind
     // bone length so child joints (e.g. `lefthand`, `spine1`) never detach.
-    let locked_tracks = lock_uc2_foreign_child_translations(&mut closure.character);
-    if locked_tracks > 0 {
+    let locks = lock_uc2_foreign_child_translations(&mut closure.character);
+    if locks.triggered_tracks > 0 {
         notes.push(format!(
-            "locked {locked_tracks} stretched UC2 child bone track(s) to bind length"
+            "locked {} stretched UC2 child bone track(s) to bind translation after {} outlier sample(s), changing {} key(s) by up to {:.3} UU",
+            locks.triggered_tracks, locks.outlier_samples, locks.changed_keys, locks.max_displacement
         ));
     }
 
@@ -439,10 +444,20 @@ pub fn load_uc2_source(
     })
 }
 
+#[derive(Default)]
+struct Uc2TranslationLocks {
+    triggered_tracks: usize,
+    outlier_samples: usize,
+    changed_keys: usize,
+    max_displacement: f32,
+}
+
 /// Lock stretched non-root/non-pelvis UC2 child bone translations (e.g.
 /// `lefthand` / `spine1` pulled from foreign-sized `*_Common` donor tracks) back
 /// to the skeleton's bind offset whenever they deviate by > 15% and > 2.0 UU.
-fn lock_uc2_foreign_child_translations(character: &mut crate::ir::IrCharacter) -> usize {
+fn lock_uc2_foreign_child_translations(
+    character: &mut crate::ir::IrCharacter,
+) -> Uc2TranslationLocks {
     let skel = &character.skeleton;
     let bone_len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     let keep_animated = |idx: usize| -> bool {
@@ -462,7 +477,7 @@ fn lock_uc2_foreign_child_translations(character: &mut crate::ir::IrCharacter) -
             || low.contains("pelvis")
             || low.contains("ik")
     };
-    let mut locked = 0usize;
+    let mut locks = Uc2TranslationLocks::default();
     for seq in &mut character.animations {
         for tr in &mut seq.tracks {
             if keep_animated(tr.bone) || tr.translations.is_empty() {
@@ -473,17 +488,29 @@ fn lock_uc2_foreign_child_translations(character: &mut crate::ir::IrCharacter) -
             if bind_d <= 2.0 {
                 continue;
             }
-            let stretched = tr.translations.iter().any(|&t| {
-                let diff = (bone_len(t) - bind_d).abs();
-                diff > 2.0 && diff / bind_d > 0.15
-            });
-            if stretched {
+            let outliers = tr
+                .translations
+                .iter()
+                .filter(|&&t| {
+                    let diff = (bone_len(t) - bind_d).abs();
+                    diff > 2.0 && diff / bind_d > 0.15
+                })
+                .count();
+            if outliers > 0 {
+                locks.triggered_tracks += 1;
+                locks.outlier_samples += outliers;
+                for &key in &tr.translations {
+                    if key != bind_t {
+                        locks.changed_keys += 1;
+                        let delta = std::array::from_fn(|i| key[i] - bind_t[i]);
+                        locks.max_displacement = locks.max_displacement.max(bone_len(delta));
+                    }
+                }
                 tr.translations.fill(bind_t);
-                locked += 1;
             }
         }
     }
-    locked
+    locks
 }
 
 /// Merge a UC2 head closure onto a body closure sharing the same base skeleton.
@@ -677,36 +704,64 @@ fn overlay_uc2_menu_hair(character: &mut crate::ir::IrCharacter) -> Option<usize
 fn merge_uc2_common_animations(
     pkg: &Package,
     data: &[u8],
-    character: &mut crate::ir::IrCharacter,
+    closure: &mut CharacterClosure,
 ) -> usize {
-    let common_export = pkg
-        .exports
-        .iter()
-        .find(|e| {
-            export_class_name(pkg, e).eq_ignore_ascii_case("MeshAnimation")
-                && e.object_name.to_ascii_lowercase().ends_with("_common")
-        })
-        .map(|e| e.object_name.clone());
-    let Some(common_name) = common_export else {
+    let Some(common_export) = pkg.exports.iter().find(|e| {
+        export_class_name(pkg, e).eq_ignore_ascii_case("MeshAnimation")
+            && e.object_name.to_ascii_lowercase().ends_with("_common")
+    }) else {
         return 0;
     };
-    let Ok(common_seqs) = ue2::read_animation_set(pkg, data, &common_name, &character.skeleton)
-    else {
-        return 0;
+    let character = &mut closure.character;
+    let common_seqs = match ue2::parse_animations_reporting(
+        pkg,
+        common_export,
+        data,
+        &character.skeleton,
+        &mut closure.report,
+    ) {
+        Ok(seqs) => seqs,
+        Err(ParseError::Uc2ExternalAnimation) => {
+            note_skipped_xpr_animation(&mut closure.report, &common_export.object_name, None);
+            return 0;
+        }
+        Err(ParseError::Uc2ExternalAnimationUnreadable(reason)) => {
+            note_skipped_xpr_animation(
+                &mut closure.report,
+                &common_export.object_name,
+                Some(&reason),
+            );
+            return 0;
+        }
+        Err(err) => {
+            // Only this supplemental set is optional. The linked animation
+            // was already checked by load_ue2_closure.
+            closure.report.loss(
+                FidelitySeverity::Lossy,
+                "animation",
+                format!("Skipped {}: {err}", common_export.object_name),
+            );
+            return 0;
+        }
     };
-    let existing: HashSet<String> = character
-        .animations
+    append_missing_uc2_sequences(&mut character.animations, common_seqs)
+}
+
+fn append_missing_uc2_sequences(
+    specific: &mut Vec<crate::ir::IrAnimSequence>,
+    common: Vec<crate::ir::IrAnimSequence>,
+) -> usize {
+    let mut existing: HashSet<_> = specific
         .iter()
         .map(|a| a.name.to_ascii_lowercase())
         .collect();
-    let mut added = 0usize;
-    for seq in common_seqs {
-        if !existing.contains(&seq.name.to_ascii_lowercase()) {
-            character.animations.push(seq);
-            added += 1;
-        }
-    }
-    added
+    let before = specific.len();
+    specific.extend(
+        common
+            .into_iter()
+            .filter(|seq| existing.insert(seq.name.to_ascii_lowercase())),
+    );
+    specific.len() - before
 }
 
 /// Authoritative UC2 -> UT2004 core `xPawn` animation slot mapping
@@ -3391,11 +3446,12 @@ mod tests {
             bone("Bip01", -1, [0.0; 3]),
             bone("hips", 0, [0.0, 0.0, 45.0]),
             bone("spine1", 1, [0.0, 18.0, 0.0]),
+            bone("hand", 2, [10.0, 0.0, 0.0]),
         ];
         ch.animations.push(crate::ir::IrAnimSequence {
             name: "Rifle_Aimed".into(),
             rate: 30.0,
-            num_frames: 1,
+            num_frames: 3,
             tracks: vec![
                 IrBoneTrack {
                     bone: 1,
@@ -3406,6 +3462,13 @@ mod tests {
                 },
                 IrBoneTrack {
                     bone: 2,
+                    times: vec![0.0, 1.0 / 30.0, 2.0 / 30.0],
+                    rotations: vec![Q_IDENTITY; 3],
+                    translations: vec![[0.0, 10.0, 0.0], [0.0, 18.0, 0.0], [0.0, -18.0, 0.0]],
+                    scales: Vec::new(),
+                },
+                IrBoneTrack {
+                    bone: 3,
                     times: vec![0.0],
                     rotations: vec![Q_IDENTITY],
                     translations: vec![[0.0, 10.0, 0.0]],
@@ -3415,9 +3478,53 @@ mod tests {
             notifies: vec![],
             curves: Vec::new(),
         });
-        assert_eq!(lock_uc2_foreign_child_translations(&mut ch), 1);
+        let locks = lock_uc2_foreign_child_translations(&mut ch);
+        assert_eq!(locks.triggered_tracks, 1);
+        assert_eq!(locks.outlier_samples, 1);
+        assert_eq!(locks.changed_keys, 2);
+        assert_eq!(locks.max_displacement, 36.0);
         assert_eq!(ch.animations[0].tracks[0].translations[0], [0.0, 0.0, 30.0]);
-        assert_eq!(ch.animations[0].tracks[1].translations[0], [0.0, 18.0, 0.0]);
+        assert_eq!(
+            ch.animations[0].tracks[1].translations,
+            [[0.0, 18.0, 0.0]; 3]
+        );
+        assert_eq!(ch.animations[0].tracks[2].translations[0], [0.0, 10.0, 0.0]);
+    }
+
+    #[test]
+    fn uc2_translation_lock_uses_strict_length_thresholds() {
+        let mut ch = IrCharacter::new("Bot");
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        let mut clip = crate::ir::IrAnimSequence::new("Idle");
+        // 2 UU at length 10 is over 15%. 3 UU at length 20 is exactly 15%.
+        for (name, bind, key) in [("hand", 10.0, 12.0), ("spine", 20.0, 23.0)] {
+            let mut bone = IrBone::new(name, 0);
+            bone.bind_translation = [bind, 0.0, 0.0];
+            let mut track = IrBoneTrack::new(ch.skeleton.add_bone(bone));
+            track.translations.push([key, 0.0, 0.0]);
+            clip.tracks.push(track);
+        }
+        ch.animations.push(clip);
+        let locks = lock_uc2_foreign_child_translations(&mut ch);
+        assert_eq!(locks.triggered_tracks, 0);
+        assert_eq!(locks.outlier_samples, 0);
+        assert_eq!(locks.changed_keys, 0);
+        assert_eq!(ch.animations[0].tracks[0].translations[0], [12.0, 0.0, 0.0]);
+        assert_eq!(ch.animations[0].tracks[1].translations[0], [23.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn uc2_common_sequences_keep_specific_clips_and_first_common_match() {
+        use crate::ir::IrAnimSequence;
+
+        let mut specific = vec![IrAnimSequence::new("Walk")];
+        let common = ["walk", "Idle", "idle"]
+            .into_iter()
+            .map(IrAnimSequence::new)
+            .collect();
+        assert_eq!(append_missing_uc2_sequences(&mut specific, common), 1);
+        let names: Vec<_> = specific.iter().map(|clip| clip.name.as_str()).collect();
+        assert_eq!(names, ["Walk", "Idle"]);
     }
 
     #[test]

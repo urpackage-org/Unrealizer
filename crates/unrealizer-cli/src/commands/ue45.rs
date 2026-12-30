@@ -15,10 +15,12 @@ use unrealizer_core::assets::ue45::material::{
     resolve_mesh_materials, resolve_mesh_materials_cached, MaterialCache, ResolvedMeshMaterials,
 };
 use unrealizer_core::export::{encode_texture_png, gltf};
-use unrealizer_core::files::{write_atomic, OutputGuard};
+use unrealizer_core::files::{OutputGuard, StagedFiles};
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::material::IrMaterial;
-use unrealizer_core::ir::{IrAnimSequence, IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture};
+use unrealizer_core::ir::{
+    IrAnimSequence, IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture, METERS_PER_UU_UE45,
+};
 use unrealizer_core::package::ue_version::{default_version, set_default, UT4};
 use unrealizer_core::package::ExportEntry;
 
@@ -306,15 +308,17 @@ pub fn resolve_materials_for(
     })
 }
 
-/// Writes `textures/*.png` into `tex_dir` using the glTF slot allocator naming.
-pub fn write_slot_textures(
+/// Stages `textures/*.png` into `tex_dir` using the glTF slot allocator naming.
+fn stage_slot_textures(
     guard: &mut OutputGuard,
     tex_dir: &Path,
     slot_count: usize,
     diffuse: &[Option<IrTexture>],
     normals: &[Option<IrTexture>],
-) -> Result<usize> {
-    let files = gltf::slot_texture_files(slot_count, diffuse, normals);
+    emissive: &[Option<IrTexture>],
+) -> Result<(usize, StagedFiles)> {
+    let files =
+        gltf::TextureFileAllocator::new().alloc_slot_maps(slot_count, diffuse, normals, emissive);
     if !files.is_empty() {
         std::fs::create_dir_all(tex_dir)
             .with_context(|| format!("failed to create {}", tex_dir.display()))?;
@@ -322,11 +326,18 @@ pub fn write_slot_textures(
     for (name, _) in &files {
         guard.export(&tex_dir.join(name))?;
     }
+    #[cfg(not(test))]
+    let mut staged = StagedFiles::default();
+    #[cfg(test)]
+    let mut staged = StagedFiles::for_test()?;
     for (file_name, tex) in &files {
         let png = encode_texture_png(tex).context("failed to encode texture PNG")?;
-        write_atomic(&tex_dir.join(file_name), &png)?;
+        let path = tex_dir.join(file_name);
+        staged
+            .stage(&path, &png)
+            .with_context(|| format!("failed to write {}", path.display()))?;
     }
-    Ok(files.len())
+    Ok((files.len(), staged))
 }
 
 fn sanitize_stem(name: &str) -> String {
@@ -563,77 +574,31 @@ pub(super) fn export_textured_gltf_with_search(
     let bin_name = format!("{safe_name}.bin");
     super::claim_gltf(&mut outputs.guard, &gltf_path)?;
     outputs.claim_report()?;
-    let slot_materials: Vec<Option<IrMaterial>> =
-        resolved.materials.into_iter().map(Some).collect();
-    let slot_count = slot_materials.len();
+    let slot_count = resolved.materials.len();
+    let verts = mesh.vertices.len();
+    let tris = mesh.indices.len() / 3;
+    let bones = mesh.skeleton.bones.len();
+    let anim_count = loaded_anims.len();
+    let mut warnings = std::mem::take(&mut resolved.warnings);
 
-    let (doc, verts, tris, bones, anim_count, tex_written) =
-        if is_skeletal && !mesh.skeleton.bones.is_empty() {
-            let pkg_name = Path::new(&loaded.path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&mesh_name)
-                .to_string();
-            let src = CharacterSource::Ue45Package {
-                path: loaded.path.clone(),
-                package_name: pkg_name,
-                object_name: Some(mesh_name.clone()),
-            };
-            let mut character = IrCharacter::new(mesh_name.clone());
-            let bones = mesh.skeleton.bones.len();
-            let verts = mesh.vertices.len();
-            let tris = mesh.indices.len() / 3;
-            let anim_count = loaded_anims.len();
-            character.skeleton = mesh.skeleton.clone();
-            character.mesh = mesh;
-            character.animations = loaded_anims;
-            let mut closure = CharacterClosure::new(src, character);
-            closure.materials = slot_materials;
-            closure.textures = resolved.diffuse_textures;
-            closure.normal_textures = resolved.normal_textures;
-            let written = write_slot_textures(
-                &mut outputs.guard,
-                &output_dir.join("textures"),
-                slot_count,
-                &closure.textures,
-                &closure.normal_textures,
-            )?;
-            let doc = gltf::export_closure(&closure, &bin_name, "textures")
-                .context("failed to build glTF document")?;
-            (doc, verts, tris, bones, anim_count, written)
-        } else {
-            let verts = mesh.vertices.len();
-            let tris = mesh.indices.len() / 3;
-            let written = write_slot_textures(
-                &mut outputs.guard,
-                &output_dir.join("textures"),
-                slot_count,
-                &resolved.diffuse_textures,
-                &resolved.normal_textures,
-            )?;
-            let doc = gltf::export_level(
-                &mesh_name,
-                &[mesh],
-                &[],
-                &[],
-                &slot_materials,
-                &resolved.diffuse_textures,
-                &resolved.normal_textures,
-                &bin_name,
-                "textures",
-            )
-            .context("failed to build glTF document")?;
-            (doc, verts, tris, 0, 0, written)
-        };
+    let (doc, tex_written, mut staged) = stage_textured_mesh_gltf(
+        mesh,
+        &loaded.path,
+        resolved,
+        loaded_anims,
+        &bin_name,
+        output_dir,
+        &mut outputs.guard,
+    )?;
 
-    write_atomic(&gltf_path, doc.json.as_bytes())
-        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
-    write_atomic(&output_dir.join(&bin_name), &doc.bin)
-        .with_context(|| format!("failed to write {}", output_dir.join(&bin_name).display()))?;
+    if let Some(warning) = doc.stats.skin_loss_message() {
+        warnings.insert(0, warning);
+    }
 
-    outputs.summary(source, "gltf", &mesh_name, &gltf_path)?;
+    outputs.stage_gltf_summary(&mut staged, source, &mesh_name, &gltf_path, &warnings)?;
+    super::export_mesh::commit_gltf(staged, &gltf_path, &doc)?;
     let print_warnings = || {
-        for w in resolved.warnings.iter().take(5) {
+        for w in warnings.iter().take(5) {
             eprintln!("  warning: {w}");
         }
     };
@@ -654,7 +619,7 @@ pub(super) fn export_textured_gltf_with_search(
             "animations": anim_count,
             "materials": slot_count,
             "textures_written": tex_written,
-            "warnings": resolved.warnings,
+            "warnings": warnings,
         });
         serde_json::to_writer_pretty(std::io::stdout(), &out)?;
         std::io::stdout().write_all(b"\n")?;
@@ -667,6 +632,68 @@ pub(super) fn export_textured_gltf_with_search(
         print_warnings();
     }
     Ok(())
+}
+
+/// Builds the direct UE4/UE5 glTF export and stages its slot texture PNGs.
+pub(super) fn stage_textured_mesh_gltf(
+    mesh: IrSkeletalMesh,
+    pkg_path: &str,
+    resolved: ResolvedMeshMaterials,
+    animations: Vec<IrAnimSequence>,
+    bin_uri: &str,
+    out_dir: &Path,
+    guard: &mut OutputGuard,
+) -> Result<(gltf::GltfDocument, usize, StagedFiles)> {
+    let pkg_name = Path::new(pkg_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&mesh.name)
+        .to_string();
+    let src = CharacterSource::Ue45Package {
+        path: pkg_path.to_string(),
+        package_name: pkg_name,
+        object_name: Some(mesh.name.clone()),
+    };
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character.animations = animations;
+    let mut closure = CharacterClosure::new(src, character);
+    closure.materials = resolved.materials.into_iter().map(Some).collect();
+    closure.textures = resolved.diffuse_textures;
+    closure.normal_textures = resolved.normal_textures;
+    closure.emissive_textures = resolved.emissive_textures;
+    let texture_dir = "textures";
+    let mesh = &closure.character.mesh;
+    let doc = if mesh.skeleton.bones.is_empty() {
+        gltf::export_resolved_level_with_maps(
+            &mesh.name,
+            std::slice::from_ref(mesh),
+            &[],
+            &[],
+            &[],
+            &closure.materials,
+            &closure.textures,
+            &closure.normal_textures,
+            &closure.emissive_textures,
+            bin_uri,
+            texture_dir,
+            mesh.meters_per_uu,
+            gltf::default_scale_mode(),
+        )
+    } else {
+        gltf::export_closure(&closure, bin_uri, texture_dir)
+    }
+    .context("failed to build glTF document")?;
+    let (written, staged) = stage_slot_textures(
+        guard,
+        &out_dir.join(texture_dir),
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    )?;
+    Ok((doc, written, staged))
 }
 
 /// The named texture export, or the package's first Texture2D/TextureCube/Texture2DArray.
@@ -803,6 +830,7 @@ pub(super) fn convert_map_with_search(
     let mut slot_materials: Vec<Option<IrMaterial>> = Vec::new();
     let mut slot_textures: Vec<Option<IrTexture>> = Vec::new();
     let mut slot_normals: Vec<Option<IrTexture>> = Vec::new();
+    let mut slot_emissive: Vec<Option<IrTexture>> = Vec::new();
     fn mip0_hash(tex: Option<&IrTexture>) -> Option<(u32, u32, u64)> {
         let t = tex?;
         let m = t.mips.first()?;
@@ -828,8 +856,10 @@ pub(super) fn convert_map_with_search(
         blend: u8,
         two_sided: bool,
         opacity_mask: bool,
+        unlit: bool,
         diff_hash: Option<(u32, u32, u64)>,
         norm_hash: Option<(u32, u32, u64)>,
+        emissive_hash: Option<(u32, u32, u64)>,
     }
     let mut mat_slot_dedup: HashMap<SlotKey, usize> = HashMap::new();
     let mut mat_cache = MaterialCache::default();
@@ -883,13 +913,15 @@ pub(super) fn convert_map_with_search(
                             .push(IrMaterial::new(format!("Slot{}", res.materials.len())));
                         res.diffuse_textures.push(None);
                         res.normal_textures.push(None);
+                        res.emissive_textures.push(None);
                     }
                     let mut slot_remap = Vec::with_capacity(res.materials.len());
-                    for ((mat, dtex), ntex) in res
+                    for (((mat, dtex), ntex), etex) in res
                         .materials
                         .into_iter()
                         .zip(res.diffuse_textures)
                         .zip(res.normal_textures)
+                        .zip(res.emissive_textures)
                     {
                         let key = SlotKey {
                             name: mat.name.clone(),
@@ -905,14 +937,17 @@ pub(super) fn convert_map_with_search(
                             blend: mat.blend_mode as u8,
                             two_sided: mat.two_sided,
                             opacity_mask: mat.opacity_mask,
+                            unlit: mat.unlit,
                             diff_hash: mip0_hash(dtex.as_ref()),
                             norm_hash: mip0_hash(ntex.as_ref()),
+                            emissive_hash: mip0_hash(etex.as_ref()),
                         };
                         let global_idx = *mat_slot_dedup.entry(key).or_insert_with(|| {
                             let idx = slot_materials.len();
                             slot_materials.push(Some(mat));
                             slot_textures.push(dtex);
                             slot_normals.push(ntex);
+                            slot_emissive.push(etex);
                             idx
                         });
                         slot_remap.push(global_idx);
@@ -944,15 +979,12 @@ pub(super) fn convert_map_with_search(
     super::claim_gltf(&mut outputs.guard, &gltf_path)?;
     outputs.guard.export(&map_path)?;
     outputs.claim_report()?;
-    let tex_written = write_slot_textures(
-        &mut outputs.guard,
-        &output.join("textures"),
-        slot_materials.len(),
-        &slot_textures,
-        &slot_normals,
-    )?;
     let bin = format!("{name}.bin");
-    let doc = gltf::export_level_with_lights(
+    let meters_per_uu = world_meshes
+        .first()
+        .or_else(|| meshes.first())
+        .map_or(METERS_PER_UU_UE45, |m| m.meters_per_uu);
+    let doc = gltf::export_resolved_level_with_maps(
         &name,
         &world_meshes,
         &meshes,
@@ -961,12 +993,22 @@ pub(super) fn convert_map_with_search(
         &slot_materials,
         &slot_textures,
         &slot_normals,
+        &slot_emissive,
         &bin,
         "textures",
+        meters_per_uu,
+        gltf::default_scale_mode(),
     )
     .context("failed to build glTF document")?;
-    write_atomic(&gltf_path, doc.json.as_bytes())?;
-    write_atomic(&output.join(&bin), &doc.bin)?;
+    let warnings: Vec<_> = doc.stats.skin_loss_message().into_iter().collect();
+    let (tex_written, mut staged) = stage_slot_textures(
+        &mut outputs.guard,
+        &output.join("textures"),
+        slot_materials.len(),
+        &slot_textures,
+        &slot_normals,
+        &slot_emissive,
+    )?;
     let report = serde_json::json!({
         "map": map.path,
         "placed": actors.len(),
@@ -985,8 +1027,12 @@ pub(super) fn convert_map_with_search(
         "missing_meshes": missing,
         "skipped": level.skipped,
     });
-    super::write_json_atomic(&map_path, &report)?;
-    let mut summary = outputs.summary(source, "gltf", &name, &gltf_path)?;
+    staged
+        .stage(&map_path, &serde_json::to_vec_pretty(&report)?)
+        .with_context(|| format!("failed to write {}", map_path.display()))?;
+    let mut summary =
+        outputs.stage_gltf_summary(&mut staged, source, &name, &gltf_path, &warnings)?;
+    super::export_mesh::commit_gltf(staged, &gltf_path, &doc)?;
     if outputs.quiet {
         // The caller prints the result; the hint below still helps.
     } else if json {
@@ -1012,6 +1058,9 @@ pub(super) fn convert_map_with_search(
             level.skipped.len()
         );
     }
+    for warning in &warnings {
+        eprintln!("  warning: {warning}");
+    }
     if !missing.is_empty() && !using_game() {
         eprintln!(
             "  Meshes live in the game's archives: add --game <Content/Paks folder> to place them."
@@ -1022,6 +1071,7 @@ pub(super) fn convert_map_with_search(
 
 #[cfg(test)]
 mod tests {
+    use super::super::convert::Outputs;
     use super::*;
 
     fn minimal_ue3_v868_package() -> Vec<u8> {
@@ -1040,9 +1090,205 @@ mod tests {
     }
 
     struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn reserve(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("unrealizer-{label}-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("cannot reserve test folder: {err}"),
+                }
+            }
+        }
+    }
+
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn textured_mesh_gltf_writes_each_resolved_texture_to_its_bound_uri() {
+        use unrealizer_core::ir::{IrBone, IrInfluence, IrMeshSection, IrTextureMip, IrVertex};
+
+        let dir = TempDirGuard::reserve("mesh-slot-png");
+        let texture = |red| {
+            let mut tex = IrTexture::new("Shared Map");
+            tex.push_mip(IrTextureMip::new(1, 1, vec![red, 0, 0, 255]).unwrap())
+                .unwrap();
+            tex
+        };
+        let diffuse = texture(10);
+        let normal = texture(20);
+        let emissive = texture(30);
+        for (skinned, unlit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let output = dir.0.join(format!("skin-{skinned}-unlit-{unlit}"));
+            let mut mesh = IrSkeletalMesh::new("Sign");
+            mesh.vertices = vec![
+                IrVertex::new([0., 0., 0.], [0., 0.]),
+                IrVertex::new([1., 0., 0.], [1., 0.]),
+                IrVertex::new([0., 1., 0.], [0., 1.]),
+            ];
+            mesh.indices = vec![0, 1, 2];
+            mesh.sections.push(IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 3,
+            });
+            if skinned {
+                for bone in 0..5 {
+                    mesh.skeleton
+                        .add_bone(IrBone::new(format!("Joint{bone}"), -1));
+                    for vertex in &mut mesh.vertices {
+                        vertex.influences.push(IrInfluence { bone, weight: 0.2 });
+                    }
+                }
+            }
+            let mut material = IrMaterial::new("Sign");
+            material.unlit = unlit;
+            material.emissive_map = Some(emissive.name.clone());
+            material.emissive_color = [1.0, 0.5, 0.25, 1.0];
+            let resolved = || ResolvedMeshMaterials {
+                materials: vec![material.clone()],
+                diffuse_textures: vec![Some(diffuse.clone())],
+                normal_textures: vec![Some(normal.clone())],
+                emissive_textures: vec![Some(emissive.clone())],
+                warnings: Vec::new(),
+            };
+            let (doc, written, staged) = stage_textured_mesh_gltf(
+                mesh.clone(),
+                "Sign.uasset",
+                resolved(),
+                Vec::new(),
+                "sign.bin",
+                &output,
+                &mut OutputGuard::default(),
+            )
+            .unwrap();
+            assert_eq!(written, 3);
+            super::super::export_mesh::commit_gltf(staged, &output.join("sign.gltf"), &doc)
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+            assert_eq!(json["skins"].as_array().is_some(), skinned);
+            assert_eq!(json["meshes"][0]["primitives"][0]["material"], 0);
+            let material = &json["materials"][0];
+            let original_glow = if unlit {
+                let source = &material["extras"]["unrealizerUnlit"];
+                assert_eq!(source["glowRgb"], serde_json::json!([1.0, 0.5, 0.25]));
+                let index = material["emissiveTexture"]["index"].as_u64().unwrap() as usize;
+                let image = json["textures"][index]["source"].as_u64().unwrap() as usize;
+                let view = json["images"][image]["bufferView"].as_u64().unwrap() as usize;
+                let view = &json["bufferViews"][view];
+                let offset = view["byteOffset"].as_u64().unwrap() as usize;
+                let len = view["byteLength"].as_u64().unwrap() as usize;
+                let bin = std::fs::read(output.join("sign.bin")).unwrap();
+                assert_eq!(&bin[offset..offset + len], &doc.bin[offset..offset + len]);
+                assert_eq!(json["images"][image]["mimeType"], "image/png");
+                serde_json::json!({"index": source["glowTexture"]})
+            } else {
+                assert_eq!(
+                    material["emissiveFactor"],
+                    serde_json::json!([1.0, 0.5, 0.25])
+                );
+                material["emissiveTexture"].clone()
+            };
+            let texture_uri = |binding: &serde_json::Value| {
+                let index = binding["index"].as_u64().unwrap() as usize;
+                let source = json["textures"][index]["source"].as_u64().unwrap() as usize;
+                json["images"][source]["uri"].as_str().unwrap()
+            };
+            for (binding, texture) in [
+                (
+                    &material["pbrMetallicRoughness"]["baseColorTexture"],
+                    &diffuse,
+                ),
+                (&material["normalTexture"], &normal),
+                (&original_glow, &emissive),
+            ] {
+                let uri = texture_uri(binding);
+                assert_eq!(
+                    std::fs::read(output.join(uri)).unwrap(),
+                    encode_texture_png(texture).unwrap(),
+                    "{uri}",
+                );
+            }
+
+            let protected = output.join(texture_uri(&original_glow));
+            std::fs::write(&protected, b"previous export").unwrap();
+            let blocked = output.join("blocked.gltf");
+            std::fs::write(&blocked, b"previous document").unwrap();
+            std::fs::create_dir(output.join("blocked.bin")).unwrap();
+            let (blocked_doc, _, staged) = stage_textured_mesh_gltf(
+                mesh.clone(),
+                "Sign.uasset",
+                resolved(),
+                Vec::new(),
+                "blocked.bin",
+                &output,
+                &mut OutputGuard::default(),
+            )
+            .unwrap();
+            assert!(
+                super::super::export_mesh::commit_gltf(staged, &blocked, &blocked_doc).is_err()
+            );
+            assert_eq!(std::fs::read(&blocked).unwrap(), b"previous document");
+            assert_eq!(std::fs::read(&protected).unwrap(), b"previous export");
+
+            if skinned {
+                let reports = output.join("report.json");
+                let source = Path::new("Sign.uasset");
+                let warnings = [doc.stats.skin_loss_message().unwrap()];
+                let mut staged = StagedFiles::for_test().unwrap();
+                Outputs::new(source, Some(&reports))
+                    .unwrap()
+                    .stage_gltf_summary(
+                        &mut staged,
+                        source,
+                        "Sign",
+                        &output.join("sign.gltf"),
+                        &warnings,
+                    )
+                    .unwrap();
+                staged.commit().unwrap();
+                let value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&reports).unwrap()).unwrap();
+                assert_eq!(value["warnings"][0], warnings[0]);
+
+                mesh.vertices[0].influences[0].bone = 5;
+                let error = stage_textured_mesh_gltf(
+                    mesh,
+                    "Sign.uasset",
+                    resolved(),
+                    Vec::new(),
+                    "sign.bin",
+                    &output,
+                    &mut OutputGuard::default(),
+                )
+                .unwrap_err();
+                assert!(format!("{error:#}").contains("out-of-range joint 5"));
+                assert_eq!(
+                    std::fs::read(&protected).unwrap().as_slice(),
+                    b"previous export"
+                );
+            }
+            let error = stage_slot_textures(
+                &mut OutputGuard::new([&protected]),
+                &output.join("textures"),
+                1,
+                &[Some(diffuse.clone())],
+                &[Some(normal.clone())],
+                &[Some(emissive.clone())],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("refusing to overwrite"));
         }
     }
 

@@ -26,7 +26,7 @@ Ideas only, not promised.
 
 - **Game extensions:** add support for a game you own as a per-game folder with a settings file, guided by an `AGENTS.md` for contributors. From [Discussion #123](https://github.com/urpackage-org/Unrealizer/discussions/123).
 - **Save as FBX** in the viewer for characters, maps and static meshes, without the command line (glTF export is already in the viewer).
-- **PSK/PSA export.**
+- **General PSK/PSA export.** The UT2004 port tools already write both formats. `transfer-weights` also writes PSK meshes.
 - **Play in game:** open a converted character or map in the game straight from Unrealizer.
 - **Skin picker** for characters with more than one skin.
 - **Bot paths** placed automatically in built maps.

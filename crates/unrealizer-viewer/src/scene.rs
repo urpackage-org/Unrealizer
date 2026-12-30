@@ -931,6 +931,7 @@ mod tests {
         mat.alpha_cutoff = 0.25;
         mat.unlit = true;
         mat.base_color_tint = [0.5, 0.8, 0.5, 1.0];
+        mat.emissive_color = [2.0, 0.25, 0.125, 1.0];
 
         view.apply_ir_materials(&[None, Some(mat)], &[None, None]);
         let vm = &view.materials[1];
@@ -940,6 +941,8 @@ mod tests {
         assert!((vm.alpha_cutoff - 0.25).abs() < 1e-6);
         assert!(vm.unlit);
         assert_eq!(vm.base_color, [0.5, 0.8, 0.5, 1.0]);
+        assert_eq!(vm.surface.emissive, [2.0, 0.25, 0.125]);
+        assert!(vm.surface.emissive_map.is_none());
     }
 
     #[test]

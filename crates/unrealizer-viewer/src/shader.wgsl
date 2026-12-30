@@ -314,8 +314,13 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         glow = vec3<f32>(0.0);
     } else if (mode > 1.5) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
-    } else if (mode > 0.5 || material.params.y > 0.5 || is_modulate) {
+    } else if (mode > 0.5 || is_modulate) {
         return vec4<f32>(albedo.rgb, out_alpha);
+    } else if (material.params.y > 0.5) {
+        // Unlit surfaces bypass lights. Authored emission can be constant or mapped.
+        let color = albedo.rgb + glow;
+        let alpha = select(out_alpha, max(color.r, max(color.g, color.b)), is_additive);
+        return vec4<f32>(color, alpha);
     }
     let l = normalize(frame.light_dir.xyz);
     var shade = 1.0;

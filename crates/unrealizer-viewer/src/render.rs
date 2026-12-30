@@ -1402,7 +1402,7 @@ impl ViewportRenderer {
                     ],
                     params: [
                         blend_code,
-                        m.unlit as u32 as f32,
+                        if m.unlit { 1.0 } else { 0.0 },
                         m.alpha_cutoff,
                         metal_rough_view.is_some() as u32 as f32,
                     ],
@@ -2994,6 +2994,25 @@ mod tests {
         });
         assert!(lit != pixels(&scene, ViewMode::Lit));
         assert!(clay == pixels(&scene, ViewMode::Clay));
+
+        // An authored unlit sign still has a separate glow texture. ViewMode::Unlit
+        // deliberately shows just the base colour for inspection.
+        scene.update_material(0, 0, |m| {
+            m.unlit = true;
+            m.base_color = [0.0, 0.0, 0.0, 1.0];
+        });
+        let red = pixels(&scene, ViewMode::Lit);
+        let base = pixels(&scene, ViewMode::Unlit);
+        assert!(red != base);
+        scene.update_material(0, 0, |m| {
+            m.surface.emissive_map = None;
+            m.surface.emissive = [2.0, 0.25, 0.125];
+        });
+        assert_ne!(base, pixels(&scene, ViewMode::Lit));
+        assert_eq!(base, pixels(&scene, ViewMode::Unlit));
+        assert_eq!(clay, pixels(&scene, ViewMode::Clay));
+        scene.update_material(0, 0, |m| m.surface.emissive = [0.0; 3]);
+        assert!(base == pixels(&scene, ViewMode::Lit));
     }
 
     #[test]

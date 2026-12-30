@@ -35,6 +35,12 @@ impl IrVertex {
             influences: Vec::new(),
         }
     }
+
+    pub(crate) fn actorx_wedge_key(&self) -> [u32; 5] {
+        let [x, y, z] = self.position;
+        let [u, v] = self.uv;
+        [x, y, z, u, v].map(f32::to_bits)
+    }
 }
 
 /// A vertex-animation morph target: per-vertex position deltas from the base
@@ -134,6 +140,11 @@ pub struct IrSkeletalMesh {
     pub meters_per_uu: f32,
     pub vertices: Vec<IrVertex>,
     pub indices: Vec<u32>,
+    /// ActorX smoothing masks paired with their original IR triangles.
+    pub actorx_faces: Vec<([u32; 3], u32)>,
+    /// Original position and UV bits in ActorX wedge order, for identifying
+    /// triangles whose vertex indices survived mesh edits.
+    pub actorx_vertex_layout: Vec<[u32; 5]>,
     pub sections: Vec<IrMeshSection>,
     pub materials: Vec<IrMeshMaterial>,
     /// The reference skeleton this mesh is bound to. For UE1-3 this is the mesh's
@@ -164,6 +175,8 @@ impl IrSkeletalMesh {
             meters_per_uu: super::scale::METERS_PER_UU_UE45,
             vertices: Vec::new(),
             indices: Vec::new(),
+            actorx_faces: Vec::new(),
+            actorx_vertex_layout: Vec::new(),
             sections: Vec::new(),
             materials: Vec::new(),
             skeleton: IrSkeleton::new(),

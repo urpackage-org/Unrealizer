@@ -5,8 +5,8 @@
 //! Resolves material parameter chains (`Parent` -> parent `MaterialInstance*` ->
 //! base `Material`), extracts PBR scalar/vector/blend overrides, locates texture
 //! packages (parameter arrays, `CachedExpressionData`, sibling material
-//! expression exports, and `Texture2D` imports), and decodes diffuse + normal
-//! maps into IR for glTF export.
+//! expression exports, and `Texture2D` imports), and decodes diffuse, normal and
+//! emissive maps into IR for glTF export.
 
 use std::collections::{HashMap, HashSet};
 
@@ -312,7 +312,7 @@ where
 }
 
 /// Resolves every material slot on `mesh` against `mesh_pkg` and `load_pkg`,
-/// decoding diffuse and normal `Texture2D` assets into `IrTexture`.
+/// decoding diffuse, normal and emissive `Texture2D` assets into `IrTexture`.
 pub fn resolve_mesh_materials<F>(
     mesh_pkg: &LoadedPackage,
     mesh: &IrSkeletalMesh,
@@ -395,55 +395,112 @@ where
             }
         };
 
-        let mut ir_mat = resolved.material.clone();
-        let diff_tex = load_decoded_texture(
-            resolved.diffuse_package.as_deref(),
-            resolved.diffuse_object.as_deref(),
-            &mut cache.diffuse_textures,
-            load_pkg,
-            &mut out.warnings,
-            false,
-        );
-        if let Some(t) = &diff_tex {
-            ir_mat.base_color_map = Some(t.name.clone());
-        } else if resolved.diffuse_package.is_some() {
-            ir_mat.base_color_map = None;
-        }
-
-        let norm_tex = load_decoded_texture(
-            resolved.normal_package.as_deref(),
-            resolved.normal_object.as_deref(),
-            &mut cache.normal_textures,
-            load_pkg,
-            &mut out.warnings,
-            true,
-        );
-        if let Some(t) = &norm_tex {
-            ir_mat.normal_map = Some(t.name.clone());
-        } else if resolved.normal_package.is_some() {
-            ir_mat.normal_map = None;
-        }
-
-        let emis_tex = load_decoded_texture(
-            resolved.emissive_package.as_deref(),
-            resolved.emissive_object.as_deref(),
-            &mut cache.emissive_textures,
-            load_pkg,
-            &mut out.warnings,
-            false,
-        );
-        if let Some(t) = &emis_tex {
-            ir_mat.emissive_map = Some(t.name.clone());
-        } else if resolved.emissive_package.is_some() {
-            ir_mat.emissive_map = None;
-        }
-
-        out.materials.push(ir_mat);
-        out.diffuse_textures.push(diff_tex);
-        out.normal_textures.push(norm_tex);
-        out.emissive_textures.push(emis_tex);
+        append_resolved_slot(&resolved, cache, load_pkg, &mut out);
     }
     out
+}
+
+/// Resolve the texture channels of a standalone material selected for a mesh slot.
+pub fn resolve_material_slot<F>(
+    loaded: &LoadedPackage,
+    export_name: Option<&str>,
+    load_pkg: &mut F,
+) -> Result<ResolvedMeshMaterials>
+where
+    F: FnMut(&str) -> Result<LoadedPackage>,
+{
+    let resolved = read_material(loaded, export_name, load_pkg)?;
+    let mut out = ResolvedMeshMaterials::default();
+    out.warnings.extend(resolved.props_warning.clone());
+    append_resolved_slot(&resolved, &mut MaterialCache::default(), load_pkg, &mut out);
+    Ok(out)
+}
+
+fn append_resolved_slot<F>(
+    resolved: &ResolvedMaterial,
+    cache: &mut MaterialCache,
+    load_pkg: &mut F,
+    out: &mut ResolvedMeshMaterials,
+) where
+    F: FnMut(&str) -> Result<LoadedPackage>,
+{
+    let mut ir_mat = resolved.material.clone();
+    let mut diff_tex = load_decoded_texture(
+        resolved.diffuse_package.as_deref(),
+        resolved.diffuse_object.as_deref(),
+        &mut cache.diffuse_textures,
+        load_pkg,
+        &mut out.warnings,
+        false,
+    );
+    if let Some(t) = &diff_tex {
+        ir_mat.base_color_map = Some(t.name.clone());
+    } else if resolved.diffuse_package.is_some() {
+        ir_mat.base_color_map = None;
+    }
+
+    let norm_tex = load_decoded_texture(
+        resolved.normal_package.as_deref(),
+        resolved.normal_object.as_deref(),
+        &mut cache.normal_textures,
+        load_pkg,
+        &mut out.warnings,
+        true,
+    );
+    if let Some(t) = &norm_tex {
+        ir_mat.normal_map = Some(t.name.clone());
+    } else if resolved.normal_package.is_some() {
+        ir_mat.normal_map = None;
+    }
+
+    let mut emis_tex = load_decoded_texture(
+        resolved.emissive_package.as_deref(),
+        resolved.emissive_object.as_deref(),
+        &mut cache.emissive_textures,
+        load_pkg,
+        &mut out.warnings,
+        false,
+    );
+    if let Some(t) = &emis_tex {
+        // The sibling fallback can pick the same image for both channels.
+        // One unlit sign needs a visible base in inspection mode, but adding
+        // the image again in lit mode would double its brightness.
+        let same_source = resolved
+            .diffuse_package
+            .as_deref()
+            .zip(resolved.emissive_package.as_deref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && diff_tex
+                .as_ref()
+                .is_some_and(|base| base.name.eq_ignore_ascii_case(&t.name));
+        let default_white = resolved.diffuse_package.is_none()
+            && resolved.diffuse_object.is_none()
+            && resolved.material.base_color_map.is_none()
+            && ir_mat.base_color_tint[..3] == [1.0; 3];
+        if ir_mat.unlit
+            && ir_mat.blend_mode != BlendMode::Modulate
+            && (same_source || default_white)
+        {
+            ir_mat.base_color_map = Some(t.name.clone());
+            if ir_mat.emissive_color[..3] != [0.0; 3] {
+                ir_mat.base_color_tint[..3].copy_from_slice(&ir_mat.emissive_color[..3]);
+                ir_mat.emissive_color[..3].fill(0.0);
+            }
+            diff_tex = emis_tex.take();
+            ir_mat.emissive_map = None;
+        } else {
+            ir_mat.emissive_map = Some(t.name.clone());
+        }
+    } else if resolved.emissive_package.is_some() {
+        // Without its mask, the tint would light up the entire surface.
+        ir_mat.emissive_map = None;
+        ir_mat.emissive_color[..3].fill(0.0);
+    }
+
+    out.materials.push(ir_mat);
+    out.diffuse_textures.push(diff_tex);
+    out.normal_textures.push(norm_tex);
+    out.emissive_textures.push(emis_tex);
 }
 
 /// Levels larger than this are not searched for a mesh's materials.
@@ -1422,6 +1479,128 @@ mod tests {
         assert!((mat.base_color_tint[0] - 0.545).abs() < 1e-6);
         apply_named_vector_param(&mut mat, "EmissiveColor", [0.2, 0.8, 1.0, 1.0]);
         assert!((mat.emissive_color[1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unlit_glow_avoids_double_counting_only_the_same_source_or_default_white() {
+        let mut image = IrTexture::new("Panel");
+        image
+            .push_mip(crate::ir::IrTextureMip::new(1, 1, vec![64, 32, 16, 100]).unwrap())
+            .unwrap();
+        let mut cache = MaterialCache::default();
+        cache
+            .emissive_textures
+            .insert(("/game/sign".into(), "panel".into()), Some(image.clone()));
+        use BlendMode::{Masked, Modulate};
+        for (pkg, obj, unlit, blend, single_image) in [
+            (Some("/Game/SIGN"), "PANEL", true, Masked, true),
+            (None, "Panel", true, Masked, true),
+            (Some("/Game/Other"), "Panel", true, Masked, false),
+            (Some("/Game/Missing"), "Panel", true, Masked, false),
+            (Some("/Game/Sign"), "Other", true, Masked, false),
+            (Some("/Game/Sign"), "Panel", false, Masked, false),
+            (Some("/Game/Sign"), "Panel", true, Modulate, false),
+        ] {
+            let mut material = IrMaterial::new("Sign");
+            material.unlit = unlit;
+            material.blend_mode = blend;
+            material.base_color_tint[3] = 0.75;
+            material.emissive_color = [0.5, 2.0, 0.25, 1.0];
+            if let Some(p) = pkg.filter(|&p| p != "/Game/Missing") {
+                let mut diffuse = image.clone();
+                diffuse.name = obj.into();
+                cache.diffuse_textures.insert(
+                    (p.to_ascii_lowercase(), obj.to_ascii_lowercase()),
+                    Some(diffuse),
+                );
+            }
+            let resolved = ResolvedMaterial {
+                material,
+                diffuse_package: pkg.map(String::from),
+                diffuse_object: pkg.map(|_| obj.into()),
+                normal_package: None,
+                normal_object: None,
+                roughness_package: None,
+                mask_package: None,
+                emissive_package: Some("/Game/Sign".into()),
+                emissive_object: Some("Panel".into()),
+                props_warning: None,
+            };
+            let mut out = ResolvedMeshMaterials::default();
+            append_resolved_slot(
+                &resolved,
+                &mut cache,
+                &mut |path| {
+                    assert!(path.eq_ignore_ascii_case("/Game/Missing"));
+                    Err(ParseError::MissingExport { name: path.into() })
+                },
+                &mut out,
+            );
+            let mat = &out.materials[0];
+            if pkg == Some("/Game/Missing") {
+                assert!(out.diffuse_textures[0].is_none());
+                assert!(mat.base_color_map.is_none());
+            } else {
+                let base = out.diffuse_textures[0].as_ref().unwrap();
+                assert_eq!(mat.base_color_map.as_deref(), Some(base.name.as_str()));
+                assert_eq!(base.base().unwrap().pixels, [64, 32, 16, 100]);
+            }
+            if single_image {
+                // Both inspection mode and an export with just the base image
+                // must still show the sign. The alpha cutoff uses the same texel.
+                assert_eq!(mat.base_color_tint, [0.5, 2.0, 0.25, 0.75]);
+                assert_eq!(mat.emissive_color, [0.0, 0.0, 0.0, 1.0]);
+                assert_eq!(mat.emissive_map, None);
+                assert_eq!(out.emissive_textures[0], None);
+            } else {
+                assert_eq!(mat.emissive_color, resolved.material.emissive_color);
+                assert_eq!(mat.base_color_tint, [1.0, 1.0, 1.0, 0.75]);
+                assert_eq!(mat.emissive_map.as_deref(), Some("Panel"));
+                assert_eq!(out.emissive_textures[0].as_ref(), Some(&image));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_emissive_mask_disables_only_the_masked_glow() {
+        let mut pkg = material_fixture();
+        let mut mesh = IrSkeletalMesh::new("Sign");
+        mesh.materials = vec![crate::ir::IrMeshMaterial::default(); 2];
+        pkg.slot_materials = vec![
+            Some((String::new(), "MaskedGlow".into())),
+            Some((String::new(), "ConstantGlow".into())),
+        ];
+        let mut cache = MaterialCache::default();
+        let color = [0.25, 0.5, 1.0, 0.5];
+        for name in ["MaskedGlow", "ConstantGlow"] {
+            let mut material = IrMaterial::new(name);
+            material.emissive_color = color;
+            let masked = name == "MaskedGlow";
+            cache.materials.insert(
+                (pkg.path.to_ascii_lowercase(), name.to_ascii_lowercase()),
+                ResolvedMaterial {
+                    material,
+                    diffuse_package: None,
+                    normal_package: None,
+                    roughness_package: None,
+                    emissive_package: masked.then(|| "/Game/MissingGlow".into()),
+                    mask_package: None,
+                    diffuse_object: None,
+                    normal_object: None,
+                    emissive_object: masked.then(|| "MissingGlow".into()),
+                    props_warning: None,
+                },
+            );
+        }
+
+        let result = resolve_mesh_materials_cached(&pkg, &mesh, &mut cache, &mut |path| {
+            assert_eq!(path, "/Game/MissingGlow");
+            Err(ParseError::MissingExport { name: path.into() })
+        });
+        assert_eq!(result.materials[0].emissive_color, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(result.materials[1].emissive_color, color);
+        assert_eq!(result.emissive_textures, [None, None]);
+        assert_eq!(result.warnings.len(), 1);
     }
 
     #[test]

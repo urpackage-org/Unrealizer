@@ -13,7 +13,7 @@ use unrealizer_core::convert::map::{
     default_search_dirs, load_linear_map, load_map, PackageSearch,
 };
 use unrealizer_core::export::encode_texture_png;
-use unrealizer_core::export::gltf::{default_scale_mode, export_resolved_level_with_scale};
+use unrealizer_core::export::gltf::{default_scale_mode, export_resolved_level_with_maps};
 use unrealizer_core::files::write_atomic;
 use unrealizer_core::games::catalog::{sniff_file, FileKind};
 use unrealizer_core::ir::IrLightKind;
@@ -106,7 +106,7 @@ pub(super) fn run_guarded(
         world_meshes.push(closure.world);
     }
     world_meshes.extend(closure.terrains);
-    let doc = export_resolved_level_with_scale(
+    let doc = export_resolved_level_with_maps(
         &map_name,
         &world_meshes,
         &closure.placed_meshes,
@@ -114,7 +114,8 @@ pub(super) fn run_guarded(
         &closure.level.lights,
         &closure.materials,
         &closure.textures,
-        &[],
+        &closure.normal_textures,
+        &closure.emissive_textures,
         &bin_name,
         "textures",
         closure.level.meters_per_uu,
@@ -125,8 +126,12 @@ pub(super) fn run_guarded(
     // material carries its frames in `extras.unrealizer_animation` (frame 0
     // is the base colour texture); the frames are written next to it.
     let mut tex_alloc = unrealizer_core::export::gltf::TextureFileAllocator::new();
-    let mut texture_files =
-        tex_alloc.alloc_slot_textures(closure.materials.len(), &closure.textures, &[]);
+    let mut texture_files = tex_alloc.alloc_slot_maps(
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    );
     let mut animations = Vec::new();
     let has_tex_anims = closure.texture_animations.iter().any(Option::is_some);
     let mut gltf_text = if has_tex_anims {

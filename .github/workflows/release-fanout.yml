@@ -180,8 +180,13 @@ jobs:
               (re.compile(r"(urpackage-org/Unrealizer/releases/(?:tag|download)/v)\d+\.\d+\.\d+"), rf"\g<1>{ver}"),
               # Unrealizer release archive filenames (unrealizer-X.Y.Z-...)
               (re.compile(r"(unrealizer-)\d+\.\d+\.\d+(-)"), rf"\g<1>{ver}\g<2>"),
-              # JSON-LD softwareVersion
-              (re.compile(r'("softwareVersion"\s*:\s*")\d+\.\d+\.\d+(")'), rf"\g<1>{ver}\g<2>"),
+              # JSON-LD softwareVersion scoped strictly to the #unrealizer object (never #urgldrv)
+              (
+                  re.compile(
+                      r'(\{[^{}]*"@id"\s*:\s*"https://urpackage\.net/#unrealizer"[^{}]*"softwareVersion"\s*:\s*")\d+\.\d+\.\d+(")'
+                  ),
+                  rf"\g<1>{ver}\g<2>",
+              ),
               # "Unrealizer vX.Y.Z" or "UNREALIZER vX.Y.Z" or "Unrealizer X.Y.Z"
               (re.compile(r"(Unrealizer\s+v?)\d+\.\d+\.\d+", re.IGNORECASE), rf"\g<1>{ver}"),
               # "Download vX.Y.Z" in markdown or HTML links pointing to Unrealizer
@@ -191,8 +196,8 @@ jobs:
               (re.compile(r"(Windows and Linux,\s*v)\d+\.\d+\.\d+"), rf"\g<1>{ver}"),
               # "converter and viewer &middot; vX.Y.Z" in commissions.html
               (re.compile(r"(converter and viewer\s*&middot;\s*v)\d+\.\d+\.\d+"), rf"\g<1>{ver}"),
-              # Pill/badge text like ">v0.3.32<" inside Unrealizer cards
-              (re.compile(r'(class="[^"]*version[^"]*"[^>]*>v?)\d+\.\d+\.\d+(<)'), rf"\g<1>{ver}\g<2>"),
+              # Pill/badge text like ">v0.3.32<" inside Unrealizer-specific version elements only
+              (re.compile(r'(class="[^"]*unrealizer[^"]*version[^"]*"[^>]*>v?)\d+\.\d+\.\d+(<)', re.IGNORECASE), rf"\g<1>{ver}\g<2>"),
           ]
           changed = []
           for rel in files:
